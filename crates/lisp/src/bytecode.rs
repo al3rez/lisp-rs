@@ -26,6 +26,9 @@ pub enum Op {
 }
 
 pub struct Code {
+    // Longest owning path through nested prototypes and constant values. A
+    // transformer can embed a closure from a previous compilation as a literal.
+    pub depth: u16,
     pub name: Rc<str>,
     pub arity: usize,
     pub rest: bool,

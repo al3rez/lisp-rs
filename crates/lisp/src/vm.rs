@@ -115,12 +115,12 @@ fn execute(tx: &mut Transaction, frames: &mut Vec<Frame>, stack: &mut Vec<Value>
             Op::StoreLocal(i) => stack[frame.base + i] = stack.pop().unwrap(),
             Op::Global(slot) => {
                 let i = slot.resolve(tx.image, at)?;
-                stack.push(
-                    tx.image.slots[i]
-                        .value
-                        .clone()
-                        .ok_or_else(|| at.error(format!("unbound global {}", slot.name)))?,
-                );
+                let value = tx.image.slots[i]
+                    .value
+                    .as_ref()
+                    .ok_or_else(|| at.error(format!("unbound global {}", slot.name)))?;
+                value.validate(at)?;
+                stack.push(value.clone());
             }
             Op::Transformer(slot) => {
                 let i = slot.resolve(tx.image, at)?;
@@ -128,7 +128,7 @@ fn execute(tx: &mut Transaction, frames: &mut Vec<Frame>, stack: &mut Vec<Value>
                     .transformer
                     .clone()
                     .ok_or_else(|| at.error(format!("unbound macro {}", slot.name)))?;
-                stack.push(Value::new(Kind::Function(f)));
+                stack.push(Value::new(Kind::Function(f)).checked(at)?);
             }
             Op::Set(slot) => {
                 let i = slot.resolve(tx.image, at)?;

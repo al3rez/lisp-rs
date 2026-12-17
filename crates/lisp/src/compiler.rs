@@ -4,7 +4,10 @@ use crate::{
     source::Result,
     vm,
 };
-use std::rc::Rc;
+use std::{
+    collections::{HashMap, HashSet},
+    rc::Rc,
+};
 
 pub(crate) fn submit(tx: &mut Transaction, form: Value) -> Result<Value> {
     let at = form.span().unwrap().clone();
@@ -18,7 +21,10 @@ pub(crate) fn submit(tx: &mut Transaction, form: Value) -> Result<Value> {
 
 struct Scope {
     code: Code,
-    bindings: Vec<(String, Place)>,
+    bindings: HashMap<Rc<str>, Place>,
+    // Unwind lexical locals only. Captures added while compiling an inner
+    // let or catch belong to this entire function.
+    locals: Vec<(Rc<str>, Option<Place>)>,
 }
 
 impl Scope {
@@ -26,27 +32,36 @@ impl Scope {
         Self {
             code: Code {
                 name: name.into(),
+                depth: 1,
                 arity: 0,
                 rest: false,
                 locals: 0,
                 captures: vec![],
                 ops: vec![],
             },
-            bindings: vec![],
+            bindings: HashMap::new(),
+            locals: vec![],
         }
     }
     fn local(&mut self, name: &str) -> usize {
         let i = self.code.locals;
         self.code.locals += 1;
-        self.bindings.push((name.into(), Place::Local(i)));
+        let name: Rc<str> = name.into();
+        let previous = self.bindings.insert(name.clone(), Place::Local(i));
+        self.locals.push((name, previous));
         i
     }
+    fn restore(&mut self, start: usize) {
+        for (name, previous) in self.locals.drain(start..).rev() {
+            if let Some(place) = previous {
+                self.bindings.insert(name, place);
+            } else {
+                self.bindings.remove(&name);
+            }
+        }
+    }
     fn lookup(&self, name: &str) -> Option<Place> {
-        self.bindings
-            .iter()
-            .rev()
-            .find(|(n, _)| n == name)
-            .map(|(_, p)| *p)
+        self.bindings.get(name).copied()
     }
 }
 
@@ -91,27 +106,46 @@ impl Compiler<'_, '_> {
                 _ => {}
             }
         }
-        self.current().code.ops.push((op, at.clone()));
+        let code = &mut self.current().code;
+        let child_depth = match &op {
+            Op::Constant(value) => value.depth,
+            Op::Closure(inner) => inner.depth,
+            _ => 0,
+        };
+        code.depth = code.depth.max(child_depth.saturating_add(1));
+        code.ops.push((op, at.clone()));
     }
-    fn finish(&mut self, at: &Span) -> Rc<Code> {
+    fn finish(&mut self, at: &Span) -> Result<Rc<Code>> {
         self.emit(Op::Return, at);
-        Rc::new(self.scopes.pop().unwrap().code)
+        let code = self.scopes.pop().unwrap().code;
+        // Reserve one level for the closure owning this prototype.
+        if code.depth >= crate::value::MAX_DEPTH {
+            return Err(at.limit("compiled code nesting limit exceeded"));
+        }
+        Ok(Rc::new(code))
     }
 
     // Forward a free variable through each intervening closure, once per scope.
-    fn resolve(&mut self, name: &str) -> Option<Place> {
-        let (level, mut from) = self
+    fn resolve(&mut self, name: &str, at: &Span) -> Result<Option<Place>> {
+        let Some((level, mut from)) = self
             .scopes
             .iter()
             .enumerate()
             .rev()
-            .find_map(|(i, s)| s.lookup(name).map(|p| (i, p)))?;
+            .find_map(|(i, s)| s.lookup(name).map(|p| (i, p)))
+        else {
+            return Ok(None);
+        };
         for scope in &mut self.scopes[level + 1..] {
+            self.tx.charge(
+                name.len() + size_of::<Place>() + size_of::<(Rc<str>, Place)>(),
+                at,
+            )?;
             scope.code.captures.push(from);
             from = Place::Capture(scope.code.captures.len() - 1);
-            scope.bindings.push((name.into(), from));
+            scope.bindings.insert(name.into(), from);
         }
-        Some(from)
+        Ok(Some(from))
     }
 
     fn expand(&mut self, mut form: Value, at: &Span) -> Result<Value> {
@@ -119,8 +153,8 @@ impl Compiler<'_, '_> {
             if self.scopes.iter().any(|s| s.lookup(name).is_some()) {
                 break;
             }
-            let qualified = self.tx.qualify(name);
-            let Some(&i) = self.tx.image.indices.get(&qualified) else {
+            let qualified = self.tx.qualify(name, at)?;
+            let Some(&i) = self.tx.image.indices.get(qualified.as_str()) else {
                 break;
             };
             let Some(transformer) = self.tx.image.slots[i].transformer.clone() else {
@@ -131,6 +165,7 @@ impl Compiler<'_, '_> {
                 .expansions
                 .checked_sub(1)
                 .ok_or_else(|| at.error("macro expansion limit exceeded"))?;
+            self.tx.charge(form.weight, at)?;
             let args = form.as_list().unwrap()[1..].to_vec();
             form = vm::run(self.tx, transformer, args, at).map_err(|mut e| {
                 e.trace
@@ -149,6 +184,9 @@ impl Compiler<'_, '_> {
         match form.head() {
             Some("ns") => {
                 let name = binding(single(&form.as_list().unwrap()[1..], at)?, at)?;
+                if name == "core" && self.tx.image.standard_end != 0 {
+                    return Err(at.error("core is reserved for the standard library"));
+                }
                 self.tx.ns = name.into();
                 return Ok(Value::symbol(name));
             }
@@ -157,11 +195,12 @@ impl Compiler<'_, '_> {
                     return Err(at.error("definition requires a name"));
                 };
                 let name = binding(key, at)?;
-                label = format!("{}/{name}", self.tx.ns);
-                if self.tx.qualify(name) != label {
+                label = self.tx.qualify(name, at)?;
+                if self.tx.ns != "core" && label.starts_with("core/") {
                     return Err(at.error(format!("{name} is reserved by core")));
                 }
                 let i = self.tx.image.intern(&label);
+                self.tx.writable(i, key.span().unwrap_or(at))?;
                 if op == "defmacro" {
                     let code = self.lambda(&label, rest, at)?;
                     self.tx.edit(i).transformer = Some(Rc::new(Closure {
@@ -182,7 +221,7 @@ impl Compiler<'_, '_> {
         }
         self.scopes.push(Scope::new(&label));
         self.expr(expr, true, at)?;
-        let code = self.finish(at);
+        let code = self.finish(at)?;
         let value = vm::run(
             self.tx,
             Rc::new(Closure {
@@ -215,6 +254,8 @@ impl Compiler<'_, '_> {
                 continue;
             }
             let name = binding(p, at)?;
+            self.visit(p.span().unwrap_or(at))?;
+            self.tx.charge(name.len(), at)?;
             if scope.lookup(name).is_some() {
                 return Err(at.error(format!("duplicate parameter {name}")));
             }
@@ -225,7 +266,7 @@ impl Compiler<'_, '_> {
         }
         self.scopes.push(scope);
         self.body(body, true, at)?;
-        Ok(self.finish(at))
+        self.finish(at)
     }
 
     fn body(&mut self, forms: &[Value], tail: bool, at: &Span) -> Result<()> {
@@ -239,8 +280,7 @@ impl Compiler<'_, '_> {
         self.expr(last, tail, at)
     }
 
-    fn expr(&mut self, input: &Value, tail: bool, fallback: &Span) -> Result<()> {
-        let at = input.span().unwrap_or(fallback);
+    fn visit(&mut self, at: &Span) -> Result<()> {
         self.tx.nodes = self
             .tx
             .nodes
@@ -249,6 +289,12 @@ impl Compiler<'_, '_> {
         if self.tx.nodes.is_multiple_of(1024) {
             self.tx.poll(at)?;
         }
+        Ok(())
+    }
+
+    fn expr(&mut self, input: &Value, tail: bool, fallback: &Span) -> Result<()> {
+        let at = input.span().unwrap_or(fallback);
+        self.visit(at)?;
         if self.depth >= 96 {
             return Err(at.error("compiler nesting limit exceeded"));
         }
@@ -257,9 +303,9 @@ impl Compiler<'_, '_> {
         let at = form.span().unwrap_or(at);
         match &form.kind {
             Kind::Symbol(name) => {
-                let op = match self.resolve(name) {
+                let op = match self.resolve(name, at)? {
                     Some(p) => Op::Load(p),
-                    None => Op::Global(self.tx.global(name)),
+                    None => Op::Global(self.tx.global(name, at)?),
                 };
                 self.emit(op, at);
             }
@@ -307,7 +353,7 @@ impl Compiler<'_, '_> {
             Some("try") => self.try_expr(args, tail, at)?,
             Some("macro-function") => {
                 let name = symbol(single(args, at)?, at)?;
-                let slot = self.tx.global(name);
+                let slot = self.tx.global(name, at)?;
                 self.emit(Op::Transformer(slot), at);
             }
             Some("set!") => {
@@ -315,10 +361,11 @@ impl Compiler<'_, '_> {
                     return Err(at.error("expected (set! global value)"));
                 };
                 let name = symbol(key, at)?;
-                if self.resolve(name).is_some() {
+                if self.resolve(name, at)?.is_some() {
                     return Err(at.error("lexical bindings are immutable"));
                 }
-                let i = self.tx.global(name);
+                let i = self.tx.global(name, at)?;
+                self.tx.writable(i.index, key.span().unwrap_or(at))?;
                 self.expr(value, false, at)?;
                 self.emit(Op::Set(i), at);
             }
@@ -360,11 +407,11 @@ impl Compiler<'_, '_> {
         let jump = self.current().code.ops.len();
         self.emit(Op::Jump(0), at);
         self.current().code.ops[guard].0 = Op::Guard(jump + 1);
-        let start = self.current().bindings.len();
+        let start = self.current().locals.len();
         let local = self.current().local(name);
         self.emit(Op::StoreLocal(local), at);
         self.body(body, tail, at)?;
-        self.current().bindings.truncate(start);
+        self.current().restore(start);
         let end = self.current().code.ops.len();
         self.current().code.ops[jump].0 = Op::Jump(end);
         Ok(())
@@ -378,37 +425,31 @@ impl Compiler<'_, '_> {
             .as_list()
             .ok_or_else(|| at.error("expected list of bindings"))?;
         let mut names = Vec::new();
+        let mut seen = HashSet::new();
         for pair in pairs {
             let Some([key, value]) = pair.as_list() else {
                 return Err(at.error("expected (name value) binding"));
             };
             let name = binding(key, at)?;
-            if names.contains(&name) {
+            if !seen.insert(name) {
                 return Err(at.error(format!("duplicate binding {name}")));
             }
             names.push(name);
             self.expr(value, false, at)?;
         }
-        let start = self.current().bindings.len();
+        let start = self.current().locals.len();
         for name in names.into_iter().rev() {
             let i = self.current().local(name);
             self.emit(Op::StoreLocal(i), at);
         }
         self.body(body, tail, at)?;
-        self.current().bindings.truncate(start);
+        self.current().restore(start);
         Ok(())
     }
 
     fn quasi(&mut self, form: &Value, level: usize, fallback: &Span) -> Result<()> {
         let at = form.span().unwrap_or(fallback);
-        self.tx.nodes = self
-            .tx
-            .nodes
-            .checked_sub(1)
-            .ok_or_else(|| at.limit("compiler work limit exceeded"))?;
-        if self.tx.nodes.is_multiple_of(1024) {
-            self.tx.poll(at)?;
-        }
+        self.visit(at)?;
         if self.depth >= 96 {
             return Err(at.error("quasiquote nesting limit exceeded"));
         }

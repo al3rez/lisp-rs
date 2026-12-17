@@ -125,7 +125,8 @@ impl Reader<'_> {
                 }
             }
         };
-        Ok(Value::new(kind).at(self.source.span(start, self.pos)))
+        let span = self.source.span(start, self.pos);
+        Ok(Value::new(kind).checked(&span)?.at(span))
     }
     fn string(&mut self, start: usize) -> Result<String> {
         let mut out = String::new();

@@ -44,7 +44,10 @@ struct Slot {
 #[derive(Clone)]
 pub struct Image {
     interrupt: Interrupt,
-    indices: HashMap<String, usize>,
+    // Slots installed during bootstrap are host-owned. `register` and `bind`
+    // may replace them, but a Lisp submission may not.
+    standard_end: usize,
+    indices: HashMap<Rc<str>, usize>,
     names: Vec<Rc<str>>,
     slots: Vec<Slot>,
 }
@@ -67,6 +70,7 @@ impl Image {
     pub fn with_interrupt(interrupt: Interrupt) -> Self {
         let mut image = Self {
             interrupt: Interrupt::default(),
+            standard_end: 0,
             indices: HashMap::new(),
             names: Vec::new(),
             slots: Vec::new(),
@@ -81,6 +85,7 @@ impl Image {
         image
             .eval("<prelude>", include_str!("prelude.lisp"))
             .expect("valid embedded prelude");
+        image.standard_end = image.slots.len();
         image.interrupt = interrupt;
         image
     }
@@ -90,8 +95,9 @@ impl Image {
             return index;
         }
         let index = self.slots.len();
-        self.indices.insert(name.to_owned(), index);
-        self.names.push(name.into());
+        let name: Rc<str> = name.into();
+        self.indices.insert(name.clone(), index);
+        self.names.push(name);
         self.slots.push(Slot::default());
         index
     }
@@ -206,6 +212,11 @@ impl Image {
                 .get(name)
                 .and_then(|&i| tx.image.slots[i].value.clone())
                 .ok_or_else(|| at.error(format!("unbound global {name}")))?;
+            target.validate(&at)?;
+            for arg in args {
+                arg.validate(&at)?;
+                tx.charge(arg.weight, &at)?;
+            }
             let result = match target.kind {
                 Kind::Function(f) => vm::run(tx, f, args.to_vec(), &at),
                 Kind::Native(f) => f(args).map_err(|msg| at.error(msg))?.checked(&at),
@@ -310,26 +321,41 @@ impl Drop for Transaction<'_> {
     }
 }
 impl Transaction<'_> {
-    fn qualify(&self, name: &str) -> String {
+    fn qualify(&mut self, name: &str, at: &Span) -> Result<String> {
+        // A short input can reuse one long namespace prefix thousands of times.
+        // Account for it before allocating or interning the expanded path.
+        self.charge(name.len(), at)?;
         if name != "/" && name.contains('/') {
-            return name.to_owned();
+            return Ok(name.to_owned());
         }
         let core = format!("core/{name}");
-        if self.image.indices.get(&core).is_some_and(|&i| {
+        if self.image.indices.get(core.as_str()).is_some_and(|&i| {
             let slot = &self.image.slots[i];
             slot.value.is_some() || slot.transformer.is_some()
         }) {
-            core
+            Ok(core)
         } else {
-            format!("{}/{name}", self.ns)
+            self.charge(self.ns.len(), at)?;
+            Ok(format!("{}/{name}", self.ns))
         }
     }
-    fn global(&mut self, name: &str) -> Global {
-        let index = self.image.intern(&self.qualify(name));
-        Global {
+    fn global(&mut self, name: &str, at: &Span) -> Result<Global> {
+        let qualified = self.qualify(name, at)?;
+        let index = self.image.intern(&qualified);
+        Ok(Global {
             index,
             name: self.image.names[index].clone(),
+        })
+    }
+
+    fn writable(&self, index: usize, at: &Span) -> Result<()> {
+        if index < self.image.standard_end {
+            return Err(at.error(format!(
+                "{} is a read-only standard binding",
+                self.image.names[index]
+            )));
         }
+        Ok(())
     }
 }
 

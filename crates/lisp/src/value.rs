@@ -1,6 +1,7 @@
 use crate::{Span, bytecode::Closure};
 use std::{collections::BTreeMap, fmt, rc::Rc};
 
+pub(crate) const MAX_DEPTH: u16 = 256;
 pub(crate) const MAX_WEIGHT: usize = 4 * 1024 * 1024;
 
 pub type Native = fn(&[Value]) -> Result<Value, String>;
@@ -12,7 +13,7 @@ pub struct Value {
     origin: Option<Rc<Span>>,
     // Bound recursive formatting, equality and destruction even when a tail
     // loop constructs a deeply nested list or chain of captured closures.
-    depth: u16,
+    pub(crate) depth: u16,
     pub(crate) weight: usize,
 }
 
@@ -33,7 +34,10 @@ impl Value {
     pub(crate) fn new(kind: Kind) -> Self {
         // Count repeated references too. A small shared tree can take
         // exponential time and space to print, compare or encode.
-        let mut depth = 1;
+        let mut depth = match &kind {
+            Kind::Function(f) => f.code.depth.saturating_add(1),
+            _ => 1,
+        };
         let mut weight = size_of::<Value>();
         let mut child = |v: &Value, key: usize| {
             depth = depth.max(v.depth.saturating_add(1));
@@ -54,13 +58,18 @@ impl Value {
         }
     }
     pub(crate) fn checked(self, at: &Span) -> crate::source::Result<Self> {
-        if self.depth > 256 {
+        self.validate(at)?;
+        Ok(self)
+    }
+
+    pub(crate) fn validate(&self, at: &Span) -> crate::source::Result<()> {
+        if self.depth > MAX_DEPTH {
             return Err(at.error("value nesting limit exceeded"));
         }
         if self.weight > MAX_WEIGHT {
             return Err(at.error("value size limit exceeded"));
         }
-        Ok(self)
+        Ok(())
     }
     pub(crate) fn at(mut self, span: Span) -> Self {
         self.origin = Some(Rc::new(span));

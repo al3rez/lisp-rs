@@ -40,13 +40,16 @@ The host validates the response and the proposed state before committing.
 Failure, cancellation, an invalid response or a non-2xx result discards the fork.
 A lost connection can hide a committed response. Read the current state before
 retrying a mutation. The editor checks the previous product value to reject
-conflicting edits. The direct PUT and DELETE API is for trusted local use.
+conflicting edits. An edit must have exactly two keys, `expected` and `next`.
+Use JSON null for a missing prior product on creation, or for `next` on a
+deliberate deletion. Duplicate JSON keys are rejected. The direct PUT and
+DELETE API is for trusted local use.
 
 ## Startup, monitoring and shutdown
 
 Follow the [README](README.md) for first startup. Use a short local path for the
 Unix socket. Give the service identity a private directory with mode 0700 on a
-local filesystem. The service holds an exclusive lock and uses SQLite with WAL
+local filesystem with hard links and directory fsync. The service holds an exclusive lock and uses SQLite with WAL
 and FULL synchronization. Keep source, state, snapshots and credentials private.
 For ordinary restarts use `target/release/lisp-rs app - instance 8080`.
 
@@ -55,12 +58,19 @@ stop admission and drain accepted work. A hard kill can leave a stale socket.
 The next owner recovers from SQLite and replaces the socket after acquiring
 the lock. Do not run a second writer or edit the live database by hand.
 
-Poll `GET /health` in the shop and `lisp-rs status instance`. Status reports the
-current and oldest retained release, requests handled by this process and 5xx
-responses from the image. Counters reset on restart and exclude rejected
-requests before dispatch. Monitor transport errors, latency, 401s and 503s
-at the proxy and free disk space on the host. Stderr includes release numbers
-and request failure events. Never log access tokens or body contents.
+Use `GET /health` for the shop's HTTP path. The owner has three deeper checks.
+
+- `lisp-rs status instance` shows current and oldest releases, dispatched
+  requests and image 5xx responses. Counters reset on restart.
+- `lisp-rs probe instance` checks the database identity, available filesystem
+  blocks and mount flags, obtains a SQLite writer lock, compares durable code
+  and state with the running image and invokes its read-only check. It exits
+  nonzero on failure. It cannot guarantee that a future commit fits or that a
+  disk will sync. Monitor free space, quotas and I/O errors independently.
+- `lisp-rs metrics instance` reads process counters and latency histograms
+  over the owner socket, bypassing the job queue. HTTP timing ends before
+  response transmission. Also collect latency, auth failures and 5xx rates at
+  the proxy. Never log access tokens or request bodies.
 
 Use `lisp-rs cancel instance` to request cooperative interruption of the currently
 executing Lisp transaction. The signal bypasses the job queue. It does not
@@ -69,10 +79,9 @@ after any timeout. Keep a second terminal available for recovery.
 
 ## Releases and recovery
 
-1. Check `lisp-rs status instance` and record the current version. Create a
-   snapshot with `lisp-rs snapshot instance before-change`. Use a unique name
-   with letters, digits or hyphens. Copy the resulting private file to the
-   approved backup destination and test its restore separately.
+1. Check `lisp-rs status instance` and record the current version. Take a
+   verified backup as below. A local `lisp-rs snapshot instance before-change`
+   also works for an extra on-disk copy, but shares the instance failure domain.
 2. Publish the complete release with `lisp-rs publish instance 1 app.lisp`
    using the actual current version in place of 1. A stale version is rejected.
    The server re-expands every macro and runs the check before changing the live
@@ -82,28 +91,74 @@ after any timeout. Keep a second terminal available for recovery.
    current state and creates a new version. Rollback preserves catalog changes.
    An incompatible release is rejected. Plan a separate data migration when
    schemas diverge.
-4. To restore **data**, use an empty private directory. Do not overwrite a live
-   database or mix a snapshot with an old WAL. For example, run the following
-   from the project root and check the restored storefront on a separate port.
+
+### Backup and restore drill
+
+Run these as the owner. Use a private, independently protected backup directory.
+The commands below use temporary paths to rehearse locally. The online backup
+uses SQLite [VACUUM INTO](https://sqlite.org/lang_vacuum.html), then checks
+integrity, release history and the application before installing the archive.
+Keep its printed digest in a separate trusted record. A digest supplied by an
+untrusted source does not authenticate code. Only restore trusted Lisp images.
 
 ```sh
-restore=$(mktemp -d /tmp/lisp-restore.XXXXXXXX)
-install -m 600 instance/snapshot-before-change.sqlite3 "$restore/image.sqlite3"
-target/release/lisp-rs app - "$restore" 8081
+bin=target/release/lisp-rs
+store=$(mktemp -d /tmp/shop-backup.XXXXXXXX)
+archive="$store/image.sqlite3"
+"$bin" backup instance "$archive" > "$store/receipt.json"
+digest=$(python3 -c 'import json,sys; print(json.load(sys.stdin)["sha256"])' < "$store/receipt.json")
+"$bin" verify-backup "$archive" "$digest"
+rehearsal=$(mktemp -d /tmp/shop-drill.XXXXXXXX)
+"$bin" restore "$archive" "$digest" "$rehearsal/restored"
+"$bin" app - "$rehearsal/restored" 8081
 ```
 
-The new directory receives its own access key. A snapshot includes the release
-history and application data, excluding the write token. To rotate an instance
-credential, stop it, move the old token to protected storage, restart, distribute
-the new key through a secure channel and test it. Existing browser forms must
-use the replacement key.
+Verify the restored shop, release number, expected catalog, readiness and an
+authorized test edit on the isolated copy. Restore requires a new directory.
+It checks a private copy against the expected SHA-256 before executing the
+release, ignoring any journal files next to the archive. Do not overwrite a
+live database. For real recovery, account for edits since the backup, stop
+the old writer before cutover, keep its directory for investigation and
+switch traffic only after validation. Securely dispose of drill copies.
+
+The archive includes application data and release history. It excludes the
+write token. First boot creates a fresh key. To rotate an existing credential,
+stop the service, move the old token to protected storage, restart and test
+the new key. Send it to the merchant through a secure channel.
+
+### Optional Linux supervision
+
+[Service templates](ops/systemd) target a single Linux store. They are examples
+for operator review. Running the test scripts does not install or enable units.
+
+1. Provide a dedicated `lisp-rs` user and group, a root-owned Linux binary at
+   `/usr/local/bin/lisp-rs`, Python 3.9+ and executable [maintain.py](ops/maintain.py)
+   as `/usr/local/libexec/lisp-maintain`. Initialize or restore
+   `/var/lib/lisp-rs` as the service user before starting the service. Stop the
+   bootstrap process. The service reopens an existing database on port 8080.
+2. Provide a separate, protected POSIX volume at `/mnt/lisp-backup` with a
+   service-owned `store` subdirectory (0700). The hourly timer refuses a missing
+   mount. The job verifies each archive independently and writes `receipt.json`
+   only on success. Incomplete directories are ineligible for recovery. Record
+   the receipt separately, configure retention and immutable off-host copies,
+   monitor capacity and rehearse restores. The job never deletes older backups.
+3. Give the service write access to `/var/lib/lisp-metrics` and the node_exporter
+   textfile collector read access. The monitor atomically refreshes `lisp.prom`
+   every 30 seconds. A failed probe writes readiness zero. A failed backup
+   leaves the last successful timestamp unchanged. Install the service and
+   timers under the supervisor only after reviewing paths, limits and owners.
+4. Configure [alert rules](ops/alerts.yml) for a single store per monitoring
+   scope. Route and test notifications. Check availability and storage first
+   on a critical alert. For stale backups verify mount health, capacity and
+   the latest successful receipt. On overload check queue and proxy latency
+   before adjusting admission limits. Inspect logs for failed release versions.
 
 ## Transport limits
 
 The application listens on IPv4 loopback. The versioned Unix socket checks peer
 UID and directory permissions. A client sends one command followed by a write
 half-close and reads `ok` or `error` through EOF. Commands start with `LISP/1`
-followed by STATUS, CANCEL, SNAPSHOT name, ROLLBACK current target, or PUBLISH
+followed by STATUS, PROBE, METRICS, CANCEL, SNAPSHOT name, ROLLBACK current target, or PUBLISH
 current plus a newline and complete source. The development command `serve`
 uses raw evaluation instead of this publication protocol.
 
@@ -127,19 +182,28 @@ monitoring and tested backup destination.
 
 ## Reproducing the checks
 
-- `scripts/verify.sh` uses Cargo, rustfmt, Clippy, cargo-audit, Bash and curl.
-  It runs the normal suites and the explicitly selected load test, then audits
+- `scripts/verify.sh` uses Cargo, rustfmt, Clippy, cargo-audit, Python 3.9+, Bash and curl.
+  It runs both suites, demos, recovery drill and packed editor load test, then audits
   the lockfile against refreshed RustSec data. Use
   `LISP_SOAK_ROUNDS=100000 scripts/verify.sh` for 400,000 requests. Four clients
   each update one product every tenth request while an operator alternates
   releases. Latencies include loopback connection setup and queueing. The test
   verifies counters, history retention and final values after a forced restart.
-  Use the separate 100-product test to exercise full catalog capacity.
+  The separate `python3 scripts/recovery-test.py` drill interrupts 12 pairs of
+  publication and edit requests before reading either reply. It verifies the
+  recovered catalog, version and template, then retries the conditional edit.
+  By default the load test preloads 96 products and adds four more. It serves the
+  storefront and editor and checks optimistic POST updates at full capacity.
 - `scripts/linux-amd64.sh` uses Docker, Python 3 and Cargo. It vendors locked
   sources in a temporary directory. The pinned Linux container runs with
   networking disabled and a read-only source mount. It runs the release suite,
-  proxy smoke test with hostname verification, load test and benchmarks. On an
-  ARM Mac this is emulated x86-64 and provides portability evidence only.
+  proxy smoke test with hostname verification, a disk-full test on a disposable
+  tmpfs, the load test and benchmarks. On an ARM Mac this is emulated x86-64 and provides portability evidence only.
+- `scripts/verify-ops.sh` checks systemd syntax, all five Prometheus alert
+  expressions, exported metrics and the recovery drill. Docker builds a local
+  Debian validator with systemd unless `LISP_SYSTEMD_IMAGE` names one. The
+  containers run offline after images are prepared. Syntax checks do not
+  exercise actual supervisor restarts or notification routing.
 - Build the release binary, then run `node scripts/browser-test.cjs` with
   Playwright 1.59.1 available to Node. Set CHROME_PATH to a Chrome executable
   or use Playwright's Chromium. This uses temporary state and checks the editor

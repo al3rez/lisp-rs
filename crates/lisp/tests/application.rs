@@ -297,7 +297,20 @@ fn catalog_soak() {
         .unwrap_or(1000);
     assert!(rounds >= 10);
     let dir = Directory::new("soak");
-    let app = Running::start(&dir, SEED);
+    let packed = std::env::var("LISP_SOAK_BUNDLE").ok();
+    let seed = packed.as_deref().unwrap_or(SEED);
+    let base = fs::read_to_string(seed).unwrap();
+    let next = format!("{base}\n{FEATURE}");
+    let editor = packed.is_some();
+    let app = Running::start(&dir, seed);
+    let preload = std::env::var("LISP_SOAK_PRELOAD")
+        .map(|v| v.parse::<usize>().unwrap())
+        .unwrap_or(0);
+    assert!(preload <= 96);
+    for i in 0..preload {
+        app.put(&format!("fixed-{i}"));
+    }
+    let gate = std::sync::Barrier::new(5);
     let start = Instant::now();
     let mut reads = vec![];
     let mut writes = vec![];
@@ -306,16 +319,28 @@ fn catalog_soak() {
         let clients: Vec<_> = (0..4)
             .map(|n| {
                 let app = &app;
+                let gate = &gate;
                 s.spawn(move || {
+                    let mut expected = Value::Null;
+                    gate.wait();
                     let mut reads = vec![];
                     let mut writes = vec![];
                     for i in 0..rounds {
                         let t = Instant::now();
                         if i % 10 == 0 {
                             let p = json!({"sku":n.to_string(),"cents":i,"title":"Reload test"});
-                            let body = app.request("PUT", "/products", &p.to_string(), true, 200);
+                            let body = if editor {
+                                let edit = json!({"expected":expected,"next":p});
+                                app.request("POST", "/edit", &edit.to_string(), true, 200)
+                            } else {
+                                app.request("PUT", "/products", &p.to_string(), true, 200)
+                            };
                             assert_eq!(serde_json::from_str::<Value>(&body).unwrap(), p);
+                            expected = p;
                             writes.push(t.elapsed());
+                        } else if editor && i % 10 == 1 {
+                            assert!(app.get("/edit").contains("Store editor"));
+                            reads.push(t.elapsed());
                         } else {
                             let html = app.get("/");
                             assert!(html.contains("Reload test"));
@@ -326,12 +351,9 @@ fn catalog_soak() {
                 })
             })
             .collect();
+        gate.wait();
         for i in 1..=rounds / 5 {
-            let code = if i % 2 == 0 {
-                SHOP.to_string()
-            } else {
-                format!("{SHOP}{FEATURE}")
-            };
+            let code = if i % 2 == 0 { &base } else { &next };
             let t = Instant::now();
             let result = app.control(&format!("LISP/1 PUBLISH {i}\n{code}"));
             assert_eq!(result, format!("ok {}\n", i + 1));
@@ -350,16 +372,306 @@ fn catalog_soak() {
         (rounds * 4) as f64 / start.elapsed().as_secs_f64()
     );
     report("GET", reads);
-    report("PUT", writes);
+    report(if editor { "POST /edit" } else { "PUT" }, writes);
     report("publish", publishes);
     let status = app.status();
     assert_eq!(status["errors"], 0);
+    assert_eq!(status["requests"], rounds * 4 + preload);
+    assert!(app.control("LISP/1 PROBE").starts_with("ok "));
     assert_eq!(status["version"], rounds / 5 + 1);
     assert_eq!(status["oldest"], (rounds / 5 + 1).saturating_sub(31).max(1));
     drop(app);
     let restarted = Running::start(&dir, "-");
+    if editor {
+        assert!(restarted.get("/edit").contains("Store editor"));
+    }
     let state: Value = serde_json::from_str(&restarted.get("/products")).unwrap();
+    assert_eq!(state.as_object().unwrap().len(), preload + 4);
     for n in 0..4 {
         assert_eq!(state[n.to_string()]["cents"], (rounds - 1) / 10 * 10);
     }
+}
+
+#[test]
+fn malformed_edit_cannot_delete_or_insert_a_product() {
+    let dir = Directory::new("edit-keys");
+    let app = Running::start(&dir, SEED);
+    let editor = include_str!("../../../examples/editor/editor.lisp");
+    let assets = r#"(def editor-html "") (def editor-js "") (def editor-css "")"#;
+    assert_eq!(
+        app.control(&format!("LISP/1 PUBLISH 1\n{SHOP}\n{assets}\n{editor}")),
+        "ok 2\n"
+    );
+    app.put("one");
+    let original = app.get("/products");
+    let before = &serde_json::from_str::<Value>(&original).unwrap()["one"];
+    for bad in [
+        json!({"expected":before,"typo":null}),
+        json!({"typo":null,"next":{"sku":"two","title":"Milk","cents":203}}),
+    ] {
+        app.request("POST", "/edit", &bad.to_string(), true, 422);
+    }
+    app.request(
+        "POST",
+        "/edit",
+        &format!(r#"{{"expected":{before},"next":{before},"next":null}}"#),
+        true,
+        400,
+    );
+    assert_eq!(app.get("/products"), original);
+    app.request(
+        "POST",
+        "/edit",
+        &json!({"expected":before,"next":null}).to_string(),
+        true,
+        200,
+    );
+    assert_eq!(app.get("/products"), "{}");
+}
+
+#[test]
+fn missing_or_bad_seed_does_not_leave_a_database_or_credentials() {
+    let dir = Directory::new("seed");
+    let missing = dir.0.join("absent");
+    let result = Command::new(BIN)
+        .args(["app", "-"])
+        .arg(&missing)
+        .output()
+        .unwrap();
+    assert!(!result.status.success() && !missing.exists());
+    let bad = dir.0.join("bad.lisp");
+    fs::write(&bad, "(defn request (x) x)").unwrap();
+    let result = Command::new(BIN)
+        .arg("app")
+        .arg(bad)
+        .arg(&dir.0)
+        .output()
+        .unwrap();
+    assert!(!result.status.success());
+    for file in ["image.sqlite3", "write.token", "control.sock"] {
+        assert!(!dir.0.join(file).exists());
+    }
+    let app = Running::start(&dir, SEED);
+    app.put("a");
+    drop(app);
+    fs::rename(dir.0.join("image.sqlite3"), dir.0.join("moved.sqlite3")).unwrap();
+    let result = Command::new(BIN)
+        .args(["app", SEED])
+        .arg(&dir.0)
+        .output()
+        .unwrap();
+    assert!(!result.status.success());
+    assert!(!dir.0.join("image.sqlite3").exists());
+}
+
+#[test]
+fn independent_online_backup_can_be_pinned_and_restored_without_overwrites() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = Directory::new("online");
+    let destination = Directory::new("archives");
+    let app = Running::start(&dir, SEED);
+    app.put("first");
+    assert_eq!(
+        app.control(&format!("LISP/1 PUBLISH 1\n{SHOP}{FEATURE}")),
+        "ok 2\n"
+    );
+    let backup = destination.0.join("shop.db");
+    let create = || {
+        Command::new(BIN)
+            .arg("backup")
+            .arg(&dir.0)
+            .arg(&backup)
+            .output()
+            .unwrap()
+    };
+    let result = thread::scope(|scope| {
+        scope.spawn(|| {
+            for n in 0..20 {
+                app.put(&format!("sku-{n}"));
+            }
+        });
+        create()
+    });
+    assert!(
+        result.status.success(),
+        "{:?}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let receipt: Value = serde_json::from_slice(&result.stdout).unwrap();
+    let sha = receipt["sha256"].as_str().unwrap();
+    assert_eq!(receipt["version"], 2);
+    assert_eq!(
+        backup.metadata().unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    assert!(!create().status.success());
+    let verify = || {
+        Command::new(BIN)
+            .arg("verify-backup")
+            .arg(&backup)
+            .arg(sha)
+            .output()
+            .unwrap()
+    };
+    assert!(verify().status.success());
+    let restore = |path: &std::path::Path| {
+        Command::new(BIN)
+            .arg("restore")
+            .arg(&backup)
+            .arg(sha)
+            .arg(path)
+            .output()
+            .unwrap()
+    };
+    assert!(!restore(&dir.0).status.success());
+    assert_eq!(app.get("/").matches("<mark>").count(), 21);
+    let new_dir = Directory(destination.0.join("copy"));
+    assert!(restore(&new_dir.0).status.success());
+    assert!(!new_dir.0.join("write.token").exists());
+    let copy = Running::start(&new_dir, "-");
+    assert_ne!(app.token, copy.token);
+    assert!(copy.get("/").contains("<mark>$3.05</mark>"));
+    let products: Value = serde_json::from_str(&copy.get("/products")).unwrap();
+    assert!(products.get("first").is_some());
+    for n in 0..products.as_object().unwrap().len() - 1 {
+        assert!(products.get(format!("sku-{n}")).is_some());
+    }
+    // Even a byte change in an otherwise readable page invalidates the digest.
+    let mut bytes = fs::read(&backup).unwrap();
+    bytes[500] ^= 1;
+    fs::write(&backup, bytes).unwrap();
+    let failure = verify();
+    assert!(!failure.status.success());
+    assert!(String::from_utf8_lossy(&failure.stderr).contains("checksum mismatch"));
+    let bad = destination.0.join("invalid");
+    assert!(!restore(&bad).status.success());
+    assert!(!bad.exists());
+    let unavailable = destination.0.join("missing/backup.db");
+    let failure = Command::new(BIN)
+        .arg("backup")
+        .arg(&dir.0)
+        .arg(&unavailable)
+        .output()
+        .unwrap();
+    assert!(!failure.status.success() && !unavailable.exists());
+    assert_eq!(app.get("/").matches("<mark>").count(), 21);
+}
+
+#[test]
+fn valid_checksum_cannot_mask_an_invalid_release_or_broken_foreign_key() {
+    use sha2::{Digest, Sha256};
+    let dir = Directory::new("semantic");
+    let app = Running::start(&dir, SEED);
+    assert!(app.control("LISP/1 SNAPSHOT offline").starts_with("ok "));
+    let copy = dir.0.join("snapshot-offline.sqlite3");
+    for sql in [
+        "UPDATE releases SET source='(defn check () false)'",
+        "PRAGMA foreign_keys=OFF; DELETE FROM releases;",
+    ] {
+        rusqlite::Connection::open(&copy)
+            .unwrap()
+            .execute_batch(sql)
+            .unwrap();
+        let hash = Sha256::digest(fs::read(&copy).unwrap())
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>();
+        let result = Command::new(BIN)
+            .arg("verify-backup")
+            .arg(&copy)
+            .arg(hash)
+            .output()
+            .unwrap();
+        assert!(!result.status.success());
+        assert!(!String::from_utf8_lossy(&result.stderr).contains("checksum mismatch"));
+    }
+}
+
+#[test]
+fn private_metrics_cover_rejections_releases_and_lock_contention() {
+    let dir = Directory::new("metrics");
+    let app = Running::start(&dir, SEED);
+    assert!(app.control("LISP/1 PROBE").starts_with("ok "));
+    app.request("PUT", "/products", "{}", false, 401);
+    app.request("GET", "/metrics", "", false, 404);
+    app.put("private-sku");
+    assert!(app.control("LISP/1 PUBLISH 1\n(").starts_with("error "));
+    assert_eq!(
+        app.control(&format!("LISP/1 PUBLISH 1\n{SHOP}{FEATURE}")),
+        "ok 2\n"
+    );
+    let db = rusqlite::Connection::open(dir.0.join("image.sqlite3")).unwrap();
+    db.execute_batch("BEGIN IMMEDIATE").unwrap();
+    // GET traffic can still flow when the process can't obtain the writer lock.
+    assert!(app.get("/products").contains("private-sku"));
+    assert!(app.control("LISP/1 PROBE").starts_with("error "));
+    db.execute_batch("ROLLBACK").unwrap();
+    assert!(app.control("LISP/1 PROBE").contains("\"ready\":true"));
+    let metrics = Command::new(BIN)
+        .arg("metrics")
+        .arg(&dir.0)
+        .output()
+        .unwrap();
+    assert!(metrics.status.success());
+    let text = String::from_utf8(metrics.stdout).unwrap();
+    for expected in [
+        "lisp_release_version 2",
+        "lisp_releases_total 1",
+        "lisp_release_failures_total 1",
+        "lisp_probe_failures_total 1",
+        "lisp_db_errors_total 1",
+        "lisp_http_responses_total{class=\"2xx\"} 2",
+        "lisp_http_responses_total{class=\"4xx\"} 2",
+        "lisp_http_unauthorized_total 1",
+        "lisp_http_request_seconds_count 4",
+        "lisp_http_request_seconds_bucket{le=\"+Inf\"} 4",
+        "lisp_publication_seconds_count 2",
+    ] {
+        assert!(
+            text.lines().any(|x| x == expected),
+            "missing {expected} in {text}"
+        );
+    }
+    assert!(!text.contains("private-sku") && !text.contains(&app.token));
+}
+
+#[test]
+fn detached_database_stops_writes_and_fails_readiness() {
+    let dir = Directory::new("detached");
+    let app = Running::start(&dir, SEED);
+    let db = dir.0.join("image.sqlite3");
+    let offline = dir.0.join("offline.sqlite3");
+    fs::rename(&db, &offline).unwrap();
+    assert!(app.control("LISP/1 PROBE").starts_with("error "));
+    assert!(
+        app.control(&format!("LISP/1 PUBLISH 1\n{SHOP}"))
+            .starts_with("error ")
+    );
+    app.request(
+        "PUT",
+        "/products",
+        r#"{"sku":"a","title":"Apple","cents":99}"#,
+        true,
+        500,
+    );
+    assert_eq!(app.get("/products"), "{}");
+    fs::rename(&offline, &db).unwrap();
+    assert!(app.control("LISP/1 PROBE").starts_with("ok "));
+}
+
+#[test]
+fn monitor_can_scrape_during_blocked_probe() {
+    let dir = Directory::new("blocked-probe");
+    let app = Running::start(&dir, SEED);
+    let db = rusqlite::Connection::open(dir.0.join("image.sqlite3")).unwrap();
+    db.execute_batch("BEGIN IMMEDIATE").unwrap();
+    thread::scope(|scope| {
+        let waiting = scope.spawn(|| app.control("LISP/1 PROBE"));
+        assert!(
+            app.control("LISP/1 METRICS")
+                .contains("lisp_http_request_seconds_count")
+        );
+        assert!(waiting.join().unwrap().starts_with("error "));
+    });
+    db.execute_batch("ROLLBACK").unwrap();
 }

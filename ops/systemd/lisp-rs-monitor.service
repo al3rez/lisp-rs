@@ -1,0 +1,17 @@
+[Unit]
+Description=Probe Lisp writer and export textfile metrics
+After=lisp-rs.service
+
+[Service]
+Type=oneshot
+User=lisp-rs
+Group=lisp-rs
+ExecStart=/usr/local/libexec/lisp-maintain monitor /var/lib/lisp-rs /var/lib/lisp-metrics
+TimeoutStartSec=30
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/lisp-metrics
+ProtectHome=yes
+PrivateTmp=yes
+PrivateNetwork=yes
+RestrictAddressFamilies=AF_UNIX

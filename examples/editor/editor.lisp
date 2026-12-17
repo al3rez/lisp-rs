@@ -5,7 +5,7 @@
   (if (object? body)
     (let ((expected (map/get body "expected"))
           (next (map/get body "next")))
-      (if (all (= (count body) 2)
+      (if (all (= (map/keys body) '("expected" "next"))
                (if expected (valid-product expected) (= expected nil))
                (if next (valid-product next) (all (= next nil) expected))
                (if (all expected next)

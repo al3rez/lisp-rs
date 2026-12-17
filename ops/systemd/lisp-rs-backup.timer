@@ -1,0 +1,9 @@
+[Unit]
+Description=Back up the store hourly
+
+[Timer]
+OnCalendar=hourly
+Persistent=yes
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,22 @@
+[Unit]
+Description=Export and verify a consistent Lisp image
+RequiresMountsFor=/mnt/lisp-backup
+AssertPathIsMountPoint=/mnt/lisp-backup
+After=lisp-rs.service
+
+[Service]
+Type=oneshot
+User=lisp-rs
+Group=lisp-rs
+UMask=0077
+ExecStart=/usr/local/libexec/lisp-maintain backup /var/lib/lisp-rs /var/lib/lisp-metrics /mnt/lisp-backup/store
+TimeoutStartSec=300
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/mnt/lisp-backup/store /var/lib/lisp-metrics
+ProtectHome=yes
+PrivateTmp=yes
+PrivateNetwork=yes
+RestrictAddressFamilies=AF_UNIX
+MemoryMax=512M
+LimitCORE=0

@@ -1,7 +1,11 @@
 #[cfg(unix)]
 mod app;
 #[cfg(unix)]
+mod metrics;
+#[cfg(unix)]
 mod server;
+#[cfg(unix)]
+mod storage;
 
 use lisp_rs::Image;
 use std::{
@@ -19,8 +23,13 @@ const USAGE: &str = "Usage: lisp-rs [FILE]
        lisp-rs publish DIR EXPECTED_VERSION FILE
        lisp-rs rollback DIR EXPECTED_VERSION TARGET_VERSION
        lisp-rs status DIR
+       lisp-rs probe DIR
+       lisp-rs metrics DIR
        lisp-rs cancel DIR
-       lisp-rs snapshot DIR NAME";
+       lisp-rs snapshot DIR NAME
+       lisp-rs backup DIR ARCHIVE
+       lisp-rs verify-backup ARCHIVE SHA256
+       lisp-rs restore ARCHIVE SHA256 NEW_DIR";
 
 fn main() -> ExitCode {
     match run() {
@@ -74,10 +83,22 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             )?;
         }
         #[cfg(unix)]
+        [cmd, dir, file] if cmd == "backup" => storage::backup(Path::new(dir), Path::new(file))?,
+        #[cfg(unix)]
+        [cmd, file, hash] if cmd == "verify-backup" => {
+            storage::restore(Path::new(file), hash, None)?
+        }
+        #[cfg(unix)]
+        [cmd, file, hash, dir] if cmd == "restore" => {
+            storage::restore(Path::new(file), hash, Some(Path::new(dir)))?
+        }
+        #[cfg(unix)]
         [cmd, dir, rest @ ..] => {
             let path = Path::new(dir);
             let message = match (cmd.as_str(), rest) {
                 ("cancel", []) => "LISP/1 CANCEL".into(),
+                ("probe", []) => "LISP/1 PROBE".into(),
+                ("metrics", []) => "LISP/1 METRICS".into(),
                 ("status", []) => "LISP/1 STATUS".into(),
                 ("snapshot", [name]) => format!("LISP/1 SNAPSHOT {name}"),
                 ("publish", [expected, file]) => format!(

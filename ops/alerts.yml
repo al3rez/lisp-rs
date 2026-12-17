@@ -1,0 +1,30 @@
+groups:
+  - name: lisp-store
+    rules:
+      - alert: LispImageUnavailable
+        expr: lisp_ready == 0 or time() - lisp_collected_timestamp_seconds > 120 or absent(lisp_ready)
+        for: 1m
+        labels: { severity: critical }
+        annotations:
+          summary: The Lisp writer or its metrics collector is unavailable
+      - alert: LispBackupOverdue
+        expr: time() - lisp_backup_last_success_timestamp_seconds > 5400 or absent(lisp_backup_last_success_timestamp_seconds)
+        for: 5m
+        labels: { severity: critical }
+        annotations:
+          summary: No recently verified Lisp backup
+      - alert: LispStorageError
+        expr: increase(lisp_db_errors_total[5m]) > 0
+        labels: { severity: critical }
+        annotations:
+          summary: A database operation failed
+      - alert: LispCapacity
+        expr: increase(lisp_queue_overflows_total[5m]) + increase(lisp_connections_refused_total[5m]) + increase(lisp_http_timeouts_total[5m]) > 0
+        labels: { severity: warning }
+        annotations:
+          summary: Requests are being refused or timing out
+      - alert: LispServerErrors
+        expr: increase(lisp_http_responses_total{class="5xx"}[5m]) > 0
+        labels: { severity: warning }
+        annotations:
+          summary: The server returned an error response

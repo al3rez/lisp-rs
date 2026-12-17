@@ -1,0 +1,33 @@
+[Unit]
+Description=Lisp storefront image
+After=local-fs.target
+AssertPathExists=/var/lib/lisp-rs/image.sqlite3
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+[Service]
+Type=exec
+User=lisp-rs
+Group=lisp-rs
+UMask=0077
+StateDirectory=lisp-rs
+StateDirectoryMode=0700
+ExecStart=/usr/local/bin/lisp-rs app - /var/lib/lisp-rs 8080
+Restart=on-failure
+RestartSec=2
+TimeoutStopSec=20
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+RestrictAddressFamilies=AF_UNIX AF_INET
+IPAddressDeny=any
+IPAddressAllow=localhost
+MemoryMax=512M
+TasksMax=32
+LimitNOFILE=1024
+LimitCORE=0
+
+[Install]
+WantedBy=multi-user.target

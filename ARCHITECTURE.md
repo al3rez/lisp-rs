@@ -81,6 +81,12 @@ and check as recovery. This pays compilation cost on changed writes and prevents
 a successful update from leaving unusable data. Recovery reads the committed
 source and state. No native pointers or live stacks are serialized.
 
+The writer publishes only after a SQLite WAL commit with FULL synchronization.
+An independent reader can export a consistent copy while the writer serves
+requests. Restore checks the expected digest and runs the boot checks in
+isolation before installing a fresh database. Readiness traverses the owner
+queue. Metrics and cancellation bypass it so they work during a slow call.
+
 The browser example packages the editor, styles, JavaScript and Lisp together.
 A merchant submits data only. The Lisp route generator, catalog validation and
 page templates execute inside the image. Operations and remaining release

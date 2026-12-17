@@ -1,6 +1,7 @@
 //! All listeners stay local. I/O workers hand bounded, owned messages to a
 //! single image owner. No Lisp object, connection or transaction crosses tasks.
 use super::app::{self, App};
+use super::metrics::Metrics;
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::{
     Request, Response,
@@ -122,10 +123,24 @@ enum Job {
     Control(String, oneshot::Sender<Result<String, String>>),
     Request(Http, oneshot::Sender<Reply>),
 }
-type Queue = mpsc::Sender<Job>;
+#[derive(Clone)]
+struct Queue {
+    sender: mpsc::Sender<Job>,
+    metrics: Arc<Metrics>,
+}
+
+impl Queue {
+    fn push(&self, job: Job) -> bool {
+        if self.sender.try_send(job).is_err() {
+            self.metrics.queue_full.inc();
+            return false;
+        }
+        true
+    }
+}
 
 impl Mode {
-    fn dispatch(&mut self, job: Job) {
+    fn dispatch(&mut self, job: Job, metrics: &Metrics) {
         match job {
             Job::Control(source, tx) if !tx.is_closed() => {
                 let result = match self {
@@ -133,7 +148,7 @@ impl Mode {
                         .eval("<socket>", &source)
                         .map(|x| x.to_string())
                         .map_err(|e| e.to_string()),
-                    Self::App(app) => app.control(&source).map_err(|e| e.to_string()),
+                    Self::App(app) => app.control(&source, metrics).map_err(|e| e.to_string()),
                 };
                 let _ = tx.send(result);
             }
@@ -153,7 +168,7 @@ impl Mode {
                             }
                         }
                     }
-                    Self::App(app) => app.handle(request),
+                    Self::App(app) => app.handle(request, metrics),
                 };
                 let _ = tx.send(reply);
             }
@@ -203,14 +218,22 @@ async fn listen(
         Mode::Demo(image) => image.interrupt(),
         Mode::App(app) => app.interrupt(),
     };
-    let (queue, mut jobs) = mpsc::channel(32);
+    let metrics = Arc::new(Metrics::new(match &mode {
+        Mode::App(app) => app.version as u64,
+        Mode::Demo(_) => 0,
+    }));
+    let (sender, mut jobs) = mpsc::channel(32);
+    let queue = Queue {
+        sender,
+        metrics: metrics.clone(),
+    };
     let term = signal(SignalKind::terminate())?;
     let stop = signal(SignalKind::interrupt())?;
     println!("http://{}", web.local_addr()?);
     io::stdout().flush()?;
     let network = tokio::spawn(accept(web, control, queue, secret, interrupt, [term, stop]));
     while let Some(job) = jobs.recv().await {
-        mode.dispatch(job);
+        mode.dispatch(job, &metrics);
     }
     network.await.map_err(io::Error::other)?
 }
@@ -226,6 +249,8 @@ async fn accept(
     let mut tasks = JoinSet::new();
     let connections = Arc::new(Semaphore::new(64));
     let editors = Arc::new(Semaphore::new(4));
+    let mut retry_web = tokio::time::Instant::now();
+    let mut retry_control = retry_web;
     loop {
         tokio::select! {
             _ = term.recv() => break,
@@ -233,19 +258,44 @@ async fn accept(
             Some(result) = tasks.join_next() => if let Err(e) = result {
                 eprintln!("connection task: {e}");
             },
-            connection = web.accept() => {
-                let (stream, _) = connection?;
-                let Ok(permit) = connections.clone().try_acquire_owned() else { continue };
+            connection = async {
+                if retry_web > tokio::time::Instant::now() { tokio::time::sleep_until(retry_web).await; }
+                web.accept().await
+            } => {
+                let Ok((stream, _)) = connection else {
+                    queue.metrics.accept_errors.inc();
+                    retry_web = tokio::time::Instant::now() + Duration::from_millis(100);
+                    continue;
+                };
+                let Ok(permit) = connections.clone().try_acquire_owned() else {
+                    queue.metrics.saturated.inc();
+                    continue;
+                };
                 let queue = queue.clone();
                 let secret = secret.clone();
                 tasks.spawn(async move {
                     let _permit = permit;
-                    let _ = timeout(IO_TIMEOUT, connection_http(stream,queue,secret)).await;
+                    let metrics = queue.metrics.clone();
+                    match timeout(IO_TIMEOUT, connection_http(stream,queue,secret)).await {
+                        Ok(Ok(())) => {}
+                        Ok(Err(e)) if !e.is_timeout() => metrics.transport_errors.inc(),
+                        _ => metrics.timeouts.inc(),
+                    }
                 });
             },
-            connection = control.accept() => {
-                let (stream, _) = connection?;
-                let Ok(permit) = editors.clone().try_acquire_owned() else { continue };
+            connection = async {
+                if retry_control > tokio::time::Instant::now() { tokio::time::sleep_until(retry_control).await; }
+                control.accept().await
+            } => {
+                let Ok((stream, _)) = connection else {
+                    queue.metrics.accept_errors.inc();
+                    retry_control = tokio::time::Instant::now() + Duration::from_millis(100);
+                    continue;
+                };
+                let Ok(permit) = editors.clone().try_acquire_owned() else {
+                    queue.metrics.saturated.inc();
+                    continue;
+                };
                 if !stream.peer_cred().is_ok_and(|cred| cred.uid() == rustix::process::geteuid().as_raw()) {
                     continue;
                 }
@@ -268,22 +318,31 @@ async fn accept(
     Ok(())
 }
 
-async fn connection_http(stream: tokio::net::TcpStream, queue: Queue, secret: Option<Arc<String>>) {
+async fn connection_http(
+    stream: tokio::net::TcpStream,
+    queue: Queue,
+    secret: Option<Arc<String>>,
+) -> Result<(), hyper::Error> {
     let service = service_fn(move |req| {
         let queue = queue.clone();
         let secret = secret.clone();
-        async move { Ok::<_, Infallible>(handle(req, queue, secret).await.response()) }
+        async move {
+            let start = std::time::Instant::now();
+            let reply = handle(req, &queue, secret).await;
+            queue.metrics.response(reply.status, start.elapsed());
+            Ok::<_, Infallible>(reply.response())
+        }
     });
-    let _ = http1::Builder::new()
+    http1::Builder::new()
         .keep_alive(false)
         .timer(TokioTimer::new())
         .header_read_timeout(Duration::from_secs(3))
         .max_buf_size(16384)
         .serve_connection(TokioIo::new(stream), service)
-        .await;
+        .await
 }
 
-async fn handle(req: Request<Incoming>, queue: Queue, secret: Option<Arc<String>>) -> Reply {
+async fn handle(req: Request<Incoming>, queue: &Queue, secret: Option<Arc<String>>) -> Reply {
     let method = req.method().to_string();
     let write = method != "GET";
     if write {
@@ -335,7 +394,7 @@ async fn handle(req: Request<Incoming>, queue: Queue, secret: Option<Arc<String>
         path,
         body: text.to_owned(),
     };
-    if queue.try_send(Job::Request(request, tx)).is_err() {
+    if !queue.push(Job::Request(request, tx)) {
         return Reply::text(503, "busy");
     }
     rx.await
@@ -357,9 +416,13 @@ async fn control_batch(
         "error batch too large".into()
     } else if source.trim() == "LISP/1 CANCEL" {
         // Bypass the queue so even a busy interpreter can be interrupted.
+        queue.metrics.interrupts.inc();
         interrupt.cancel();
         "ok interrupt requested".into()
-    } else if queue.try_send(Job::Control(source, tx)).is_err() {
+    } else if source.trim() == "LISP/1 METRICS" {
+        let depth = queue.sender.max_capacity() - queue.sender.capacity();
+        format!("ok {}", queue.metrics.render(depth).trim_end())
+    } else if !queue.push(Job::Control(source, tx)) {
         "error busy".into()
     } else {
         match rx.await {
@@ -396,5 +459,31 @@ pub fn send(path: &Path, source: &str) -> io::Result<()> {
             }
             .to_owned(),
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn overload_does_not_queue_mutations_beyond_capacity() {
+        let (sender, mut jobs) = mpsc::channel(1);
+        let queue = Queue {
+            sender,
+            metrics: Arc::new(Metrics::new(3)),
+        };
+        let (a, _) = oneshot::channel();
+        let (b, _) = oneshot::channel();
+        assert!(queue.push(Job::Control("first".into(), a)));
+        assert!(!queue.push(Job::Control("second".into(), b)));
+        assert!(matches!(jobs.try_recv(),Ok(Job::Control(command,_)) if command=="first"));
+        assert!(jobs.try_recv().is_err());
+        assert!(
+            queue
+                .metrics
+                .render(0)
+                .contains("lisp_queue_overflows_total 1\n")
+        );
     }
 }

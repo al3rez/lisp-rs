@@ -1,4 +1,5 @@
 use crate::{Kind, Native, Value, builtins::args, value::MAX_WEIGHT};
+use serde_core::de::{DeserializeSeed, Deserializer, Error, MapAccess, SeqAccess, Visitor};
 use serde_json::Value as Json;
 use std::collections::BTreeMap;
 
@@ -11,8 +12,16 @@ impl Value {
         if text.len() > MAX_WEIGHT {
             return Err("JSON input too large".into());
         }
-        let data = serde_json::from_str(text).map_err(|e| e.to_string())?;
-        decode(data, JSON_DEPTH)
+        let mut input = serde_json::Deserializer::from_str(text);
+        let mut budget = MAX_WEIGHT;
+        let value = JsonInput {
+            depth: JSON_DEPTH,
+            budget: &mut budget,
+        }
+        .deserialize(&mut input)
+        .map_err(|e| e.to_string())?;
+        input.end().map_err(|e| e.to_string())?;
+        Ok(value)
     }
 
     pub fn to_json(&self) -> Result<String, String> {
@@ -27,28 +36,79 @@ impl Value {
     }
 }
 
-fn decode(data: Json, depth: usize) -> Output {
-    let next = depth.checked_sub(1).ok_or("JSON nesting limit exceeded")?;
-    let value = match data {
-        Json::Null => Value::nil(),
-        Json::Bool(b) => Value::boolean(b),
-        Json::Number(n) => Value::int(n.as_i64().ok_or("expected signed 64-bit integer")?),
-        Json::String(s) => Value::string(&s),
-        Json::Array(xs) => Value::list(
-            xs.into_iter()
-                .map(|x| decode(x, next))
-                .collect::<Result<_, _>>()?,
-        ),
-        Json::Object(map) => Value::object(
-            map.into_iter()
-                .map(|(k, v)| Ok((k, decode(v, next)?)))
-                .collect::<Result<_, String>>()?,
-        ),
-    };
-    if value.weight > MAX_WEIGHT {
-        return Err("JSON value too large".into());
+// Decode directly into bounded Lisp data. Going through a JSON map first
+// would silently merge repeated keys, including conflicting edit commands.
+struct JsonInput<'a> {
+    depth: usize,
+    budget: &'a mut usize,
+}
+
+impl JsonInput<'_> {
+    fn charge<E: Error>(&mut self, amount: usize) -> Result<(), E> {
+        *self.budget = self
+            .budget
+            .checked_sub(amount)
+            .ok_or_else(|| E::custom("JSON value too large"))?;
+        Ok(())
     }
-    Ok(value)
+    fn child(&mut self) -> JsonInput<'_> {
+        JsonInput {
+            depth: self.depth - 1,
+            budget: self.budget,
+        }
+    }
+}
+
+impl<'de> DeserializeSeed<'de> for JsonInput<'_> {
+    type Value = Value;
+    fn deserialize<D: Deserializer<'de>>(mut self, deserializer: D) -> Result<Value, D::Error> {
+        if self.depth == 0 {
+            return Err(D::Error::custom("JSON nesting limit exceeded"));
+        }
+        self.charge(size_of::<Value>())?;
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for JsonInput<'_> {
+    type Value = Value;
+    fn expecting(&self, fmt: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        fmt.write_str("a JSON value with signed 64-bit integer numbers")
+    }
+    fn visit_unit<E: Error>(self) -> Result<Value, E> {
+        Ok(Value::nil())
+    }
+    fn visit_bool<E: Error>(self, value: bool) -> Result<Value, E> {
+        Ok(Value::boolean(value))
+    }
+    fn visit_i64<E: Error>(self, value: i64) -> Result<Value, E> {
+        Ok(Value::int(value))
+    }
+    fn visit_u64<E: Error>(self, value: u64) -> Result<Value, E> {
+        i64::try_from(value).map(Value::int).map_err(E::custom)
+    }
+    fn visit_str<E: Error>(mut self, text: &str) -> Result<Value, E> {
+        self.charge(text.len())?;
+        Ok(Value::string(text))
+    }
+    fn visit_seq<A: SeqAccess<'de>>(mut self, mut seq: A) -> Result<Value, A::Error> {
+        let mut values = Vec::new();
+        while let Some(value) = seq.next_element_seed(self.child())? {
+            values.push(value);
+        }
+        Ok(Value::list(values))
+    }
+    fn visit_map<A: MapAccess<'de>>(mut self, mut map: A) -> Result<Value, A::Error> {
+        let mut values = BTreeMap::new();
+        while let Some(key) = map.next_key::<String>()? {
+            self.charge(key.len())?;
+            if values.contains_key(&key) {
+                return Err(A::Error::custom("duplicate object key"));
+            }
+            values.insert(key, map.next_value_seed(self.child())?);
+        }
+        Ok(Value::object(values))
+    }
 }
 
 fn encode(value: &Value, depth: usize) -> Result<Json, String> {

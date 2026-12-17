@@ -5,6 +5,12 @@ host. The storefront is an executable example of [Graham's Viaweb idea](https://
 Merchants edit a catalog in a browser. Developers extend the routing language and
 templates in Lisp, test a complete release and swap it under live traffic.
 
+[The shop](examples/shop.lisp) defines a `routes` macro that turns a list
+of HTTP routes into bytecode branches. [The next release](examples/shop-feature.lisp)
+adds a `marked-price` macro and replaces the product card. A developer can
+publish this while a merchant has an unsaved edit open. The browser test checks
+that the merchant's save succeeds and the new card shows the updated price.
+
 ## Run the storefront and editor
 
 On macOS or Linux use Rust 1.94+, a C compiler for bundled SQLite, and Python 3
@@ -29,6 +35,7 @@ These version numbers assume a new instance. Check `status` first.
 ```sh
 bin=target/release/lisp-rs
 "$bin" status instance
+"$bin" probe instance
 "$bin" snapshot instance before-highlight
 python3 examples/editor/pack.py --feature | "$bin" publish instance 1 -
 # Reload the storefront to see highlighted prices. Restore the original code with
@@ -37,7 +44,9 @@ python3 examples/editor/pack.py --feature | "$bin" publish instance 1 -
 
 A rollback creates version 3 and keeps current data. Restart with
 `target/release/lisp-rs app - instance 8080`. The seed file is only used when
-initializing a database. Stop with Ctrl-C. Run `./examples/storefront.sh` for an
+initializing a database. To patch an existing store, repack and publish the
+editor at its current version. Rebuilding the binary alone leaves the saved
+Lisp release unchanged. Stop with Ctrl-C. Run `./examples/storefront.sh` for an
 automated, disposable API demo including restart and rollback.
 
 The supported design is one store per private directory and process with
@@ -138,7 +147,7 @@ owner socket and has no persistent state. Use `app` for checked releases.
 - `(object "title" "Tea" "cents" 305)` builds an immutable string-keyed map.
   Use `map/get`, `map/assoc`, `map/dissoc`, `map/keys`, `json/parse`, `json/encode`
   and `html/escape`. JSON supports null, booleans, signed integers, strings,
-  arrays and objects. Use integer minor units for prices.
+  arrays and objects with unique keys. Use integer minor units for prices.
 
 ```lisp
 (defmacro unless (test & body) `(if ,test nil (do ,@body)))
@@ -166,8 +175,9 @@ cargo bench --bench image
 ```
 
 Run `scripts/verify.sh` for the complete local Rust gate, including the load
-test, both shell demos and cargo-audit. The optional browser and network-isolated
-Linux checks are described in [operations](OPERATIONS.md).
+test, recovery drill, both shell demos and cargo-audit. The optional browser and network-isolated
+Linux checks are described in [operations](OPERATIONS.md). See the
+[local verification record](VERIFICATION.md) for scope and measurements.
 
 Benchmarks print local mean times for host calls, tail recursion and full
 definition replacement. They exclude network I/O. VM runs have a shared budget

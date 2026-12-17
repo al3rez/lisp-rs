@@ -137,3 +137,25 @@ fn filesystem_access_is_an_explicit_snapshot() {
             .is_err()
     );
 }
+
+#[test]
+fn json_rejects_ambiguous_keys_and_limits_expansion() {
+    for text in [
+        r#"{"next":1,"next":null}"#,
+        r#"{"a":[{"x":1,"\u0078":2}]}"#,
+        "1 true",
+    ] {
+        assert!(Value::from_json(text).is_err(), "{text}");
+    }
+    let deep = format!("{}0{}", "[".repeat(48), "]".repeat(48));
+    assert!(
+        Value::from_json(&deep)
+            .unwrap_err()
+            .contains("nesting limit")
+    );
+    let wide = format!("[{}0]", "0,".repeat(150_000));
+    assert!(Value::from_json(&wide).unwrap_err().contains("too large"));
+    for n in [i64::MIN, i64::MAX, 0] {
+        assert_eq!(Value::from_json(&n.to_string()).unwrap(), Value::int(n));
+    }
+}

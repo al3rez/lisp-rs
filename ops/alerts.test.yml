@@ -1,0 +1,84 @@
+rule_files:
+  - alerts.yml
+evaluation_interval: 1m
+tests:
+  - name: Image probe failed and backup overdue
+    interval: 1m
+    input_series:
+      - series: lisp_ready
+        values: '1 0 0 0 0 0 0'
+      - series: lisp_collected_timestamp_seconds
+        values: '0+60x6'
+      - series: lisp_backup_last_success_timestamp_seconds
+        values: '-6000+0x6'
+    alert_rule_test:
+      - eval_time: 2m
+        alertname: LispImageUnavailable
+        exp_alerts:
+          - exp_labels: { severity: critical }
+            exp_annotations:
+              summary: The Lisp writer or its metrics collector is unavailable
+      - eval_time: 6m
+        alertname: LispBackupOverdue
+        exp_alerts:
+          - exp_labels: { severity: critical }
+            exp_annotations:
+              summary: No recently verified Lisp backup
+  - name: Healthy application and recent backup
+    interval: 1m
+    input_series:
+      - series: lisp_ready
+        values: '1+0x6'
+      - series: lisp_collected_timestamp_seconds
+        values: '0+60x6'
+      - series: lisp_backup_last_success_timestamp_seconds
+        values: '0+0x6'
+    alert_rule_test:
+      - eval_time: 6m
+        alertname: LispImageUnavailable
+        exp_alerts: []
+      - eval_time: 6m
+        alertname: LispBackupOverdue
+        exp_alerts: []
+  - name: Storage, saturation, errors and stale collector
+    interval: 1m
+    input_series:
+      - series: lisp_ready
+        values: '1+0x5'
+      - series: lisp_collected_timestamp_seconds
+        values: '0+0x5'
+      - series: lisp_db_errors_total
+        values: '0 0 0 1 1 1'
+      - series: lisp_queue_overflows_total
+        values: '0 0 0 0 1 1'
+      - series: lisp_connections_refused_total
+        values: '0+0x5'
+      - series: lisp_http_timeouts_total
+        values: '0+0x5'
+      - series: 'lisp_http_responses_total{class="5xx"}'
+        values: '0 0 1 1 1 1'
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: LispImageUnavailable
+        exp_alerts:
+          - exp_labels: { severity: critical }
+            exp_annotations:
+              summary: The Lisp writer or its metrics collector is unavailable
+      - eval_time: 5m
+        alertname: LispStorageError
+        exp_alerts:
+          - exp_labels: { severity: critical }
+            exp_annotations:
+              summary: A database operation failed
+      - eval_time: 5m
+        alertname: LispCapacity
+        exp_alerts:
+          - exp_labels: { severity: warning }
+            exp_annotations:
+              summary: Requests are being refused or timing out
+      - eval_time: 5m
+        alertname: LispServerErrors
+        exp_alerts:
+          - exp_labels: { severity: warning, class: 5xx }
+            exp_annotations:
+              summary: The server returned an error response

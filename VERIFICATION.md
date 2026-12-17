@@ -1,0 +1,78 @@
+# Local release verification
+
+2026-12-17, Rust 1.94.1, Apple silicon, macOS 27.2.1. Scope is a single
+trusted Lisp image running the bundled 100-product catalog. No public endpoint
+or external deployment was involved.
+
+## What was exercised
+
+- The workspace passed 45 tests in each of debug and release on macOS. The
+  separately selected load test is excluded from that count. Formatting,
+  Clippy with warnings denied, shell checks, RustSec audit and both shell demos
+  passed. The suite covers reader diagnostics, macro expansion, bytecode,
+  tail calls, atomic reload, error recovery and host boundaries.
+- Chrome with Playwright exercised an authenticated edit left open across a
+  code publication, a highlighted price with the new value, conflict handling
+  in a stale tab, cancel and delete. The editor fit 390 and 1280 pixel widths.
+- The recovery drill exported and verified a live backup, edited the catalog,
+  killed the app and recovered the later edit. Rollback preserved the edit.
+  A separate restore returned the earlier data and code and rejected the old
+  key. Twelve further forced stops between sending requests and reading replies
+  checked that the acknowledged baseline or entire proposed edit survived.
+  The publication version always matched the recovered page. The precise
+  number of committed operations depends on timing.
+- The offline x86-64 Linux container passed all 45 release tests, another
+  4,000 requests with 200 publications, and the Caddy TLS smoke test with
+  hostname verification. A limited 4 MiB tmpfs was filled to force SQLite
+  errors. Writes, publications and readiness failed. After space was freed
+  the prior version survived a forced restart, and retries succeeded.
+- The systemd unit verifier and Prometheus sample and rule checks passed,
+  including recovery, storage, capacity, stale monitoring and error scenarios.
+  These checks did not start a system supervisor or send real alerts.
+
+## Full catalog load
+
+Run `LISP_SOAK_ROUNDS=120000 ./scripts/verify.sh`. Four concurrent loopback
+clients each issue sequential requests. Every tenth request edits that client's
+product. Others read the shop or the editor. A fifth client publishes alternating
+complete Lisp releases as fast as the control socket allows. Timings include
+connection setup, waiting for the image, transport and client checks. The 96
+initial products and post-run verification are outside the timed interval.
+
+The final run served 480,000 requests in 185.26 seconds (2,591 per second)
+with zero handler errors. The test checked all four final prices and full
+catalog size after SIGKILL and restart. Sampled server RSS peaked at 9,472 KiB
+across 167 samples.
+
+| Operation | Count | Median | p99 | Maximum |
+| --- | ---: | ---: | ---: | ---: |
+| GET | 432,000 | 1.07 ms | 9.38 ms | 221.39 ms |
+| POST /edit | 48,000 | 1.75 ms | 13.09 ms | 230.36 ms |
+| Publish | 24,000 | 1.29 ms | 12.49 ms | 145.61 ms |
+
+An earlier run at the same counts before the final probe and metric changes
+averaged 4,255 requests per second. Neither run controlled for other host load.
+This variation limits their use for capacity planning.
+
+During the final run an independent backup and probe ran while the writer
+served traffic. The request counter rose from 140,392 to 141,124 with zero
+handler errors. I restored the archive to a fresh directory and verified
+readiness at release 24,001, the exact 100 expected SKUs and the four edited
+values against the workload's price sequence. The operator commands and RSS
+sampling were additional observations outside the script.
+
+## Remaining launch checks
+
+Use a native host of the intended size and a representative request mix
+to set throughput, tail latency, memory and recovery targets. Repeat over a
+full traffic cycle. The Linux run used emulation. The timed workload used
+short local connections, four clients and no public TLS path. RSS sampling
+can miss transient peaks. These measurements are local observations.
+
+Before accepting customer traffic, exercise the actual ingress policy and
+certificate renewal, supervisor restart, backup retention, independent
+recovery destination and alert delivery. Set a maximum tolerable data loss
+and restoration time and verify both with a full restore. Review authentication
+and access boundaries for the store. The current design has one shared
+merchant credential and trusts all Lisp developers. Multi-tenant hosting,
+checkout and payment processing are outside the tested application.

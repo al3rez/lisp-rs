@@ -1,0 +1,39 @@
+[package]
+name = "lisp-rs-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+lisp-rs = { path = "../crates/lisp" }
+
+# Keep the fuzz crate out of the main stable workspace.
+[workspace]
+
+[[bin]]
+name = "eval"
+path = "fuzz_targets/eval.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "json"
+path = "fuzz_targets/json.rs"
+test = false
+doc = false
+bench = false
+
+[profile.release]
+debug = 1
+
+[[bin]]
+name = "reload"
+path = "fuzz_targets/reload.rs"
+test = false
+doc = false
+bench = false

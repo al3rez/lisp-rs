@@ -6,7 +6,8 @@ or external deployment was involved.
 
 ## What was exercised
 
-- The workspace passed 45 tests in each of debug and release on macOS. The
+- The workspace passed 45 tests in each of debug and release on macOS (51
+  after the compiler limit tests added on 2026-12-18). The
   separately selected load test is excluded from that count. Formatting,
   Clippy with warnings denied, shell checks, RustSec audit and both shell demos
   passed. The suite covers reader diagnostics, macro expansion, bytecode,
@@ -21,7 +22,7 @@ or external deployment was involved.
   checked that the acknowledged baseline or entire proposed edit survived.
   The publication version always matched the recovered page. The precise
   number of committed operations depends on timing.
-- The offline x86-64 Linux container passed all 45 release tests, another
+- The offline x86-64 Linux container passed all 45 release tests (before the limit tests), another
   4,000 requests with 200 publications, and the Caddy TLS smoke test with
   hostname verification. A limited 4 MiB tmpfs was filled to force SQLite
   errors. Writes, publications and readiness failed. After space was freed
@@ -60,6 +61,27 @@ handler errors. I restored the archive to a fresh directory and verified
 readiness at release 24,001, the exact 100 expected SKUs and the four edited
 values against the workload's price sequence. The operator commands and RSS
 sampling were additional observations outside the script.
+
+## Coverage-guided fuzzing
+
+2026-12-18, nightly Rust with cargo-fuzz 0.13.2 and libFuzzer, on the same Mac.
+Run `scripts/fuzz.sh [seconds] [workers]`. Targets are in `fuzz/fuzz_targets`.
+
+| Target | What it checks | Inputs | Edges | Failures |
+|---|---|---:|---:|---:|
+| `eval` | Arbitrary source, strict then permissive, on one image. A rejected batch keeps a sentinel binding and the image still evaluates. | 6,682,087 | 2,384 | 0 |
+| `reload` | Up to 24 batches of redefinitions, macros, `set!`, failing batches, namespaces and calls. A rejected batch restores every binding to the identical value. | 276,331 | 1,852 | 0 |
+| `json` | Parsing untrusted JSON never panics, and accepted input survives encode then parse unchanged. | 1,913,795 | n/a | 0 |
+
+The eval run used six workers for 15 minutes with a syntax dictionary. The
+reload run used two workers for 8 minutes. Failures include panics, aborts,
+native stack overflow, out-of-memory above 4 GiB and inputs running over 10
+seconds. Before this campaign, review found that a macro could embed each
+previous function version in the next one, so dropping a long chain overflowed
+the native stack. It also found that wide parameter lists compiled in quadratic
+time. `crates/lisp/tests/limits.rs` covers both. The campaign found no new
+failures. Edge counts plateaued, so longer runs of these targets would add
+little. The HTTP and SQLite layers are not fuzzed.
 
 ## Remaining launch checks
 

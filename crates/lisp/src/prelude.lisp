@@ -1,0 +1,5 @@
+(ns core)
+(defmacro defn (name params & body)
+  `(def ,name (fn ,params ,@body)))
+(defmacro when (test & body)
+  `(if ,test (do ,@body) nil))

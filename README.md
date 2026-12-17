@@ -1,0 +1,119 @@
+# lisp-rs
+
+A small Rust compiler and persistent, in-memory Lisp image. Milestone 1 runs on
+portable bytecode with no third-party dependencies. Use it with trusted local
+code. See [ARCHITECTURE.md](ARCHITECTURE.md) for design decisions and release gates.
+
+## Try it
+
+Use Rust 1.94 or newer. From the workspace root, run
+
+```sh
+export PATH="$HOME/.cargo/bin:$PATH"
+cargo run --quiet
+```
+
+Paste these expressions one at a time. The REPL prints the last result of each
+submission and accepts multiline forms. Ctrl-D exits.
+
+```lisp
+(defn price (n) (* n 10))
+(defn total (n) (+ (price n) 2))
+(def old-price price)
+(total 3)                   ; 32
+(defn price (n) (* n 20))
+(list (total 3) (old-price 3))  ; (62 30)
+```
+
+Run a file as a single atomic batch with `cargo run --quiet -- path/to/app.lisp`.
+An error rolls back all binding changes in that submission. Side effects from
+Rust callbacks are outside the transaction. Names in function bodies are resolved
+at execution, so forward references work. A successful compile alone cannot
+detect a misspelled global in a function that has yet to run.
+
+## Reload a live HTTP handler
+
+On macOS or Linux, run `./examples/live-reload.sh` with Bash and curl. It builds
+the release binary, starts one server, verifies the responses below and stops it.
+The original `handle` function calls a replaceable `render` function on each GET.
+
+```text
+v1 /shop #1
+v2 /shop (visit 2)
+Rejected edit and rolled back
+v2 /shop (visit 3)
+```
+
+For a hands-on session use a private directory and keep the shell open.
+
+```sh
+cargo build --release
+bin=target/release/lisp-rs
+dir=$(mktemp -d /tmp/lisp-rs.XXXXXXXX)
+"$bin" serve examples/counter.lisp "$dir/control" > "$dir/url" &
+pid=$!
+while [ ! -s "$dir/url" ] && kill -0 "$pid" 2>/dev/null; do sleep 0.05; done
+curl -sS "$(cat "$dir/url")/shop" && echo
+"$bin" send "$dir/control" < examples/reload.lisp
+curl -sS "$(cat "$dir/url")/shop" && echo
+echo 'visits' | "$bin" send "$dir/control"
+kill "$pid"
+wait "$pid" || true
+rm -f "$dir/control" "$dir/url"
+rmdir "$dir"
+```
+
+The control endpoint is a Unix socket with mode 0600. Send one UTF-8 batch of
+up to 1 MiB per connection, shut down the write half, and read `ok ` plus the
+value or `error ` plus a diagnostic through EOF. Anyone with socket access can
+execute Lisp. The HTTP demo binds an ephemeral port on 127.0.0.1, accepts GET
+and passes the raw request target to `user/handle` as a string. Each listener
+serves one client at a time. An edit takes effect between image calls. The
+demo has no authentication layer, production HTTP stack or durability.
+
+## Language
+
+- Values include checked signed 64-bit integers, UTF-8 strings, symbols, lists,
+  functions, `true`, `false` and `nil`. Only false and nil are falsey. The empty
+  list is a distinct value. Semicolons begin line comments.
+- Use `(if test yes no)`, `(do expr ...)`, parallel `(let ((x value) ...) body ...)`
+  and `(fn (a b & rest) body ...)`. Closures capture immutable lexical values.
+  Calls evaluate left to right. Tail calls reuse the current VM frame.
+- Top-level `def` replaces a global, `defonce` skips its initializer when bound,
+  and `set!` updates an existing global. Each batch starts in `user`. Put
+  `(ns shop)` and the module's definitions in the same batch. Call `shop/name`
+  from another namespace. Core names are reserved for built-ins and the prelude.
+- A `defmacro` transformer receives unevaluated forms. Quote with `'`, use
+  backtick for quasiquote, comma for unquote and `,@` for list splicing.
+  A macro can return new definitions. Existing expansions stay compiled until
+  their callers are resubmitted. Macro authors are responsible for name capture.
+  [The prelude](crates/lisp/src/prelude.lisp) defines `when` and `defn` in Lisp.
+- Core functions are `+`, `-`, `*`, `/` (integer division), `<`, `=`, `not`,
+  `str`, `list`, `first`, `rest`, `cons`, `count` and `error`.
+
+```lisp
+(defmacro unless (test & body) `(if ,test nil (do ,@body)))
+(unless false (+ 20 22))                        ; 42
+((macro-function unless) 'ready '(start))       ; (if ready nil (do (start)))
+```
+
+## Embedding and verification
+
+`Image::eval` compiles a batch with a diagnostic source name. `Image::call`
+invokes a qualified function with typed values. `Image::register` installs a Rust
+function taking `&[Value]` and returning `Result<Value, String>`. The image has
+one owner. Send messages to that owner to coordinate work across threads.
+
+```sh
+cargo fmt --all --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace --locked
+cargo test --workspace --locked --release
+cargo bench --bench image
+```
+
+Benchmarks print local mean times for host calls, tail recursion and full
+definition replacement. They exclude network I/O. VM runs have a shared budget
+of 10 million instructions and 1,024 macro expansions per submission. The
+reader, compiler, values and call stack also have depth limits. Large allocations,
+expensive native calls and generated code can still exhaust resources.

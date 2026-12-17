@@ -1,0 +1,13 @@
+[package]
+name = "lisp-rs"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.94"
+publish = false
+
+[[bench]]
+name = "image"
+harness = false
+
+[lints.rust]
+unsafe_code = "forbid"

@@ -1,0 +1,65 @@
+# lisp-rs architecture
+
+The unit of deployment during development is a definition in a running image.
+Our test of [Graham's Viaweb argument](https://paulgraham.com/avg.html) is whether
+an application can gain a language construct and change behavior between two
+requests without losing its data.
+
+## Decisions
+
+- **Compile immediately to portable stack bytecode.** Every expression, including
+  a REPL submission and a macro body, uses one compiler and one VM. Resolve lexical
+  references to local or capture indices. Emit branches and explicit tail calls.
+  The VM owns its frames, replaces the current frame for a tail call, and retains
+  instruction spans for errors. Baseline throughput and reload latency come before
+  native code. Add Cranelift only for measured hot functions, keyed by code version.
+- **Use safe tagged Rust values.** Integers are checked i64s. Strings, symbols,
+  immutable lists, prototypes and closures use single-threaded reference counting.
+  Captures are immutable and globals are integer indices into the owning image.
+  This keeps the object graph acyclic even for mutually recursive functions. A saved
+  closure can retain old code intentionally. Introduce a tracing heap with explicit
+  VM, host and compiler roots before adding arbitrary mutable object graphs.
+- **Late-bind global reads.** Each image owns a table of stable slots. A call
+  loads the current value, and active frames pin the version they entered.
+  A direct function value is a snapshot. A function that calls a global by name
+  follows updates. One owner serializes submissions between calls. Journal slot
+  writes during evaluation, including macro execution. Publish the entire batch
+  on success and undo it on error. External host effects cannot be rolled back.
+  Use `defonce` for state, `def` for replacement, and `set!` for explicit updates.
+- **Expand Lisp with Lisp.** Read UTF-8 into forms with half-open byte ranges.
+  Expand outermost first during compilation, passing raw forms to ordinary bytecode
+  closures in a separate macro namespace. Quasiquote tracks nesting and splices
+  lists. Macros are deliberately unhygienic. Replacement affects future
+  compilations. Re-submit existing dependents to change their expansions.
+- **Modules are namespaces.** A submission starts in `user`. Top-level `(ns app)`
+  qualifies subsequent definitions and references as `app/name` within that
+  submission. Explicit qualified references cross namespaces. Built-ins live in
+  `core`. No ambient filesystem search. A module reload updates definitions in
+  place, retaining omitted names and state. Explicit unloading comes later.
+
+## Reference trade-offs
+
+[Steel](https://github.com/mattwparas/steel) demonstrates an embeddable bytecode
+VM and Rust bindings. We choose procedural macros over Scheme syntax rules.
+[0xekez/lisp](https://github.com/0xekez/lisp) demonstrates the appeal of Cranelift
+for arithmetic, but native code would make code lifetime and invalidation part
+of the first release. [scheme-rs](https://github.com/vishpat/scheme-rs) uses
+LLVM and type hints for some arguments. We want a small toolchain and dynamic
+redefinition. [Zezaye](https://github.com/xlambein/zezaye) emits x86-64 directly,
+which would exclude native execution on this arm64 development machine.
+These are design references only.
+
+## Milestones and exit criteria
+
+1. **Working image.** Reader, diagnostics, procedural macros, bytecode, lexical
+   closures, tail calls, namespaces, atomic reload, REPL. Prove in one process that
+   old callers see new definitions, state survives and failed edits roll back.
+2. **Application loop.** Harden the Unix control socket and loopback HTTP
+   demo for sustained load. Define a versioned protocol, authentication, cancellation,
+   host capability boundaries, typed Rust adapters for JSON, files and HTTP, and
+   bounded message passing to workers. Add catchable conditions and macro backtraces.
+3. **Release gates.** Fuzz reader and compiler, bound memory and work, soak-test
+   reloads, test concurrent clients, measure p50/p99 pauses and throughput on arm64
+   and x86-64. Profile dispatch, allocation and call sites before choosing a JIT.
+   Require differential tests against bytecode and invalidation on global updates
+   for any specialization. Treat all input as trusted until isolation is proven.

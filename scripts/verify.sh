@@ -12,6 +12,7 @@ cargo bench --locked --bench image
 ./examples/live-reload.sh
 ./examples/storefront.sh
 python3 scripts/recovery-test.py
+python3 scripts/studio-test.py
 dir=$(mktemp -d /tmp/lisp-test.XXXXXXXX)
 trap 'rm -rf "$dir"' EXIT
 python3 examples/editor/pack.py > "$dir/editor.lisp"

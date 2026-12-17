@@ -2,6 +2,7 @@
 //! single image owner. No Lisp object, connection or transaction crosses tasks.
 use super::app::{self, App};
 use super::metrics::Metrics;
+use super::tailnet::Tailnet;
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::{
     Request, Response,
@@ -38,6 +39,11 @@ const MAX_CONTROL: u64 = 1024 * 1024 + 128;
 const MAX_BODY: usize = 128 * 1024;
 const IO_TIMEOUT: Duration = Duration::from_secs(8);
 type HttpResponse = Response<Full<Bytes>>;
+pub enum Access {
+    Demo,
+    Key(String),
+    Tailnet(Tailnet),
+}
 pub enum Mode {
     Demo(Image),
     App(Box<App>),
@@ -177,7 +183,7 @@ impl Mode {
     }
 }
 
-pub fn serve(mode: Mode, path: &Path, port: u16, secret: Option<String>) -> io::Result<()> {
+pub fn serve(mode: Mode, path: &Path, port: u16, access: Access) -> io::Result<()> {
     app::private_dir(
         path.parent()
             .filter(|p| !p.as_os_str().is_empty())
@@ -194,7 +200,7 @@ pub fn serve(mode: Mode, path: &Path, port: u16, secret: Option<String>) -> io::
         .worker_threads(2)
         .enable_all()
         .build()?;
-    runtime.block_on(listen(mode, path, port, secret.map(Arc::new)))
+    runtime.block_on(listen(mode, path, port, Arc::new(access)))
 }
 
 struct SocketGuard<'a>(&'a Path);
@@ -204,12 +210,7 @@ impl Drop for SocketGuard<'_> {
     }
 }
 
-async fn listen(
-    mut mode: Mode,
-    path: &Path,
-    port: u16,
-    secret: Option<Arc<String>>,
-) -> io::Result<()> {
+async fn listen(mut mode: Mode, path: &Path, port: u16, access: Arc<Access>) -> io::Result<()> {
     let web = TcpListener::bind(("127.0.0.1", port)).await?;
     let control = UnixListener::bind(path)?;
     let _guard = SocketGuard(path);
@@ -231,7 +232,7 @@ async fn listen(
     let stop = signal(SignalKind::interrupt())?;
     println!("http://{}", web.local_addr()?);
     io::stdout().flush()?;
-    let network = tokio::spawn(accept(web, control, queue, secret, interrupt, [term, stop]));
+    let network = tokio::spawn(accept(web, control, queue, access, interrupt, [term, stop]));
     while let Some(job) = jobs.recv().await {
         mode.dispatch(job, &metrics);
     }
@@ -242,7 +243,7 @@ async fn accept(
     web: TcpListener,
     control: UnixListener,
     queue: Queue,
-    secret: Option<Arc<String>>,
+    access: Arc<Access>,
     interrupt: Interrupt,
     [mut term, mut stop]: [tokio::signal::unix::Signal; 2],
 ) -> io::Result<()> {
@@ -272,11 +273,11 @@ async fn accept(
                     continue;
                 };
                 let queue = queue.clone();
-                let secret = secret.clone();
+                let access = access.clone();
                 tasks.spawn(async move {
                     let _permit = permit;
                     let metrics = queue.metrics.clone();
-                    match timeout(IO_TIMEOUT, connection_http(stream,queue,secret)).await {
+                    match timeout(IO_TIMEOUT, connection_http(stream,queue,access)).await {
                         Ok(Ok(())) => {}
                         Ok(Err(e)) if !e.is_timeout() => metrics.transport_errors.inc(),
                         _ => metrics.timeouts.inc(),
@@ -321,14 +322,14 @@ async fn accept(
 async fn connection_http(
     stream: tokio::net::TcpStream,
     queue: Queue,
-    secret: Option<Arc<String>>,
+    access: Arc<Access>,
 ) -> Result<(), hyper::Error> {
     let service = service_fn(move |req| {
         let queue = queue.clone();
-        let secret = secret.clone();
+        let access = access.clone();
         async move {
             let start = std::time::Instant::now();
-            let reply = handle(req, &queue, secret).await;
+            let reply = handle(req, &queue, access).await;
             queue.metrics.response(reply.status, start.elapsed());
             Ok::<_, Infallible>(reply.response())
         }
@@ -342,24 +343,31 @@ async fn connection_http(
         .await
 }
 
-async fn handle(req: Request<Incoming>, queue: &Queue, secret: Option<Arc<String>>) -> Reply {
+async fn handle(req: Request<Incoming>, queue: &Queue, access: Arc<Access>) -> Reply {
     let method = req.method().to_string();
     let write = method != "GET";
+    if let Access::Tailnet(policy) = &*access
+        && !policy.authorize(req.headers(), &method, req.uri().path())
+    {
+        return Reply::text(403, "This store requires its owner's Tailscale account.");
+    }
     if write {
-        let Some(key) = secret else {
+        if matches!(&*access, Access::Demo) {
             return Reply::text(405, "GET only");
-        };
+        }
         if !matches!(method.as_str(), "POST" | "PUT" | "DELETE") {
             return Reply::text(405, "method not allowed");
         }
-        let token = req
-            .headers()
-            .get("authorization")
-            .and_then(|h| h.to_str().ok())
-            .and_then(|s| s.strip_prefix("Bearer "))
-            .unwrap_or("");
-        if !bool::from(token.as_bytes().ct_eq(key.as_bytes())) {
-            return Reply::text(401, "unauthorized");
+        if let Access::Key(key) = &*access {
+            let token = req
+                .headers()
+                .get("authorization")
+                .and_then(|h| h.to_str().ok())
+                .and_then(|s| s.strip_prefix("Bearer "))
+                .unwrap_or("");
+            if !bool::from(token.as_bytes().ct_eq(key.as_bytes())) {
+                return Reply::text(401, "unauthorized");
+            }
         }
         if !req
             .headers()
@@ -388,6 +396,30 @@ async fn handle(req: Request<Incoming>, queue: &Queue, secret: Option<Arc<String
     let Ok(text) = std::str::from_utf8(&bytes) else {
         return Reply::text(400, "expected UTF-8");
     };
+    if let Access::Tailnet(policy) = &*access {
+        if !write && path == "/_image" {
+            return Tailnet::version(
+                queue
+                    .metrics
+                    .version
+                    .load(std::sync::atomic::Ordering::Relaxed),
+            );
+        }
+        if write && path.starts_with("/_image/") {
+            let Some(command) = policy.publication(&path, text) else {
+                return Reply::text(400, "expected a release number");
+            };
+            let (tx, rx) = oneshot::channel();
+            if !queue.push(Job::Control(command, tx)) {
+                return Reply::text(503, "busy");
+            }
+            return match rx.await {
+                Ok(Ok(version)) => Reply::text(200, &version),
+                Ok(Err(e)) if e.starts_with("stale release") => Reply::text(409, "stale release"),
+                _ => Reply::text(503, "could not publish template"),
+            };
+        }
+    }
     let (tx, rx) = oneshot::channel();
     let request = Http {
         method,

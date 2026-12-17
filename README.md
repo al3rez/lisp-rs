@@ -11,6 +11,10 @@ adds a `marked-price` macro and replaces the product card. A developer can
 publish this while a merchant has an unsaved edit open. The browser test checks
 that the merchant's save succeeds and the new card shows the updated price.
 
+The [private print shop](examples/studio/README.md) also lets an authorized
+Tailscale user edit the store name, catalog and prices and publish one of two
+preapproved Lisp layouts directly in a browser.
+
 ## Run the storefront and editor
 
 On macOS or Linux use Rust 1.94+, a C compiler for bundled SQLite, and Python 3

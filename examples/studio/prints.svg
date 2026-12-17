@@ -1,0 +1,56 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="0" height="0" aria-hidden="true">
+  <symbol id="sun" viewBox="0 0 300 375">
+    <rect width="300" height="375" fill="#ffdb98"/>
+    <circle cx="150" cy="145" r="103" fill="#ea4827"/>
+    <path fill="#76242b" d="M0 229L74 171L140 218L222 162L300 200V375H0Z"/>
+    <path fill="#231d33" d="M0 184L168 286L300 214V375H0Z"/>
+    <path fill="#fa8b31" d="M0 275Q118 329 300 247V375H0Z"/>
+    <path fill="#de341c" d="M0 346Q177 286 300 325V375H0Z"/>
+  </symbol>
+  <symbol id="wave" viewBox="0 0 300 375">
+    <rect width="300" height="375" fill="#183d82"/>
+    <circle cx="206" cy="92" r="52" fill="#fff2d8"/>
+    <path fill="#81c4d9" d="M0 118Q70 70 134 148T300 137V375H0Z"/>
+    <path fill="#faefd6" d="M0 103Q70 64 134 142T300 136C165 295 96 63 0 140Z"/>
+    <path fill="#155987" d="M0 198Q67 121 154 226Q227 302 300 189V375H0Z"/>
+    <path fill="#143263" d="M0 237Q55 170 152 270Q221 331 300 225V375H0Z"/>
+    <path fill="none" stroke="#85bbcd" stroke-width="3" d="M-10 270Q43 204 146 298T323 235M-20 295Q43 229 146 323T323 260M-25 320Q43 254 146 348T323 285M-28 345Q43 279 146 373T323 310"/>
+  </symbol>
+  <symbol id="pear" viewBox="0 0 300 375">
+    <rect width="300" height="375" fill="#f2b9ac"/>
+    <path d="M0 247L300 190V375H0Z" fill="#ac412f"/>
+    <ellipse cx="125" cy="280" rx="108" ry="26" fill="#6f2327"/>
+    <path fill="#f5ce3e" d="M174 88C220 85 209 153 242 190C291 256 238 308 178 304C87 313 44 238 105 179C147 137 114 88 174 88Z"/>
+    <path fill="#eca324" d="M159 94Q119 178 185 304C82 313 52 227 105 179Q134 148 129 125Q135 98 159 94Z"/>
+    <path stroke="#243c2f" stroke-width="8" d="M171 106Q172 67 206 42"/>
+    <path fill="#1c5948" d="M176 79Q148 13 56 52Q108 100 176 79Z"/>
+  </symbol>
+  <symbol id="green" viewBox="0 0 300 375">
+    <rect width="300" height="375" fill="#f6ecd2"/>
+    <circle cx="102" cy="98" r="56" fill="#ff9265"/>
+    <path fill="#c3c77b" d="M0 120Q98 94 300 212V375H0Z"/>
+    <path fill="#639560" d="M0 286Q116 111 300 123V375H0Z"/>
+    <path fill="#235341" d="M0 183Q129 179 300 323V375H0Z"/>
+    <path fill="#113d37" d="M0 358Q158 231 300 225V375H0Z"/>
+    <path fill="#f6ecd2" d="M125 375Q219 294 112 263Q55 240 189 169Q79 240 134 256Q251 297 185 375Z"/>
+  </symbol>
+  <symbol id="arch" viewBox="0 0 300 375">
+    <rect width="300" height="375" fill="#ecaa65"/>
+    <path fill="#b74024" d="M0 375V178A150 150 0 0 1 300 178V375Z"/>
+    <path fill="#71202c" d="M48 375V185A102 102 0 0 1 252 185V375Z"/>
+    <path fill="#f8d69e" d="M97 375V190A53 53 0 0 1 203 190V375Z"/>
+    <path fill="#333653" d="M97 267H203V375H97Z"/>
+    <path fill="#d56542" d="M97 275L203 298V375H97Z"/>
+    <path fill="#f6b771" d="M97 275L31 375H203V275Z"/>
+  </symbol>
+  <symbol id="bloom" viewBox="0 0 300 375">
+    <rect width="300" height="375" fill="#b9c6ed"/>
+    <path fill="#144635" d="M148 375L146 159H157L159 298Q186 213 269 209Q248 299 161 320V375ZM144 350Q47 315 27 219Q143 251 144 350Z"/>
+    <g fill="#fcf4dc">
+      <ellipse cx="150" cy="127" rx="40" ry="108"/>
+      <ellipse cx="150" cy="127" rx="40" ry="108" transform="rotate(60 150 127)"/>
+      <ellipse cx="150" cy="127" rx="40" ry="108" transform="rotate(-60 150 127)"/>
+    </g>
+    <circle cx="150" cy="127" r="38" fill="#ef682d"/>
+  </symbol>
+</svg>

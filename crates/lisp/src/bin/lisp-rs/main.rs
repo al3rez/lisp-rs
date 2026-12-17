@@ -6,6 +6,8 @@ mod metrics;
 mod server;
 #[cfg(unix)]
 mod storage;
+#[cfg(unix)]
+mod tailnet;
 
 use lisp_rs::Image;
 use std::{
@@ -20,6 +22,7 @@ const USAGE: &str = "Usage: lisp-rs [FILE]
        lisp-rs serve FILE SOCKET    (Unix)
        lisp-rs send SOCKET          (read a batch from stdin)
        lisp-rs app FILE DIR [PORT]  (use - as FILE to reopen a database)
+       lisp-rs tailnet FILE DIR PORT  (trusted Tailscale Serve proxy only)
        lisp-rs publish DIR EXPECTED_VERSION FILE
        lisp-rs rollback DIR EXPECTED_VERSION TARGET_VERSION
        lisp-rs status DIR
@@ -66,20 +69,32 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         #[cfg(unix)]
         [cmd, file, socket] if cmd == "serve" => {
             image.eval(file, &read_source(file)?)?;
-            server::serve(server::Mode::Demo(image), Path::new(socket), 0, None)?;
+            server::serve(
+                server::Mode::Demo(image),
+                Path::new(socket),
+                0,
+                server::Access::Demo,
+            )?;
         }
         #[cfg(unix)]
         [cmd, socket] if cmd == "send" => server::send(Path::new(socket), &read_source("-")?)?,
         #[cfg(unix)]
-        [cmd, file, dir, extra @ ..] if cmd == "app" && extra.len() <= 1 => {
+        [cmd, file, dir, extra @ ..]
+            if (cmd == "app" && extra.len() <= 1) || (cmd == "tailnet" && extra.len() == 1) =>
+        {
             let port = extra.first().map(|x| x.parse()).transpose()?.unwrap_or(0);
             let path = Path::new(dir);
+            let policy = if cmd == "tailnet" {
+                Some(tailnet::Tailnet::load(path)?)
+            } else {
+                None
+            };
             let (application, token) = app::App::open(file, path)?;
             server::serve(
                 server::Mode::App(Box::new(application)),
                 &path.join("control.sock"),
                 port,
-                Some(token),
+                policy.map_or(server::Access::Key(token), server::Access::Tailnet),
             )?;
         }
         #[cfg(unix)]

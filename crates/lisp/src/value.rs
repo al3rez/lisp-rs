@@ -1,5 +1,7 @@
 use crate::{Span, bytecode::Closure};
-use std::{fmt, rc::Rc};
+use std::{collections::BTreeMap, fmt, rc::Rc};
+
+pub(crate) const MAX_WEIGHT: usize = 4 * 1024 * 1024;
 
 pub type Native = fn(&[Value]) -> Result<Value, String>;
 
@@ -11,6 +13,7 @@ pub struct Value {
     // Bound recursive formatting, equality and destruction even when a tail
     // loop constructs a deeply nested list or chain of captured closures.
     depth: u16,
+    pub(crate) weight: usize,
 }
 
 #[derive(Clone)]
@@ -21,32 +24,41 @@ pub(crate) enum Kind {
     Str(Rc<str>),
     Symbol(Rc<str>),
     List(Rc<[Value]>),
+    Object(Rc<BTreeMap<String, Value>>),
     Function(Rc<Closure>),
     Native(Native),
 }
 
 impl Value {
     pub(crate) fn new(kind: Kind) -> Self {
-        let children: &[Value] = match &kind {
-            Kind::List(items) => items,
-            Kind::Function(f) => &f.captures,
-            _ => &[],
+        // Count repeated references too. A small shared tree can take
+        // exponential time and space to print, compare or encode.
+        let mut depth = 1;
+        let mut weight = size_of::<Value>();
+        let mut child = |v: &Value, key: usize| {
+            depth = depth.max(v.depth.saturating_add(1));
+            weight = weight.saturating_add(v.weight).saturating_add(key);
         };
-        let depth = children
-            .iter()
-            .map(|v| v.depth)
-            .max()
-            .unwrap_or(0)
-            .saturating_add(1);
+        match &kind {
+            Kind::List(items) => items.iter().for_each(|v| child(v, 0)),
+            Kind::Function(f) => f.captures.iter().for_each(|v| child(v, 0)),
+            Kind::Object(map) => map.iter().for_each(|(k, v)| child(v, k.len())),
+            Kind::Str(s) | Kind::Symbol(s) => weight += s.len(),
+            _ => {}
+        }
         Self {
             kind,
             origin: None,
             depth,
+            weight,
         }
     }
     pub(crate) fn checked(self, at: &Span) -> crate::source::Result<Self> {
         if self.depth > 256 {
             return Err(at.error("value nesting limit exceeded"));
+        }
+        if self.weight > MAX_WEIGHT {
+            return Err(at.error("value size limit exceeded"));
         }
         Ok(self)
     }
@@ -74,6 +86,26 @@ impl Value {
     }
     pub fn list(xs: Vec<Self>) -> Self {
         Self::new(Kind::List(xs.into()))
+    }
+    pub fn object(map: BTreeMap<String, Self>) -> Self {
+        Self::new(Kind::Object(Rc::new(map)))
+    }
+    pub fn as_object(&self) -> Option<&BTreeMap<String, Self>> {
+        if let Kind::Object(map) = &self.kind {
+            Some(map)
+        } else {
+            None
+        }
+    }
+    pub fn as_bool(&self) -> Option<bool> {
+        if let Kind::Bool(b) = self.kind {
+            Some(b)
+        } else {
+            None
+        }
+    }
+    pub fn is_nil(&self) -> bool {
+        matches!(self.kind, Kind::Nil)
     }
     pub fn as_int(&self) -> Option<i64> {
         if let Kind::Int(n) = self.kind {
@@ -118,6 +150,7 @@ impl PartialEq for Value {
             (Kind::Bool(a), Kind::Bool(b)) => a == b,
             (Kind::Int(a), Kind::Int(b)) => a == b,
             (Kind::Str(a), Kind::Str(b)) | (Kind::Symbol(a), Kind::Symbol(b)) => a == b,
+            (Kind::Object(a), Kind::Object(b)) => a == b,
             (Kind::List(a), Kind::List(b)) => a == b,
             (Kind::Function(a), Kind::Function(b)) => Rc::ptr_eq(a, b),
             (Kind::Native(a), Kind::Native(b)) => std::ptr::fn_addr_eq(*a, *b),
@@ -134,6 +167,13 @@ impl fmt::Display for Value {
             Kind::Int(n) => write!(f, "{n}"),
             Kind::Str(s) => write!(f, "{s:?}"),
             Kind::Symbol(s) => f.write_str(s),
+            Kind::Object(map) => {
+                f.write_str("(object")?;
+                for (key, value) in map.iter() {
+                    write!(f, " {key:?} {value}")?;
+                }
+                f.write_str(")")
+            }
             Kind::List(xs) => {
                 f.write_str("(")?;
                 for (i, x) in xs.iter().enumerate() {

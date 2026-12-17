@@ -84,6 +84,13 @@ impl Compiler<'_, '_> {
         self.scopes.last_mut().unwrap()
     }
     fn emit(&mut self, op: Op, at: &Span) {
+        if self.tx.strict {
+            match &op {
+                Op::Global(g) | Op::Set(g) => self.tx.references.push((g.index, false, at.clone())),
+                Op::Transformer(g) => self.tx.references.push((g.index, true, at.clone())),
+                _ => {}
+            }
+        }
         self.current().code.ops.push((op, at.clone()));
     }
     fn finish(&mut self, at: &Span) -> Rc<Code> {
@@ -234,6 +241,14 @@ impl Compiler<'_, '_> {
 
     fn expr(&mut self, input: &Value, tail: bool, fallback: &Span) -> Result<()> {
         let at = input.span().unwrap_or(fallback);
+        self.tx.nodes = self
+            .tx
+            .nodes
+            .checked_sub(1)
+            .ok_or_else(|| at.limit("compiler work limit exceeded"))?;
+        if self.tx.nodes.is_multiple_of(1024) {
+            self.tx.poll(at)?;
+        }
         if self.depth >= 96 {
             return Err(at.error("compiler nesting limit exceeded"));
         }
@@ -289,6 +304,7 @@ impl Compiler<'_, '_> {
                 self.emit(Op::Closure(code), at);
             }
             Some("let") => self.let_expr(args, tail, at)?,
+            Some("try") => self.try_expr(args, tail, at)?,
             Some("macro-function") => {
                 let name = symbol(single(args, at)?, at)?;
                 let slot = self.tx.global(name);
@@ -325,6 +341,35 @@ impl Compiler<'_, '_> {
         Ok(())
     }
 
+    fn try_expr(&mut self, args: &[Value], tail: bool, at: &Span) -> Result<()> {
+        let [protected, clause] = args else {
+            return Err(at.error("expected (try expr (catch name body ...))"));
+        };
+        let Some([catch, name, body @ ..]) = clause.as_list() else {
+            return Err(at.error("expected catch clause"));
+        };
+        if catch.as_symbol() != Some("catch") {
+            return Err(at.error("expected catch clause"));
+        }
+        let name = binding(name, at)?;
+        let guard = self.current().code.ops.len();
+        self.emit(Op::Guard(0), at);
+        // Keep this frame until the protected call has returned.
+        self.expr(protected, false, at)?;
+        self.emit(Op::Unguard, at);
+        let jump = self.current().code.ops.len();
+        self.emit(Op::Jump(0), at);
+        self.current().code.ops[guard].0 = Op::Guard(jump + 1);
+        let start = self.current().bindings.len();
+        let local = self.current().local(name);
+        self.emit(Op::StoreLocal(local), at);
+        self.body(body, tail, at)?;
+        self.current().bindings.truncate(start);
+        let end = self.current().code.ops.len();
+        self.current().code.ops[jump].0 = Op::Jump(end);
+        Ok(())
+    }
+
     fn let_expr(&mut self, args: &[Value], tail: bool, at: &Span) -> Result<()> {
         let [pairs, body @ ..] = args else {
             return Err(at.error("expected let bindings"));
@@ -356,6 +401,14 @@ impl Compiler<'_, '_> {
 
     fn quasi(&mut self, form: &Value, level: usize, fallback: &Span) -> Result<()> {
         let at = form.span().unwrap_or(fallback);
+        self.tx.nodes = self
+            .tx
+            .nodes
+            .checked_sub(1)
+            .ok_or_else(|| at.limit("compiler work limit exceeded"))?;
+        if self.tx.nodes.is_multiple_of(1024) {
+            self.tx.poll(at)?;
+        }
         if self.depth >= 96 {
             return Err(at.error("quasiquote nesting limit exceeded"));
         }

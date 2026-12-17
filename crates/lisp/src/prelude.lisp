@@ -3,3 +3,8 @@
   `(def ,name (fn ,params ,@body)))
 (defmacro when (test & body)
   `(if ,test (do ,@body) nil))
+
+(ns fs)
+(defn read (name)
+  (let ((value (map/get files name)))
+    (if value value (error "file not mounted"))))

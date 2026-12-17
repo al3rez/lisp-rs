@@ -5,7 +5,13 @@ use crate::{
 use std::rc::Rc;
 
 pub fn read(name: &str, text: &str) -> Result<Vec<Value>> {
+    if text.len() > 1024 * 1024 {
+        return Err(Source::new(name, "")
+            .span(0, 0)
+            .error("source exceeds 1 MiB"));
+    }
     let mut r = Reader {
+        forms: 100_000,
         text,
         pos: 0,
         source: Source::new(name, text),
@@ -20,6 +26,7 @@ pub fn read(name: &str, text: &str) -> Result<Vec<Value>> {
 struct Reader<'a> {
     text: &'a str,
     pos: usize,
+    forms: usize,
     source: Rc<Source>,
 }
 
@@ -50,6 +57,10 @@ impl Reader<'_> {
     }
     fn form(&mut self, depth: usize) -> Result<Value> {
         let start = self.pos;
+        self.forms = self
+            .forms
+            .checked_sub(1)
+            .ok_or_else(|| self.source.span(start, start).error("form limit exceeded"))?;
         if depth >= 128 {
             return Err(self
                 .source

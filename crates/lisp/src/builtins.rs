@@ -9,7 +9,7 @@ fn int(x: &Value) -> Result<i64, String> {
 fn list(x: &Value) -> Result<&[Value], String> {
     x.as_list().ok_or_else(|| format!("expected list, got {x}"))
 }
-fn args<const N: usize>(xs: &[Value]) -> Result<&[Value; N], String> {
+pub(crate) fn args<const N: usize>(xs: &[Value]) -> Result<&[Value; N], String> {
     xs.try_into()
         .map_err(|_| format!("expected {N} arguments, got {}", xs.len()))
 }
@@ -44,6 +44,9 @@ fn join(xs: &[Value]) -> Output {
             s.push_str(text);
         } else {
             s.push_str(&x.to_string());
+        }
+        if s.len() > crate::value::MAX_WEIGHT {
+            return Err("string size limit exceeded".into());
         }
     }
     Ok(Value::string(&s))
@@ -84,7 +87,14 @@ pub const BUILTINS: &[(&str, Native)] = &[
     }),
     ("count", |xs| {
         let [x] = args(xs)?;
-        Ok(Value::int(list(x)?.len() as i64))
+        let n = if let Some(m) = x.as_object() {
+            m.len()
+        } else if let Some(s) = x.as_str() {
+            s.chars().count()
+        } else {
+            list(x)?.len()
+        };
+        Ok(Value::int(n as i64))
     }),
     ("error", |xs| Err(join(xs)?.as_str().unwrap().into())),
 ];

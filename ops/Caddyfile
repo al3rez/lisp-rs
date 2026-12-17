@@ -1,0 +1,35 @@
+{
+	admin off
+	auto_https off
+	servers {
+		timeouts {
+			read_header 5s
+			read_body 10s
+			write 15s
+			idle 1m
+		}
+	}
+}
+
+https://{$STORE_HOST}:{$STORE_PORT:8443} {
+	bind 127.0.0.1
+	tls {$STORE_CERT} {$STORE_KEY}
+	request_body {
+		max_size 128KiB
+	}
+	@shop {
+		method GET
+		path / /products /health /edit /editor.js /store.css
+	}
+	@edit {
+		method POST
+		path /edit
+	}
+	handle @shop {
+		reverse_proxy 127.0.0.1:8080
+	}
+	handle @edit {
+		reverse_proxy 127.0.0.1:8080
+	}
+	respond 403
+}

@@ -18,6 +18,8 @@ pub enum Op {
     Pop,
     JumpIfFalse(usize),
     Jump(usize),
+    Guard(usize),
+    Unguard,
     BuildList { count: usize, splices: Vec<usize> },
     Call { argc: usize, tail: bool },
     Return,

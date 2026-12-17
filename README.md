@@ -1,8 +1,49 @@
 # lisp-rs
 
-A small Rust compiler and persistent, in-memory Lisp image. Milestone 1 runs on
-portable bytecode with no third-party dependencies. Use it with trusted local
-code. See [ARCHITECTURE.md](ARCHITECTURE.md) for design decisions and release gates.
+A portable Rust bytecode compiler, live Lisp image and single-writer application
+host. The storefront is an executable example of [Graham's Viaweb idea](https://paulgraham.com/avg.html).
+Merchants edit a catalog in a browser. Developers extend the routing language and
+templates in Lisp, test a complete release and swap it under live traffic.
+
+## Run the storefront and editor
+
+On macOS or Linux use Rust 1.94+, a C compiler for bundled SQLite, and Python 3
+to pack the editor assets. Run `./examples/run-shop.sh` for the default local
+instance, or use the equivalent commands below.
+
+```sh
+export PATH="$HOME/.cargo/bin:$PATH"
+cargo build --release --locked
+python3 examples/editor/pack.py > target/shop.lisp
+target/release/lisp-rs app target/shop.lisp instance 8080
+```
+
+Open [the editor](http://127.0.0.1:8080/edit) and [the storefront](http://127.0.0.1:8080/).
+For writes, paste the contents of the private `instance/write.token` into the
+access-key field. On macOS use `pbcopy < instance/write.token`. Keep this key
+out of source, logs, URLs and chat. The browser keeps it in the form for this page.
+
+In another shell, leave the editor open and publish a template change.
+These version numbers assume a new instance. Check `status` first.
+
+```sh
+bin=target/release/lisp-rs
+"$bin" status instance
+"$bin" snapshot instance before-highlight
+python3 examples/editor/pack.py --feature | "$bin" publish instance 1 -
+# Reload the storefront to see highlighted prices. Restore the original code with
+"$bin" rollback instance 2 1
+```
+
+A rollback creates version 3 and keeps current data. Restart with
+`target/release/lisp-rs app - instance 8080`. The seed file is only used when
+initializing a database. Stop with Ctrl-C. Run `./examples/storefront.sh` for an
+automated, disposable API demo including restart and rollback.
+
+The supported design is one store per private directory and process with
+trusted Lisp developers. The reference shop handles up to 100 products.
+See [operations](OPERATIONS.md) for safety boundaries, TLS, backups, failure
+handling and verification. See [architecture](ARCHITECTURE.md) for the design.
 
 ## Try it
 
@@ -28,8 +69,8 @@ submission and accepts multiline forms. Ctrl-D exits.
 Run a file as a single atomic batch with `cargo run --quiet -- path/to/app.lisp`.
 An error rolls back all binding changes in that submission. Side effects from
 Rust callbacks are outside the transaction. Names in function bodies are resolved
-at execution, so forward references work. A successful compile alone cannot
-detect a misspelled global in a function that has yet to run.
+at execution, so forward references work. Application releases additionally
+use `eval_strict` to check referenced global slots after compilation.
 
 ## Reload a live HTTP handler
 
@@ -67,9 +108,10 @@ The control endpoint is a Unix socket with mode 0600. Send one UTF-8 batch of
 up to 1 MiB per connection, shut down the write half, and read `ok ` plus the
 value or `error ` plus a diagnostic through EOF. Anyone with socket access can
 execute Lisp. The HTTP demo binds an ephemeral port on 127.0.0.1, accepts GET
-and passes the raw request target to `user/handle` as a string. Each listener
-serves one client at a time. An edit takes effect between image calls. The
-demo has no authentication layer, production HTTP stack or durability.
+and passes the request target to `user/handle` as a string. Hyper and Tokio
+handle concurrent connections. One image owner serializes calls and edits.
+Use `serve` only for trusted development. It allows arbitrary Lisp over the
+owner socket and has no persistent state. Use `app` for checked releases.
 
 ## Language
 
@@ -90,6 +132,13 @@ demo has no authentication layer, production HTTP stack or durability.
   [The prelude](crates/lisp/src/prelude.lisp) defines `when` and `defn` in Lisp.
 - Core functions are `+`, `-`, `*`, `/` (integer division), `<`, `=`, `not`,
   `str`, `list`, `first`, `rest`, `cons`, `count` and `error`.
+- `(try expr (catch message body ...))` catches runtime errors across calls.
+  Earlier writes stay in the surrounding transaction. Unhandled errors roll it
+  back. Cancellation, instruction and work budgets bypass handlers.
+- `(object "title" "Tea" "cents" 305)` builds an immutable string-keyed map.
+  Use `map/get`, `map/assoc`, `map/dissoc`, `map/keys`, `json/parse`, `json/encode`
+  and `html/escape`. JSON supports null, booleans, signed integers, strings,
+  arrays and objects. Use integer minor units for prices.
 
 ```lisp
 (defmacro unless (test & body) `(if ,test nil (do ,@body)))
@@ -103,6 +152,10 @@ demo has no authentication layer, production HTTP stack or durability.
 invokes a qualified function with typed values. `Image::register` installs a Rust
 function taking `&[Value]` and returning `Result<Value, String>`. The image has
 one owner. Send messages to that owner to coordinate work across threads.
+`Image::interrupt()` returns a thread-safe cancellation handle. `Image::mount_text`
+loads one named UTF-8 file snapshot for `(fs/read "name")`. Lisp has no ambient
+access to paths. Use `Image::call_restricted` to allowlist writable globals.
+Native callbacks are trusted and remain responsible for their own effects.
 
 ```sh
 cargo fmt --all --check
@@ -111,6 +164,10 @@ cargo test --workspace --locked
 cargo test --workspace --locked --release
 cargo bench --bench image
 ```
+
+Run `scripts/verify.sh` for the complete local Rust gate, including the load
+test, both shell demos and cargo-audit. The optional browser and network-isolated
+Linux checks are described in [operations](OPERATIONS.md).
 
 Benchmarks print local mean times for host calls, tail recursion and full
 definition replacement. They exclude network I/O. VM runs have a shared budget

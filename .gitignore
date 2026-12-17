@@ -1,1 +1,7 @@
 /target/
+# Local application state and credentials
+/instance/
+write.token
+*.sqlite3
+*.sqlite3-*
+*.sock

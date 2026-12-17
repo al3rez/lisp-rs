@@ -51,11 +51,17 @@ impl Span {
             self.source.text[start..self.start].chars().count() + 1,
         )
     }
+    pub(crate) fn limit(&self, message: &str) -> Error {
+        let mut err = self.error(message);
+        err.fatal = true;
+        err
+    }
     pub(crate) fn error(&self, message: impl Into<String>) -> Error {
         Error {
             message: message.into(),
             span: self.clone(),
             incomplete: false,
+            fatal: false,
             trace: Vec::new(),
         }
     }
@@ -73,6 +79,7 @@ pub struct Error {
     pub message: String,
     pub span: Span,
     pub(crate) incomplete: bool,
+    pub(crate) fatal: bool,
     pub(crate) trace: Vec<(Rc<str>, Span)>,
 }
 

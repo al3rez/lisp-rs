@@ -63,3 +63,25 @@ These are design references only.
    and x86-64. Profile dispatch, allocation and call sites before choosing a JIT.
    Require differential tests against bytecode and invalidation on global updates
    for any specialization. Treat all input as trusted until isolation is proven.
+
+## Application release boundary
+
+Milestone 2 uses Hyper for HTTP/1, Tokio for bounded concurrent I/O, serde_json
+for data conversion and bundled SQLite for the durable single-writer store.
+The REPL still supports partial redefinition. An application publication compiles
+a complete candidate with the current JSON state, resolves global references and
+runs its read-only check. This also re-expands macros and removes stale names.
+The owner commits the release and current version together before swapping images.
+Old code can be recompiled against current state as a new release.
+
+GET rejects writes. A write handler runs on a fork with shared immutable code.
+Only a valid 2xx response may commit a change to `user/state`. Before changing
+the durable row the host decodes the proposed JSON and runs the same build
+and check as recovery. This pays compilation cost on changed writes and prevents
+a successful update from leaving unusable data. Recovery reads the committed
+source and state. No native pointers or live stacks are serialized.
+
+The browser example packages the editor, styles, JavaScript and Lisp together.
+A merchant submits data only. The Lisp route generator, catalog validation and
+page templates execute inside the image. Operations and remaining release
+limitations are in [OPERATIONS.md](OPERATIONS.md).

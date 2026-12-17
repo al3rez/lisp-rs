@@ -9,6 +9,7 @@ struct Frame {
     function: Rc<Closure>,
     base: usize,
     ip: usize,
+    handlers: Vec<(usize, usize)>,
 }
 
 impl Frame {
@@ -19,6 +20,9 @@ impl Frame {
         at: &Span,
     ) -> Result<Self> {
         let code = &function.code;
+        if base.saturating_add(code.locals) > 262_144 {
+            return Err(at.limit("VM stack limit exceeded"));
+        }
         let argc = stack.len() - base;
         if argc < code.arity || (!code.rest && argc != code.arity) {
             let noun = if code.arity == 1 {
@@ -41,6 +45,7 @@ impl Frame {
             function,
             base,
             ip: 0,
+            handlers: Vec::new(),
         })
     }
     fn load(&self, stack: &[Value], from: Place) -> Value {
@@ -58,14 +63,29 @@ pub(crate) fn run(
     at: &Span,
 ) -> Result<Value> {
     let mut frames = vec![Frame::enter(function, &mut stack, 0, at)?];
-    execute(tx, &mut frames, &mut stack).map_err(|mut e| {
+    loop {
+        let mut e = match execute(tx, &mut frames, &mut stack) {
+            Ok(value) => return Ok(value),
+            Err(e) => e,
+        };
+        if !e.fatal
+            && let Some(i) = frames.iter().rposition(|f| !f.handlers.is_empty())
+        {
+            frames.truncate(i + 1);
+            let frame = &mut frames[i];
+            let (ip, height) = frame.handlers.pop().unwrap();
+            frame.ip = ip;
+            stack.truncate(height);
+            stack.push(Value::string(&e.message).checked(&e.span)?);
+            continue;
+        }
         for frame in frames.iter().rev().take(32) {
             let code = &frame.function.code;
             let site = &code.ops[frame.ip.saturating_sub(1)].1;
             e.trace.push((code.name.clone(), site.clone()));
         }
-        e
-    })
+        return Err(e);
+    }
 }
 
 fn execute(tx: &mut Transaction, frames: &mut Vec<Frame>, stack: &mut Vec<Value>) -> Result<Value> {
@@ -78,8 +98,18 @@ fn execute(tx: &mut Transaction, frames: &mut Vec<Frame>, stack: &mut Vec<Value>
         tx.fuel = tx
             .fuel
             .checked_sub(1)
-            .ok_or_else(|| at.error("instruction budget exceeded"))?;
+            .ok_or_else(|| at.limit("instruction budget exceeded"))?;
+        if tx.fuel.is_multiple_of(1024) {
+            tx.poll(at)?;
+        }
+        if stack.len() > 262_144 {
+            return Err(at.limit("VM stack limit exceeded"));
+        }
         match op {
+            Op::Guard(target) => frame.handlers.push((*target, stack.len())),
+            Op::Unguard => {
+                frame.handlers.pop().unwrap();
+            }
             Op::Constant(value) => stack.push(value.clone()),
             Op::Load(place) => stack.push(frame.load(stack, *place)),
             Op::StoreLocal(i) => stack[frame.base + i] = stack.pop().unwrap(),
@@ -108,6 +138,7 @@ fn execute(tx: &mut Transaction, frames: &mut Vec<Frame>, stack: &mut Vec<Value>
                 tx.edit(i).value = stack.last().cloned();
             }
             Op::Closure(code) => {
+                tx.charge(code.captures.len() * size_of::<Value>(), at)?;
                 let captures = code
                     .captures
                     .iter()
@@ -137,26 +168,39 @@ fn execute(tx: &mut Transaction, frames: &mut Vec<Frame>, stack: &mut Vec<Value>
                 for (i, x) in stack.drain(start..).enumerate() {
                     if next.peek() == Some(&i) {
                         next.next();
-                        items.extend_from_slice(
-                            x.as_list()
-                                .ok_or_else(|| at.error("unquote-splicing expects a list"))?,
-                        );
+                        let part = x
+                            .as_list()
+                            .ok_or_else(|| at.error("unquote-splicing expects a list"))?;
+                        if items.len() + part.len() > crate::value::MAX_WEIGHT / size_of::<Value>()
+                        {
+                            return Err(at.limit("spliced list size limit exceeded"));
+                        }
+                        items.extend_from_slice(part);
                     } else {
                         items.push(x);
                     }
                 }
-                stack.push(Value::list(items).checked(at)?);
+                let list = Value::list(items).checked(at)?;
+                tx.charge(list.weight, at)?;
+                stack.push(list);
             }
             Op::Call { argc, tail } => {
                 let pos = stack.len() - argc - 1;
                 match &stack[pos].kind {
                     Kind::Native(f) => {
+                        for arg in &stack[pos + 1..] {
+                            tx.charge(arg.weight, at)?;
+                        }
                         let result = f(&stack[pos + 1..]).map_err(|msg| at.error(msg))?;
+                        tx.charge(result.weight, at)?;
                         stack.truncate(pos);
                         stack.push(result.checked(at)?);
                     }
                     Kind::Function(function) => {
                         let function = function.clone();
+                        if function.code.rest {
+                            tx.charge(argc * size_of::<Value>(), at)?;
+                        }
                         if *tail {
                             // Discard caller locals and callee, keeping evaluated arguments.
                             stack.drain(frame.base..=pos);

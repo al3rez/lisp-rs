@@ -1,0 +1,59 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Catalog · Store editor</title>
+  <link rel="stylesheet" href="/store.css">
+  <script src="/editor.js" defer></script>
+</head>
+<body>
+  <header><div class="bar">
+    <span class="font-semibold">Store editor</span>
+    <a href="/" target="_blank" rel="noopener">View storefront ↗</a>
+  </div></header>
+  <main>
+    <div class="flex items-baseline justify-between gap-4">
+      <h1>Catalog</h1>
+      <span class="text-stone-600 tabular-nums" id="count"></span>
+    </div>
+    <div class="grid gap-8 md:grid-cols-2 lg:grid-cols-5">
+      <section aria-label="Products" class="lg:col-span-3">
+        <div class="flex items-center justify-between gap-4 border-b border-stone-300 pb-3">
+          <h2>Products</h2>
+          <button id="refresh" type="button">Refresh</button>
+        </div>
+        <p role="status" id="loading" class="py-5">Loading products…</p>
+        <ul id="products"></ul>
+      </section>
+      <section aria-labelledby="heading" class="panel lg:col-span-2">
+        <div class="flex items-center justify-between gap-3">
+          <h2 id="heading">New product</h2>
+          <button id="cancel" type="button" hidden>Cancel</button>
+        </div>
+        <form id="edit" class="mt-5 grid gap-4" autocomplete="off">
+          <label>Product name<input id="title" required maxlength="96" placeholder="Mint tea"></label>
+          <div class="grid grid-cols-2 gap-4">
+            <label>SKU<input id="sku" required maxlength="32" placeholder="TEA-01"></label>
+            <label>Price (USD)<input id="price" inputmode="decimal" required pattern="[0-9]{1,6}([.][0-9]{1,2})?" title="Use dollars and up to two decimal places" placeholder="3.05"></label>
+          </div>
+          <label>Store access key<input id="key" required type="password" maxlength="64" autocomplete="off" placeholder="Paste your write token"></label>
+          <p id="message" role="status" hidden></p>
+          <div class="flex items-center justify-between gap-4">
+            <button type="submit" id="save" class="primary">Add product</button>
+            <button type="button" id="remove" hidden>Delete</button>
+          </div>
+        </form>
+      </section>
+    </div>
+  </main>
+  <dialog id="confirm" role="alertdialog" aria-labelledby="question" aria-describedby="detail">
+    <h2 id="question">Delete this product?</h2>
+    <p id="detail" class="my-4"></p>
+    <form method="dialog" class="flex justify-end gap-4">
+      <button value="no" autofocus>Cancel</button>
+      <button value="yes" class="primary">Delete product</button>
+    </form>
+  </dialog>
+</body>
+</html>

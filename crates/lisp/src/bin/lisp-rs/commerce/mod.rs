@@ -120,7 +120,8 @@ fn build(source: &str, version: i64) -> Result<Release> {
             program.accents,
             program.arts,
             "classic/2",
-            "merchant/1"
+            "merchant/1",
+            "search/1"
         ]);
         Some(renderer::Renderer::configure(
             path.into(),
@@ -337,6 +338,7 @@ struct Config {
 
 pub(super) struct Ctx {
     owner: Owner<Core>,
+    searches: std::sync::OnceLock<tokio::sync::mpsc::Sender<classic::Search>>,
     stripe: Option<stripe::Stripe>,
     mock: Option<Arc<mockpay::Mock>>,
     config: Config,
@@ -581,6 +583,7 @@ pub fn serve(seed: &str, dir: &Path, port: u16) -> std::result::Result<(), Box<d
     run_host(core, &dir.join("control.sock"), port, 0, 256, |owner| {
         Service::Bazaar(Arc::new(Ctx {
             owner,
+            searches: Default::default(),
             stripe,
             mock,
             config: Config {
@@ -605,6 +608,9 @@ impl Ctx {
             self.payments(),
             self.stripe.as_ref().is_some_and(|s| s.has_webhook())
         );
+        if std::env::var_os("LISP_RATTLE_RENDERER").is_some() {
+            self.searches.get_or_init(|| classic::start(Arc::downgrade(self)));
+        }
         tokio::spawn(storefront::reconcile(self.clone()));
     }
 

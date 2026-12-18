@@ -65,6 +65,8 @@ pub(super) struct Renderer {
     rendered: u64,
     merchant_views: u64,
     merchant_checks: u64,
+    search_batches: u64,
+    search_requests: u64,
     classic_views: u64,
     classic_changes: u64,
     restarts: u64,
@@ -120,6 +122,8 @@ impl Renderer {
             rendered: 0,
             merchant_views: 0,
             merchant_checks: 0,
+            search_batches: 0,
+            search_requests: 0,
             classic_views: 0,
             classic_changes: 0,
             restarts: 0,
@@ -230,8 +234,39 @@ impl Renderer {
         Ok(result)
     }
 
+    pub fn searches(&mut self, inputs: &[classic::SearchInput]) -> Result<Vec<super::Resp>> {
+        let request = serde_json::to_string(&("classic/search", inputs))?;
+        let result = self.call(&request, |body| {
+            // A large theme may exceed the frame limit across several pages.
+            if body == "null" && inputs.len() > 1 {
+                return Ok(None);
+            }
+            let rows: Vec<(usize, u16, String)> = serde_json::from_str(body).map_err(|_| "invalid search reply")?;
+            fail_if!(rows.len() != inputs.len(), "missing search result");
+            let mut pages = Vec::with_capacity(rows.len());
+            for (input, (slot, code, text)) in inputs.iter().zip(rows) {
+                fail_if!(input.0 != slot, "search result out of order");
+                pages.push(classic::search_response(code, text)?);
+            }
+            Ok(Some(pages))
+        })?;
+        let Some(pages) = result else {
+            let (left, right) = inputs.split_at(inputs.len() / 2);
+            let mut pages = self.searches(left)?;
+            pages.extend(self.searches(right)?);
+            return Ok(pages);
+        };
+        self.search_batches = self.search_batches.saturating_add(1);
+        self.search_requests = self.search_requests.saturating_add(inputs.len() as u64);
+        let success = pages.iter().filter(|p| p.status == 200).count() as u64;
+        self.classic_views = self.classic_views.saturating_add(success);
+        self.rendered = self.rendered.saturating_add(success);
+        Ok(pages)
+    }
+
     pub fn status(&self) -> Json {
         json!({"mode":"process","pid":self.worker.as_ref().map(|w| w.child.id()),
+               "search_batches":self.search_batches,"search_requests":self.search_requests,
                "merchant_views":self.merchant_views,"merchant_checks":self.merchant_checks,
                "classic_views":self.classic_views,"classic_changes":self.classic_changes,
                "renders":self.rendered,"restarts":self.restarts,"sha256":self.digest})

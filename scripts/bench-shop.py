@@ -112,6 +112,11 @@ def sample(pool, binary, workload, renderer):
                 worker = state["renderer"]
                 if renderer:
                     assert worker["mode"] == "process" and worker["renders"] > 0 and worker["restarts"] == 0
+                    if workload == "uncached search":
+                        count = CLIENTS * (CYCLES + 1) * len(paths)
+                        assert worker["search_requests"] == count
+                        assert (count + 7) // 8 <= worker["search_batches"] <= count
+                        print(count, "searches in", worker["search_batches"], "worker calls", flush=True)
                     assert worker["sha256"] == hashlib.sha256(Path(renderer).read_bytes()).hexdigest()
                 else:
                     assert worker["mode"] == "embedded"

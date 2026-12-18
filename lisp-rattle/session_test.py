@@ -169,7 +169,12 @@ requests = [setup[:-1], setup[:-1] + ["bad catalog"], setup, ["probe", []], rend
             ["user/check", []], setup, render, add, add, place, place,
             ["classic/change", [["place"], [["revision", "0"]], basket]],
             ["classic/change", [["add"], [["id"]], guest]],
-            ["classic/view", [["missing"], [], guest]], view]
+            ["classic/view", [["missing"], [], guest]], view,
+            ["classic/search", [[3, "茶🌻", "", None], [4, "x" * 257, "", None],
+                                [5, "cam", "", "{"], [6, "camera", "Electronics", json.dumps(basket)]]],
+            ["classic/search", []], ["classic/search", [[i, "a", "", None] for i in range(9)]],
+            ["classic/search", [[-1, "a", "", None]]],
+            ["classic/search", [[i, "a", "", None] for i in range(8)]]]
 requests[3:] = [[i, cmd] for i, cmd in enumerate(requests[3:], 1)]
 result = subprocess.run([binary, "renderer"], input="".join(json.dumps(c) + "\n" for c in requests),
                         capture_output=True, text=True, timeout=30, check=True)
@@ -179,7 +184,7 @@ for i in range(3, len(rows)):
     if rows[i] != ["error"]:
         assert rows[i][0] == requests[i][0]
         rows[i] = rows[i][1]
-assert rows[2][0] == 9 and len(rows[2][1]) > 100 and rows[2][-2:] == ["classic/2", "merchant/1"] and rows[3] == "ready"
+assert rows[2][0] == 9 and len(rows[2][1]) > 100 and rows[2][-3:] == ["classic/2", "merchant/1", "search/1"] and rows[3] == "ready"
 assert rows[4] == home.rstrip("\n") and rows[5] == [200, "search keeps its release"], result.stderr
 assert rows[6:8] == [["error"], ["error"]] and rows[8] == rows[4]
 assert rows[9] == rows[10] == [303, "/classic/cart", basket]
@@ -187,6 +192,9 @@ assert rows[11] == rows[12] and rows[11][:2] == [303, "/classic/order/1002"]
 paid = rows[11][2]
 assert paid["rev"] == 2 and paid["cart"] == {} and len(paid["orders"]) == 1
 assert rows[13][0] == 409 and rows[14] == ["error"] and rows[15][0] == 404 and rows[16] == rows[5]
+assert [r[:2] for r in rows[17]] == [[3, 200], [4, 400], [5, 500], [6, 200]]
+assert rows[17][0][1:] == rows[17][3][1:] == rows[5]
+assert rows[18:21] == [["error"]] * 3 and rows[21] == [[i, *rows[5]] for i in range(8)]
 print("Renderer handshake, restricted entry points, output parity and replayable Classic transitions passed")
 
 summer = Path("examples/bazaar/summer.lisp").read_text()

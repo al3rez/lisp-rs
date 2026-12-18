@@ -46,6 +46,7 @@ fn load(input: &Value) -> Fallible<((Theme, Catalog), String)> {
         names(&theme.arts),
         Value::string("classic/2"),
         Value::string("merchant/1"),
+        Value::string("search/1"),
     ])
     .to_json()?;
     Ok(((theme, catalog), ready))
@@ -81,6 +82,63 @@ fn classic(theme: &mut Theme, catalog: &Catalog, change: bool, args: &[Value]) -
         }
     };
     Ok(Value::list(vec![Value::int(i64::from(error.0)), Value::string(error.1)]).to_json()?)
+}
+
+// Keep a stable slot with each result even when the host splits a group.
+// A missing session denotes a guest. Invalid persisted data fails only its row.
+fn searches(
+    theme: &mut Theme,
+    catalog: &Catalog,
+    guest: &Value,
+    rows: &[Value],
+) -> Fallible<String> {
+    let mut pages = Vec::with_capacity(rows.len());
+    let mut size = 0;
+    for row in rows {
+        let [slot, query, dept, stored] = row.as_list().ok_or("expected search")? else {
+            return Err("invalid search input".into());
+        };
+        let slot = slot
+            .as_int()
+            .filter(|n| (0..8).contains(n))
+            .ok_or("invalid search slot")?;
+        let params = [
+            (
+                "q".into(),
+                query.as_str().ok_or("expected query")?.to_owned(),
+            ),
+            (
+                "dept".into(),
+                dept.as_str().ok_or("expected department")?.to_owned(),
+            ),
+        ];
+        let state = if stored.is_nil() {
+            Ok(guest.clone())
+        } else {
+            Value::from_json(stored.as_str().ok_or("expected session")?)
+        };
+        let view = state
+            .map_err(|_| (500, "Invalid shopping session"))
+            .and_then(|state| catalog.view(&["search"], &params, &state));
+        let (code, body) = match view {
+            Ok(args) => (200, theme.render("classic/render", &args)?),
+            Err((code, message)) => (code, message.to_owned()),
+        };
+        size += body.len();
+        if rows.len() > 1 && size > 3 * 1024 * 1024 {
+            return Ok("null".into());
+        }
+        pages.push(Value::list(vec![
+            Value::int(slot),
+            Value::int(i64::from(code)),
+            Value::string(&body),
+        ]));
+    }
+    match Value::list(pages).to_json() {
+        Ok(text) if text.len() < 4 * 1024 * 1024 - 32 => Ok(text),
+        _ if rows.len() > 1 => Ok("null".into()),
+        _ => Err("search result too large".into()),
+    }
 }
 
 // Store IDs alone cannot identify a design after publish or restore.
@@ -182,6 +240,7 @@ impl Merchants {
 
 pub fn serve() -> Fallible<()> {
     let mut merchants = Merchants::default();
+    let guest = Value::from_json(lisp_rattle::classic::EMPTY)?;
     let mut live: Option<(Theme, Catalog)> = None;
     session::lines(4 * 1024 * 1024, |line| {
         let request = Value::from_json(line)?;
@@ -201,6 +260,7 @@ pub fn serve() -> Fallible<()> {
         let args = args.as_list().ok_or("expected arguments")?;
         let reply = match (name, args.len()) {
             ("probe", 0) => "\"ready\"".to_owned(),
+            ("classic/search", 1..=8) => searches(theme, catalog, &guest, args)?,
             ("classic/view", 3) | ("classic/change", 3) => {
                 classic(theme, catalog, name == "classic/change", args)?
             }

@@ -1,4 +1,5 @@
 """Test the real host/renderer protocol with an isolated store and no real payments."""
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 import hashlib
 import sqlite3
@@ -100,6 +101,28 @@ with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
         recovered = control("status")["renderer"]
         assert recovered["restarts"] == recovered["classic_changes"] == 1
         assert recovered["classic_views"] == 3
+        _, saved = request("/classic/save", body="id=hearts")
+        _, rated = request("/classic/rate", body="id=hearts&stars=4")
+        def search(i):
+            visitor = [saved, rated, ""][i % 3]
+            page, _ = request("/classic/search?q=hearts&q=camera&dept=Books&dept=Electronics", visitor)
+            assert b"Hearts in Atlantis" in page and b"dept=Books' aria-current='page'" in page
+            assert (b"Remove from Wish List" in page) == (visitor == saved)
+            assert (b"Your rating: 4/5" in page) == (visitor == rated)
+            marker = f"client-{i:03d}-end"
+            body, _ = request("/classic/search?q=" + marker, visitor)
+            assert marker.encode() in body and body.count(b"client-") == body.count(marker.encode())
+
+        with ThreadPoolExecutor(max_workers=12) as pool:
+            list(pool.map(search, range(48)))
+        stats = control("status")["renderer"]
+        assert stats["search_requests"] == 96 and 12 <= stats["search_batches"] <= 96
+        request("/classic/search?q=" + "x" * 257, status=400)
+        with closing(sqlite3.connect(directory / "bazaar.sqlite3")) as db:
+            db.execute("UPDATE classic_sessions SET expires=0")
+            db.commit()
+        assert b"Remove from Wish List" not in request("/classic/search?q=hearts", saved)[0]
+        print("Concurrent search isolation, duplicate fields and session expiry passed")
         print("Worker restart, release rejection, rollback, cart persistence and single checkout passed")
     finally:
         app.terminate()
@@ -139,6 +162,15 @@ with subprocess.Popen([{str(worker)!r}, "renderer"], stdin=subprocess.PIPE, stdo
             seq, result = json.loads(reply)
             result[3][0] += 1
             reply = json.dumps([seq, result], separators=(",", ":")).encode() + b"\\n"
+        if b'"classic/search"' in line and fault.exists():
+            action = fault.read_text()
+            fault.unlink()
+            seq, rows = json.loads(reply)
+            if action == "slot":
+                rows[0][0] += 1
+            else:
+                rows.pop()
+            reply = json.dumps([seq, rows], separators=(",", ":")).encode() + b"\\n"
         if b'"classic/change"' in line and fault.exists():
             action = fault.read_text()
             fault.unlink()
@@ -217,6 +249,12 @@ with subprocess.Popen([{str(worker)!r}, "renderer"], stdin=subprocess.PIPE, stdo
         assert b"Summer sale" in request("/s/kiln?q=cup")[0]
         request("/admin/design", editor, urllib.parse.urlencode(form))
         assert b"Private sale" in request("/s/kiln?q=cup")[0]
+        for action in ["slot", "missing"]:
+            fault.write_text(action)
+            request("/classic/search?q=camera", status=500)
+            assert not fault.exists() and control("status")["renderer"]["pid"] is None
+            assert b"/classic/camera.jpg" in request("/classic/search?q=camera")[0]
+        print("Mismatched and missing search replies rejected, fresh worker recovered")
     finally:
         app.terminate()
         app.wait(timeout=12)

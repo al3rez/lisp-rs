@@ -76,6 +76,7 @@ def exercise(work, args):
     def verify(event):
         nonlocal peak
         assert request("/classic/cart", visitor)[0] == cart
+        assert b"/classic/camera.jpg" in request("/classic/search?q=camera&dept=Electronics", visitor)[0]
         status = control("status")
         assert status["version"] == version and status["paid_orders"] == orders
         assert status["pending_orders"] == 0 and status["unresolved"]["count"] == 0
@@ -84,7 +85,7 @@ def exercise(work, args):
         renderer = status["renderer"]
         if args.renderer:
             assert renderer["mode"] == "process" and renderer["renders"] > 0
-            assert renderer["classic_views"] > 0
+            assert renderer["classic_views"] > 0 and renderer["search_requests"] > 0
             if event == "checkpoint":
                 assert renderer["classic_changes"] == 2
                 assert renderer["merchant_views"] > 0 and renderer["merchant_checks"] > 0

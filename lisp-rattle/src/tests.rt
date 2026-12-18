@@ -108,3 +108,14 @@ fn incomplete_refunds_cannot_be_confirmed() {
     assert!(refund_totals(&list(record), "pi_b", 20).is_err());
     assert!(refund_totals(&Value::from_json(r#"{"data":[]}"#).unwrap(), "pi_a", 20).is_err());
 }
+
+#[test]
+fn json_string_limits_and_escapes() {
+    use crate::value::MAX_WEIGHT;
+    let controls: String = (0..32).map(|i| char::from(i as u8)).collect();
+    let text = format!("茶🌻\"{controls}\\café");
+    let encoded = Value::string(&text).to_json().unwrap();
+    assert_eq!(Value::from_json(&encoded).unwrap().as_str(), Some(text.as_str()));
+    assert!(!encoded.bytes().any(|b| b < 32));
+    assert!(Value::string(&"\n".repeat(MAX_WEIGHT / 2)).to_json().is_err());
+}

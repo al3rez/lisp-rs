@@ -5,7 +5,8 @@ use super::{
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use sha2::{Digest, Sha256};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
+use tokio::sync::{mpsc, oneshot};
 
 const COOKIE: &str = "bz_classic";
 const LIFETIME: i64 = 90 * 86400;
@@ -88,10 +89,104 @@ pub(super) fn decode(
     }
 }
 
+// Only pure, uncached reads enter this queue. Drain what is already waiting
+// without delaying a lone shopper. The owner still checks the database,
+// resolves session expiry and selects a single release for each group.
+pub(super) type SearchInput = (usize, String, String, Option<String>);
+
+pub(super) struct Search {
+    token: Option<String>,
+    query: String,
+    dept: String,
+    reply: oneshot::Sender<Resp>,
+}
+
+pub(super) fn start(ctx: Weak<Ctx>) -> mpsc::Sender<Search> {
+    let (sender, mut pending) = mpsc::channel::<Search>(128);
+    tokio::spawn(async move {
+        loop {
+            let mut jobs = Vec::with_capacity(8);
+            if pending.recv_many(&mut jobs, 8).await == 0 {
+                break;
+            }
+            let Some(ctx) = ctx.upgrade() else { break };
+            ctx.owner.run(move |core| searches(core, jobs)).await;
+        }
+    });
+    sender
+}
+
+fn searches(core: &mut Core, jobs: Vec<Search>) {
+    let now = db::now();
+    let mut payloads = Vec::new();
+    let mut replies = Vec::new();
+    for job in jobs {
+        if job.reply.is_closed() {
+            continue;
+        }
+        match read_session(&core.db, job.token.as_deref(), now) {
+            Ok(state) => {
+                payloads.push((replies.len(), job.query, job.dept, state));
+                replies.push(job.reply);
+            }
+            Err(e) => {
+                let _ = job.reply.send(Resp::failed("classic", &e));
+            }
+        }
+    }
+    if payloads.is_empty() {
+        return;
+    }
+    let Some(worker) = core.release.renderer.as_mut() else { return };
+    match worker.searches(&payloads) {
+        Ok(pages) => {
+            for (tx, response) in replies.into_iter().zip(pages) {
+                let _ = tx.send(response);
+            }
+        }
+        Err(e) => {
+            let error = Resp::failed("classic search", &e);
+            for tx in replies {
+                let _ = tx.send(error.clone());
+            }
+        }
+    }
+}
+
+pub(super) fn search_response(code: u16, text: String) -> Result<Resp> {
+    match code {
+        200 if text.len() <= 2 * 1024 * 1024 => Ok(Resp::html(200, text)),
+        400 | 404 | 409 | 500 => Ok(problem((code, &text))),
+        _ => Err("unexpected search response".into()),
+    }
+}
+
 pub(super) async fn route(req: Req, ctx: &Arc<Ctx>) -> Resp {
     let token = ctx.get_cookie(&req, COOKIE);
+    if let Some(queue) = ctx.searches.get()
+        && req.method != "POST"
+        && !req.query("q").is_empty()
+        && req.query("q").trim().len() <= 256
+        && req.query("dept").len() <= 40
+        && req.parts(1) == ["search"]
+    {
+        let (reply, rx) = oneshot::channel();
+        let job = Search { token, query: req.query("q").trim().into(), dept: req.query("dept").into(), reply };
+        if queue.try_send(job).is_err() {
+            return Resp::busy();
+        }
+        return rx.await.unwrap_or_else(|_| Resp::busy());
+    }
     let context = Arc::clone(ctx);
     ctx.with("classic", move |core| serve(core, &context, &req, token)).await
+}
+
+fn read_session(db: &Connection, token: Option<&str>, now: i64) -> Result<Option<String>> {
+    let Some(key) = token else { return Ok(None) };
+    Ok(db
+        .prepare_cached("SELECT data FROM classic_sessions WHERE token=?1 AND expires>?2")?
+        .query_row(params![sha256(key), now], |row| row.get(0))
+        .optional()?)
 }
 
 // All reads and writes run on the same owner as the live Lisp image. A
@@ -99,14 +194,7 @@ pub(super) async fn route(req: Req, ctx: &Arc<Ctx>) -> Resp {
 fn serve(core: &mut Core, ctx: &Ctx, req: &Req, token: Option<String>) -> Result<Resp> {
     let parts = req.parts(1);
     let now = db::now();
-    let stored: Option<String> = match &token {
-        Some(key) => core
-            .db
-            .prepare_cached("SELECT data FROM classic_sessions WHERE token=?1 AND expires>?2")?
-            .query_row(params![sha256(key), now], |row| row.get(0))
-            .optional()?,
-        None => None,
-    };
+    let stored = read_session(&core.db, token.as_deref(), now)?;
     let session = || match stored.as_deref() {
         Some(data) => Value::from_json(data),
         None => Ok(GUEST.with(Clone::clone)),

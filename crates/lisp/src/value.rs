@@ -34,9 +34,11 @@ pub(crate) enum Kind {
 // Borrowed payloads dereference their Rc, scalars are copied.
 macro_rules! value_type {
     ($kind:ident, $make:ident($input:ty), $get:ident -> $output:ty, $project:expr) => {
+        #[inline]
         pub fn $make(value: $input) -> Self {
             Self::new(Kind::$kind(value.into()))
         }
+        #[inline]
         pub fn $get(&self) -> Option<$output> {
             match &self.kind {
                 Kind::$kind(value) => Some($project(value)),
@@ -47,6 +49,7 @@ macro_rules! value_type {
 }
 
 impl Value {
+    #[inline]
     pub(crate) fn new(kind: Kind) -> Self {
         // Count repeated references too. A small shared tree can take
         // exponential time and space to print, compare or encode.
@@ -66,25 +69,17 @@ impl Value {
             Kind::Str(s) | Kind::Symbol(s) => weight += s.len(),
             _ => {}
         }
-        Self {
-            kind,
-            origin: None,
-            depth,
-            weight,
-        }
+        Self { kind, origin: None, depth, weight }
     }
     pub(crate) fn checked(self, at: &Span) -> crate::source::Result<Self> {
         self.validate(at)?;
         Ok(self)
     }
 
+    #[inline]
     pub(crate) fn validate(&self, at: &Span) -> crate::source::Result<()> {
-        if self.depth > MAX_DEPTH {
-            return Err(at.error("value nesting limit exceeded"));
-        }
-        if self.weight > MAX_WEIGHT {
-            return Err(at.error("value size limit exceeded"));
-        }
+        fail_if!(self.depth > MAX_DEPTH, at.error("value nesting limit exceeded"));
+        fail_if!(self.weight > MAX_WEIGHT, at.error("value size limit exceeded"));
         Ok(())
     }
     pub(crate) fn at(mut self, span: Span) -> Self {
@@ -115,6 +110,7 @@ impl Value {
     }
 }
 
+impl Eq for Value {}
 impl PartialEq for Value {
     fn eq(&self, rhs: &Self) -> bool {
         match (&self.kind, &rhs.kind) {

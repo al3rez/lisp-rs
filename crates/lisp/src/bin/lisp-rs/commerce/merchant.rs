@@ -72,9 +72,7 @@ fn expression(v: &Value, env: Env, depth: usize) -> Result<Type> {
     let check = |arg: &Value, t| require(arg, env, t, depth + 1);
     match (head.as_symbol().unwrap_or(""), args) {
         ("element", [tag, children @ ..]) => {
-            const TAGS: &[&str] = &[
-                "p", "span", "strong", "em", "small", "mark", "div", "h2", "h3", "ul", "li",
-            ];
+            const TAGS: &[&str] = &["p", "span", "strong", "em", "small", "mark", "div", "h2", "h3", "ul", "li"];
             if !tag.as_symbol().is_some_and(|t| TAGS.contains(&t)) {
                 return invalid(tag, "unsupported element");
             }
@@ -146,8 +144,7 @@ fn validate(form: &Value) -> Result<&'static str> {
             for action in actions {
                 let key = match action.as_list().unwrap_or_default() {
                     [f, p]
-                        if f.as_symbol() == Some("discount")
-                            && p.as_int().is_some_and(|n| (1..=99).contains(&n)) =>
+                        if f.as_symbol() == Some("discount") && p.as_int().is_some_and(|n| (1..=99).contains(&n)) =>
                     {
                         "discount"
                     }
@@ -161,35 +158,22 @@ fn validate(form: &Value) -> Result<&'static str> {
             return Ok("promotion");
         }
         _ => {
-            return invalid(
-                form,
-                "define banner, caption, featured or a named promotion",
-            );
+            return invalid(form, "define banner, caption, featured or a named promotion");
         }
     };
     let [params, body] = tail else {
         return invalid(form, "expected arguments and one expression");
     };
-    if !params.as_list().is_some_and(|args| {
-        args.iter()
-            .map(Value::as_symbol)
-            .eq(env.iter().map(|(key, _)| Some(*key)))
-    }) {
+    if !params.as_list().is_some_and(|args| args.iter().map(Value::as_symbol).eq(env.iter().map(|(key, _)| Some(*key))))
+    {
         return invalid(
             params,
-            if slot == "banner" {
-                "expected (headline)"
-            } else {
-                "expected (title price available)"
-            },
+            if slot == "banner" { "expected (headline)" } else { "expected (title price available)" },
         );
     }
     require(body, env, kind, 0)?;
     if kind == Markup && markup_bound(body) > 8192 {
-        return invalid(
-            body,
-            "shorten this component to fit the rendered size limit",
-        );
+        return invalid(body, "shorten this component to fit the rendered size limit");
     }
     Ok(slot)
 }
@@ -235,9 +219,7 @@ pub struct Program(Image);
 
 impl Program {
     pub fn compile(source: &str) -> Result<Self> {
-        if source.len() > 4096 {
-            return Err("Store code exceeds 4096 bytes".into());
-        }
+        fail_if!(source.len() > 4096, "Store code exceeds 4096 bytes");
         let mut seen = HashSet::new();
         for form in lisp_rs::read("store.lisp", source).map_err(|e| e.to_string())? {
             if !seen.insert(validate(&form)?) {
@@ -245,22 +227,14 @@ impl Program {
             }
         }
         let mut image = Image::new();
-        image
-            .eval_strict("merchant.lisp", LIBRARY)
-            .map_err(|e| e.to_string())?;
-        image
-            .eval_strict("store.lisp", source)
-            .map_err(|e| e.to_string())?;
+        image.eval_strict("merchant.lisp", LIBRARY).map_err(|e| e.to_string())?;
+        image.eval_strict("store.lisp", source).map_err(|e| e.to_string())?;
         Ok(Self(image))
     }
 
     fn current(db: &rusqlite::Connection, id: i64) -> Result<Option<Self>> {
         let source: Option<String> = db
-            .query_row(
-                "SELECT source FROM designs WHERE store=? ORDER BY version DESC LIMIT 1",
-                [id],
-                |r| r.get(0),
-            )
+            .query_row("SELECT source FROM designs WHERE store=? ORDER BY version DESC LIMIT 1", [id], |r| r.get(0))
             .optional()?;
         source.as_deref().map(Self::compile).transpose()
     }
@@ -318,12 +292,7 @@ impl Program {
         }
         let start = (page - 1) * PAGE;
         let featured = picks.len().saturating_sub(start).min(PAGE);
-        let mut visible: Vec<_> = picks
-            .into_iter()
-            .chain(rest)
-            .skip(start)
-            .take(PAGE)
-            .collect();
+        let mut visible: Vec<_> = picks.into_iter().chain(rest).skip(start).take(PAGE).collect();
         if let Some(live) = program {
             data["banner_html"] = live.banner(store)?;
             for p in &mut visible {
@@ -371,19 +340,11 @@ pub fn price(program: Option<&mut Program>, store: &Json, lines: &mut [db::Line]
         Some(live) => live.offer(gross, quantity)?,
         None => Offer::default(),
     };
-    let shipping = if offer.free_shipping {
-        0
-    } else {
-        db::shipping_for(store, gross)
-    };
+    let shipping = if offer.free_shipping { 0 } else { db::shipping_for(store, gross) };
     // Discount whole cents per unit so checkout and the receipt agree exactly.
     for line in &mut *lines {
         line.price -= line.price * offer.percent / 100;
     }
     let subtotal = lines.iter().map(|l| l.price * l.quantity).sum();
-    Ok(Quote {
-        subtotal,
-        savings: gross - subtotal,
-        shipping,
-    })
+    Ok(Quote { subtotal, savings: gross - subtotal, shipping })
 }

@@ -1,4 +1,6 @@
 //! A single-owner, transactional Lisp image. Each eval is one reload boundary.
+#[macro_use]
+mod guard;
 mod builtins;
 mod bytecode;
 mod compiler;
@@ -37,6 +39,8 @@ pub use value::{Native, Value};
 
 #[derive(Clone, Default)]
 struct Slot {
+    name: Rc<str>,
+    load_dependency: bool,
     host: Option<Span>,
     integer: Option<fn(i64, i64) -> Option<Value>>,
     value: Option<Value>,
@@ -51,8 +55,7 @@ pub struct Image {
     // Slots installed during bootstrap are host-owned. `register` and `bind`
     // may replace them, but a Lisp submission may not.
     standard_end: usize,
-    indices: HashMap<Rc<str>, usize>,
-    names: Vec<Rc<str>>,
+    indices: Rc<HashMap<Rc<str>, usize>>,
     slots: Vec<Slot>,
 }
 
@@ -76,28 +79,27 @@ impl Image {
             interrupt: Interrupt::default(),
             scratch: Default::default(),
             standard_end: 0,
-            indices: HashMap::new(),
-            names: Vec::new(),
+            indices: Default::default(),
             slots: Vec::new(),
         };
-        for &(name, f) in builtins::BUILTINS {
-            image.register(&format!("core/{name}"), f);
+        for &(name, f) in builtins::BUILTINS.iter().chain(data::BUILTINS) {
+            image.register(name, f);
             image.slots.last_mut().unwrap().integer = match name {
-                "+" => Some(|a, b| a.checked_add(b).map(Value::int)),
-                "-" => Some(|a, b| a.checked_sub(b).map(Value::int)),
-                "*" => Some(|a, b| a.checked_mul(b).map(Value::int)),
-                "=" => Some(|a, b| Some(Value::boolean(a == b))),
-                "<" => Some(|a, b| Some(Value::boolean(a < b))),
+                "core/+" => Some(|a, b| a.checked_add(b).map(Value::int)),
+                "core/-" => Some(|a, b| a.checked_sub(b).map(Value::int)),
+                "core/*" => Some(|a, b| a.checked_mul(b).map(Value::int)),
+                "core/=" => Some(|a, b| Some(Value::boolean(a == b))),
+                "core/<" => Some(|a, b| Some(Value::boolean(a < b))),
                 _ => None,
             };
         }
-        for &(name, f) in data::BUILTINS {
-            image.register(name, f);
-        }
         image.bind("fs/files", Value::object(Default::default()));
-        image
-            .eval("<prelude>", include_str!("prelude.lisp"))
-            .expect("valid embedded prelude");
+        // Parsed forms contain no bindings. Compile them against fresh slots
+        // so a foreign closure cannot borrow even a standard global.
+        thread_local! {
+            static PRELUDE: Vec<Value> = read("<prelude>", include_str!("prelude.lisp")).expect("valid prelude");
+        }
+        PRELUDE.with(|forms| image.compile(forms.iter().cloned(), false)).expect("valid prelude");
         image.standard_end = image.slots.len();
         image.interrupt = interrupt;
         image
@@ -109,9 +111,8 @@ impl Image {
         }
         let index = self.slots.len();
         let name: Rc<str> = name.into();
-        self.indices.insert(name.clone(), index);
-        self.names.push(name);
-        self.slots.push(Slot::default());
+        Rc::make_mut(&mut self.indices).insert(name.clone(), index);
+        self.slots.push(Slot { name, ..Slot::default() });
         index
     }
 
@@ -122,17 +123,24 @@ impl Image {
 
     /// Evaluate one batch. Errors leave the image's bindings unchanged.
     pub fn eval(&mut self, name: &str, text: &str) -> Result<Value> {
-        self.compile(name, text, false)
+        self.compile(read(name, text)?, false)
     }
 
     /// Resolve all referenced globals at the end of the batch, including
     /// references in dormant functions. Forward declarations still work.
     pub fn eval_strict(&mut self, name: &str, text: &str) -> Result<Value> {
-        self.compile(name, text, true)
+        self.compile(read(name, text)?, true)
     }
 
     pub fn lookup(&self, name: &str) -> Option<&Value> {
         self.slots[*self.indices.get(name)?].value.as_ref()
+    }
+
+    /// Did a strict load execute a read or write of this binding? Includes
+    /// macro execution and indirect calls. Merely compiling a reference in a
+    /// function body does not count. A failed load can conservatively mark it.
+    pub fn used_during_load(&self, name: &str) -> bool {
+        self.indices.get(name).is_some_and(|&i| self.slots[i].load_dependency)
     }
 
     pub fn accepts(&self, name: &str, arity: usize) -> bool {
@@ -149,21 +157,13 @@ impl Image {
 
     /// Give Lisp a named, immutable UTF-8 file snapshot. The host selects
     /// the exact path. Lisp can never resolve paths or open descriptors.
-    pub fn mount_text(
-        &mut self,
-        key: &str,
-        path: impl AsRef<std::path::Path>,
-    ) -> std::io::Result<()> {
+    pub fn mount_text(&mut self, key: &str, path: impl AsRef<std::path::Path>) -> std::io::Result<()> {
         use std::io::{self, Read};
         let file = std::fs::File::open(path)?;
-        if !file.metadata()?.is_file() {
-            return Err(io::Error::other("expected a regular file"));
-        }
+        fail_if!(!file.metadata()?.is_file(), io::Error::other("expected a regular file"));
         let mut text = String::new();
         file.take(1_048_577).read_to_string(&mut text)?;
-        if text.len() > 1_048_576 {
-            return Err(io::Error::other("file exceeds 1 MiB"));
-        }
+        fail_if!(text.len() > 1_048_576, io::Error::other("file exceeds 1 MiB"));
         let mut files = self
             .lookup("fs/files")
             .and_then(Value::as_object)
@@ -171,15 +171,12 @@ impl Image {
             .clone();
         files.insert(key.to_owned(), Value::string(&text));
         let registry = Value::object(files);
-        if registry.weight > value::MAX_WEIGHT {
-            return Err(io::Error::other("file registry full"));
-        }
+        fail_if!(registry.weight > value::MAX_WEIGHT, io::Error::other("file registry full"));
         self.bind("fs/files", registry);
         Ok(())
     }
 
-    fn compile(&mut self, name: &str, text: &str, strict: bool) -> Result<Value> {
-        let forms = read(name, text)?;
+    fn compile(&mut self, forms: impl IntoIterator<Item = Value>, strict: bool) -> Result<Value> {
         self.transaction(|tx| {
             tx.strict = strict;
             let mut value = Value::nil();
@@ -188,14 +185,8 @@ impl Image {
             }
             for (i, transformer, at) in &tx.references {
                 let slot = &tx.image.slots[*i];
-                let missing = if *transformer {
-                    slot.transformer.is_none()
-                } else {
-                    slot.value.is_none()
-                };
-                if missing {
-                    return Err(at.error(format!("unbound global {}", tx.image.names[*i])));
-                }
+                let missing = if *transformer { slot.transformer.is_none() } else { slot.value.is_none() };
+                fail_if!(missing, at.error(format!("unbound global {}", tx.image.slots[*i].name)));
             }
             Ok(value)
         })
@@ -207,12 +198,7 @@ impl Image {
     }
 
     /// Reject successful calls that wrote any global outside the allowlist.
-    pub fn call_restricted(
-        &mut self,
-        name: &str,
-        args: &[Value],
-        writable: &[&str],
-    ) -> Result<Value> {
+    pub fn call_restricted(&mut self, name: &str, args: &[Value], writable: &[&str]) -> Result<Value> {
         self.invoke(name, args, Some(writable))
     }
 
@@ -239,26 +225,22 @@ impl Image {
             }?;
             if let Some(allowed) = writable {
                 for i in tx.undo.keys() {
-                    let key = tx.image.names[*i].as_ref();
-                    if !allowed.contains(&key) {
-                        return Err(at.error(format!("write to {key} is forbidden in this call")));
-                    }
+                    let key = tx.image.slots[*i].name.as_ref();
+                    fail_if!(!allowed.contains(&key), at.error(format!("write to {key} is forbidden in this call")));
                 }
             }
             Ok(result)
         })
     }
 
-    fn transaction(
-        &mut self,
-        work: impl FnOnce(&mut Transaction) -> Result<Value>,
-    ) -> Result<Value> {
+    fn transaction(&mut self, work: impl FnOnce(&mut Transaction) -> Result<Value>) -> Result<Value> {
         let mut tx = Transaction {
             initial: self.slots.len(),
             epoch: self.interrupt.epoch(),
             image: self,
             undo: HashMap::new(),
             ns: "user".into(),
+            qualified: String::new(),
             fuel: 10_000_000,
             expansions: 1024,
             nodes: 150_000,
@@ -269,9 +251,7 @@ impl Image {
             committed: false,
         };
         let result = work(&mut tx);
-        if result.is_ok()
-            && (tx.epoch != tx.image.interrupt.epoch() || std::time::Instant::now() >= tx.deadline)
-        {
+        if result.is_ok() && (tx.epoch != tx.image.interrupt.epoch() || std::time::Instant::now() >= tx.deadline) {
             tx.poll(&source::Source::new("<image>", "").span(0, 0))?;
         }
         tx.committed = result.is_ok();
@@ -285,6 +265,7 @@ struct Transaction<'a> {
     epoch: u64,
     undo: HashMap<usize, Slot>,
     ns: std::borrow::Cow<'static, str>,
+    qualified: String,
     fuel: usize,
     expansions: usize,
     nodes: usize,
@@ -301,22 +282,17 @@ impl Transaction<'_> {
         if i < self.initial {
             self.undo.entry(i).or_insert_with(|| slot.clone());
         }
+        slot.load_dependency |= self.strict;
         slot
     }
     fn poll(&self, at: &Span) -> Result<()> {
-        if self.image.interrupt.epoch() != self.epoch {
-            return Err(at.limit("evaluation interrupted"));
-        }
-        if std::time::Instant::now() >= self.deadline {
-            return Err(at.limit("evaluation deadline exceeded"));
-        }
+        fail_if!(self.image.interrupt.epoch() != self.epoch, at.limit("evaluation interrupted"));
+        fail_if!(std::time::Instant::now() >= self.deadline, at.limit("evaluation deadline exceeded"));
         Ok(())
     }
+    #[inline]
     fn charge(&mut self, weight: usize, at: &Span) -> Result<()> {
-        self.work = self
-            .work
-            .checked_sub(weight)
-            .ok_or_else(|| at.limit("value work budget exceeded"))?;
+        self.work = self.work.checked_sub(weight).ok_or_else(|| at.limit("value work budget exceeded"))?;
         Ok(())
     }
 }
@@ -329,46 +305,43 @@ impl Drop for Transaction<'_> {
         for (i, slot) in self.undo.drain() {
             self.image.slots[i] = slot;
         }
-        for name in self.image.names.drain(self.initial..) {
-            self.image.indices.remove(name.as_ref());
+        for slot in self.image.slots.drain(self.initial..) {
+            Rc::make_mut(&mut self.image.indices).remove(&slot.name);
         }
-        self.image.slots.truncate(self.initial);
     }
 }
 impl Transaction<'_> {
-    fn qualify(&mut self, name: &str, at: &Span) -> Result<String> {
-        // A short input can reuse one long namespace prefix thousands of times.
-        // Account for it before allocating or interning the expanded path.
+    // Reuse a single path buffer. Charge every expansion even when it fits
+    // so a long namespace cannot amplify a small submission without bound.
+    fn qualify(&mut self, name: &str, at: &Span) -> Result<()> {
         self.charge(name.len(), at)?;
-        if name != "/" && name.contains('/') {
-            return Ok(name.to_owned());
-        }
-        let core = format!("core/{name}");
-        if self.image.indices.get(core.as_str()).is_some_and(|&i| {
-            let slot = &self.image.slots[i];
-            slot.value.is_some() || slot.transformer.is_some()
-        }) {
-            Ok(core)
-        } else {
+        self.qualified.clear();
+        if name == "/" || !name.contains('/') {
+            self.qualified.push_str("core/");
+            self.qualified.push_str(name);
+            if let Some(&i) = self.image.indices.get(self.qualified.as_str()) {
+                let slot = &self.image.slots[i];
+                if slot.value.is_some() || slot.transformer.is_some() {
+                    return Ok(());
+                }
+            }
             self.charge(self.ns.len(), at)?;
-            Ok(format!("{}/{name}", self.ns))
+            self.qualified.clear();
+            self.qualified.push_str(&self.ns);
+            self.qualified.push('/');
         }
+        self.qualified.push_str(name);
+        Ok(())
     }
     fn global(&mut self, name: &str, at: &Span) -> Result<Global> {
-        let qualified = self.qualify(name, at)?;
-        let index = self.image.intern(&qualified);
-        Ok(Global {
-            index,
-            name: self.image.names[index].clone(),
-        })
+        self.qualify(name, at)?;
+        let index = self.image.intern(&self.qualified);
+        Ok(Global { index, name: self.image.slots[index].name.clone() })
     }
 
     fn writable(&self, index: usize, at: &Span) -> Result<()> {
         if index < self.image.standard_end {
-            return Err(at.error(format!(
-                "{} is a read-only standard binding",
-                self.image.names[index]
-            )));
+            return Err(at.error(format!("{} is a read-only standard binding", self.image.slots[index].name)));
         }
         Ok(())
     }
@@ -381,12 +354,9 @@ struct Global {
     name: Rc<str>,
 }
 impl Global {
+    #[inline]
     fn resolve(&self, image: &Image, at: &Span) -> Result<usize> {
-        if image
-            .names
-            .get(self.index)
-            .is_some_and(|name| Rc::ptr_eq(name, &self.name))
-        {
+        if image.slots.get(self.index).is_some_and(|slot| Rc::ptr_eq(&slot.name, &self.name)) {
             Ok(self.index)
         } else {
             Err(at.error(format!("stale or foreign global {}", self.name)))

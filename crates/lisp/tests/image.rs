@@ -333,3 +333,21 @@ fn tail_loop_rechecks_the_closure_and_rotates_arguments() {
         "99"
     );
 }
+
+#[test]
+fn strict_load_dependencies_follow_execution_and_forks() {
+    let mut image = Image::new();
+    image.bind("user/state", Value::int(1));
+    image
+        .eval_strict("load", "(defonce state 0) (defn fetch () state)")
+        .unwrap();
+    assert_eq!(image.call("user/fetch", &[]).unwrap(), Value::int(1));
+    assert!(!image.used_during_load("user/state"));
+    let mut fork = image.clone();
+    fork.eval_strict("next", "(def copy (fetch))").unwrap();
+    assert!(fork.used_during_load("user/state"));
+    assert!(!image.used_during_load("user/state"));
+    assert!(image.lookup("user/copy").is_none());
+    image.eval_strict("write", "(set! state 1)").unwrap();
+    assert!(image.used_during_load("user/state"));
+}

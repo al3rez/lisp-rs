@@ -5,17 +5,8 @@ use crate::{
 use std::rc::Rc;
 
 pub fn read(name: &str, text: &str) -> Result<Vec<Value>> {
-    if text.len() > 1024 * 1024 {
-        return Err(Source::new(name, "")
-            .span(0, 0)
-            .error("source exceeds 1 MiB"));
-    }
-    let mut r = Reader {
-        forms: 100_000,
-        text,
-        pos: 0,
-        source: Source::new(name, text),
-    };
+    fail_if!(text.len() > 1024 * 1024, Source::new(name, "").span(0, 0).error("source exceeds 1 MiB"));
+    let mut r = Reader { forms: 100_000, text, pos: 0, source: Source::new(name, text) };
     let mut forms = Vec::new();
     while r.skip().is_some() {
         forms.push(r.form(0)?);
@@ -57,16 +48,9 @@ impl Reader<'_> {
     }
     fn form(&mut self, depth: usize) -> Result<Value> {
         let start = self.pos;
-        self.forms = self
-            .forms
-            .checked_sub(1)
-            .ok_or_else(|| self.source.span(start, start).error("form limit exceeded"))?;
-        if depth >= 128 {
-            return Err(self
-                .source
-                .span(start, start)
-                .error("reader nesting limit exceeded"));
-        }
+        self.forms =
+            self.forms.checked_sub(1).ok_or_else(|| self.source.span(start, start).error("form limit exceeded"))?;
+        fail_if!(depth >= 128, self.source.span(start, start).error("reader nesting limit exceeded"));
         let c = self.next().expect("form follows lookahead");
         let kind = match c {
             '(' => {
@@ -96,16 +80,11 @@ impl Reader<'_> {
                     _ => "unquote",
                 };
                 let head = Value::symbol(prefix).at(self.source.span(start, self.pos));
-                if self.skip().is_none() {
-                    return Err(self.incomplete(start, "expected form after prefix"));
-                }
+                fail_if!(self.skip().is_none(), self.incomplete(start, "expected form after prefix"));
                 Kind::List(vec![head, self.form(depth + 1)?].into())
             }
             _ => {
-                while self
-                    .peek()
-                    .is_some_and(|c| !c.is_whitespace() && !"();'`\", ".contains(c))
-                {
+                while self.peek().is_some_and(|c| !c.is_whitespace() && !"();'`\", ".contains(c)) {
                     self.next();
                 }
                 let word = &self.text[start..self.pos];
@@ -114,13 +93,10 @@ impl Reader<'_> {
                     "nil" => Kind::Nil,
                     "true" => Kind::Bool(true),
                     "false" => Kind::Bool(false),
-                    _ if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) => {
-                        Kind::Int(word.parse().map_err(|_| {
-                            self.source
-                                .span(start, self.pos)
-                                .error("integer outside i64 range")
-                        })?)
-                    }
+                    _ if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) => Kind::Int(
+                        word.parse()
+                            .map_err(|_| self.source.span(start, self.pos).error("integer outside i64 range"))?,
+                    ),
                     _ => Kind::Symbol(word.into()),
                 }
             }
@@ -142,10 +118,7 @@ impl Reader<'_> {
                         Some(c @ ('"' | '\\')) => c,
                         None => break,
                         _ => {
-                            return Err(self
-                                .source
-                                .span(escape, self.pos)
-                                .error("unknown string escape"));
+                            return Err(self.source.span(escape, self.pos).error("unknown string escape"));
                         }
                     });
                 }

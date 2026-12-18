@@ -161,6 +161,11 @@ owner socket and has no persistent state. Use `app` for checked releases.
 
 ## Embedding and verification
 
+For the compiler, VM, data types and Rust FFI alone, set `default-features = false`
+on the `lisp-rs` dependency. The default `host` feature adds the command-line
+executable, HTTP services, SQLite and bundled storefront. Run
+`cargo test --workspace --locked --no-default-features` to check the library in isolation.
+
 `Image::eval` compiles a batch with a diagnostic source name. `Image::call`
 invokes a qualified function with typed values. `Image::register` installs a Rust
 function taking `&[Value]` and returning `Result<Value, String>`. The image has
@@ -197,6 +202,12 @@ body hashes. A warm browsing cycle covers every Classic product, searches and
 the cart. Separate workloads cover merchant pages and searches that bypass
 the page cache. These measurements exclude payment processing and network latency
 outside localhost.
+
+For durable writes, run
+`python3 scripts/bench-writes.py /path/to/baseline target/release/lisp-rs`.
+It alternates five trials per binary on the sample catalog and editor.
+Each trial times 350 authenticated price changes over loopback, checks every
+reply and verifies the final product after a restart outside the timed interval.
 
 ## Bazaar store builder
 

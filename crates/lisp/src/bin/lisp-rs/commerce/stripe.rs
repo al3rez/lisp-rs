@@ -14,9 +14,7 @@ pub struct Stripe {
 }
 
 pub fn valid_id(id: &str, prefix: &str) -> bool {
-    id.starts_with(prefix)
-        && id.len() <= 255
-        && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    id.starts_with(prefix) && id.len() <= 255 && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
 }
 
 impl Stripe {
@@ -37,17 +35,16 @@ impl Stripe {
     }
 
     async fn send(&self, request: reqwest::RequestBuilder) -> Result<Json> {
-        let response = request.bearer_auth(&self.key).send().await?;
+        let mut response = request.bearer_auth(&self.key).send().await?;
         let status = response.status();
-        let body = response.bytes().await?;
-        if body.len() > 1 << 20 {
-            return Err("oversized Stripe response".into());
+        let mut body = Vec::new();
+        while let Some(chunk) = response.chunk().await? {
+            fail_if!(body.len() + chunk.len() > 1 << 20, "oversized Stripe response");
+            body.extend_from_slice(&chunk);
         }
         let value: Json = serde_json::from_slice(&body)?;
         if !status.is_success() {
-            let message = value["error"]["message"]
-                .as_str()
-                .unwrap_or("request failed");
+            let message = value["error"]["message"].as_str().unwrap_or("request failed");
             return Err(format!("Stripe {status}: {message}").into());
         }
         Ok(value)
@@ -66,39 +63,22 @@ impl Stripe {
     }
 
     pub async fn create_session(&self, body: String, key: &str) -> Result<Json> {
-        self.send(self.post("/v1/checkout/sessions", body, Some(key)))
-            .await
+        self.send(self.post("/v1/checkout/sessions", body, Some(key))).await
     }
 
     pub async fn session(&self, id: &str) -> Result<Json> {
-        if !valid_id(id, "cs_") {
-            return Err("invalid session id".into());
-        }
-        self.send(
-            self.client
-                .get(format!("{}/v1/checkout/sessions/{id}", self.base)),
-        )
-        .await
+        fail_if!(!valid_id(id, "cs_"), "invalid session id");
+        self.send(self.client.get(format!("{}/v1/checkout/sessions/{id}", self.base))).await
     }
 
     pub async fn expire(&self, id: &str) -> Result<Json> {
-        if !valid_id(id, "cs_") {
-            return Err("invalid session id".into());
-        }
-        self.send(self.post(
-            &format!("/v1/checkout/sessions/{id}/expire"),
-            String::new(),
-            None,
-        ))
-        .await
+        fail_if!(!valid_id(id, "cs_"), "invalid session id");
+        self.send(self.post(&format!("/v1/checkout/sessions/{id}/expire"), String::new(), None)).await
     }
 
     pub async fn refund(&self, intent: &str, key: &str) -> Result<Json> {
-        if !valid_id(intent, "pi_") {
-            return Err("invalid payment intent".into());
-        }
-        self.send(self.post("/v1/refunds", format!("payment_intent={intent}"), Some(key)))
-            .await
+        fail_if!(!valid_id(intent, "pi_"), "invalid payment intent");
+        self.send(self.post("/v1/refunds", format!("payment_intent={intent}"), Some(key))).await
     }
 
     pub fn has_webhook(&self) -> bool {
@@ -121,7 +101,7 @@ pub fn verify(secret: &str, header: &str, body: &[u8], now: i64) -> bool {
     for part in header.split(',') {
         match part.split_once('=') {
             Some(("t", t)) => timestamp = t.parse::<i64>().ok(),
-            Some(("v1", s)) => signatures.extend(hex(s)),
+            Some(("v1", s)) if s.len() == 64 => signatures.extend(hex::decode(s)),
             _ => {}
         }
     }
@@ -132,9 +112,7 @@ pub fn verify(secret: &str, header: &str, body: &[u8], now: i64) -> bool {
         return false;
     }
     let expected = signature(secret, body, t);
-    signatures
-        .iter()
-        .any(|sig| expected.clone().verify_slice(sig).is_ok())
+    signatures.iter().any(|sig| expected.clone().verify_slice(sig).is_ok())
 }
 
 fn signature(secret: &str, body: &[u8], t: i64) -> hmac::Hmac<sha2::Sha256> {
@@ -149,26 +127,13 @@ fn signature(secret: &str, body: &[u8], t: i64) -> hmac::Hmac<sha2::Sha256> {
 pub fn sign(secret: &str, body: &[u8], t: i64) -> String {
     use hmac::Mac;
     let digest = signature(secret, body, t).finalize().into_bytes();
-    format!("t={t},v1={}", super::hex_encode(&digest))
-}
-
-fn hex(s: &str) -> Option<Vec<u8>> {
-    if s.len() != 64 || !s.is_ascii() {
-        return None;
-    }
-    (0..s.len())
-        .step_by(2)
-        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).ok())
-        .collect()
+    format!("t={t},v1={}", hex::encode(digest))
 }
 
 /// Shipping address and email from a completed Checkout Session, whichever
 /// API version shape the account uses.
 pub fn customer(session: &Json) -> (String, String) {
-    let email = session["customer_details"]["email"]
-        .as_str()
-        .unwrap_or("")
-        .to_owned();
+    let email = session["customer_details"]["email"].as_str().unwrap_or("").to_owned();
     let shipping = if session["collected_information"]["shipping_details"].is_object() {
         &session["collected_information"]["shipping_details"]
     } else {
@@ -184,12 +149,7 @@ pub fn customer(session: &Json) -> (String, String) {
         a["postal_code"].as_str(),
         a["country"].as_str(),
     ];
-    let ship_to = parts
-        .into_iter()
-        .flatten()
-        .filter(|s| !s.is_empty())
-        .collect::<Vec<_>>()
-        .join(", ");
+    let ship_to = parts.into_iter().flatten().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(", ");
     (email, ship_to.chars().take(400).collect())
 }
 

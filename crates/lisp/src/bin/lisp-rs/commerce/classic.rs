@@ -1,7 +1,6 @@
 //! Self-contained April 2000 exhibit. No merchant, Stripe or identity APIs.
 use super::{
-    Core, Ctx, Image, Json, PageKey, Req, Resp, Result, Value, db, field, pages::money,
-    random_token, sha256, to_value,
+    Core, Ctx, Image, Json, PageKey, Req, Resp, Result, Value, db, field, pages::money, random_token, sha256, to_value,
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::json;
@@ -15,22 +14,17 @@ macro_rules! asset {
         concat!("../../../../../../examples/bazaar/classic/", $name)
     };
 }
-static ITEMS: LazyLock<Vec<Json>> = LazyLock::new(|| {
-    serde_json::from_str(include_str!(asset!("catalog.json"))).expect("bundled classic catalog")
-});
+static ITEMS: LazyLock<Vec<Json>> =
+    LazyLock::new(|| serde_json::from_str(include_str!(asset!("catalog.json"))).expect("bundled classic catalog"));
 
-static SEARCH: LazyLock<Vec<String>> = LazyLock::new(|| {
-    ITEMS
-        .iter()
-        .map(|i| {
-            let text = format!(
-                "{} {} {} {} {}",
-                i["title"], i["maker"], i["format"], i["tags"], i["description"]
-            );
-            text.to_lowercase().replace('é', "e")
-        })
-        .collect()
-});
+// Index only bundled data. Never retain a query, shopper, or rendered
+// search page. Lisp values stay on their owner thread.
+thread_local! {
+    static SEARCH: Vec<(String, Value)> = ITEMS.iter().map(|i| {
+        let text = format!("{} {} {} {} {}", i["title"], i["maker"], i["format"], i["tags"], i["description"]);
+        (text.to_lowercase().replace('é', "e"), to_value(&listing(i, &Json::Null)).expect("bundled listing"))
+    }).collect();
+}
 
 pub(super) fn install(image: &mut Image) -> Result<()> {
     for (key, html) in [
@@ -42,9 +36,7 @@ pub(super) fn install(image: &mut Image) -> Result<()> {
     ] {
         image.bind(key, Value::string(html));
     }
-    image
-        .eval_strict("classic.lisp", include_str!(asset!("store.lisp")))
-        .map_err(|e| e.to_string())?;
+    image.eval_strict("classic.lisp", include_str!(asset!("store.lisp"))).map_err(|e| e.to_string())?;
     Ok(())
 }
 
@@ -58,9 +50,7 @@ pub(super) fn init(db: &Connection) -> Result<()> {
 }
 
 fn tagged(item: &Json, tag: &str) -> bool {
-    item["tags"]
-        .as_array()
-        .is_some_and(|tags| tags.iter().any(|t| t == tag))
+    item["tags"].as_array().is_some_and(|tags| tags.iter().any(|t| t == tag))
 }
 fn product(id: &str) -> Option<&'static Json> {
     ITEMS.iter().find(|i| i["id"] == id)
@@ -76,16 +66,15 @@ fn department(tag: &str) -> &str {
         "Rock" | "Used" => "Music",
         "DVD" | "VHS" | "Documentary" => "Video",
         "Dollar" | "Comics" => "Auctions",
-        "Books" | "Music" | "Video" | "Electronics" | "Software" | "Toys" | "Auctions" | "Art"
-        | "zShops" | "Tools" | "Garden" => tag,
+        "Books" | "Music" | "Video" | "Electronics" | "Software" | "Toys" | "Auctions" | "Art" | "zShops" | "Tools"
+        | "Garden" => tag,
         _ => "",
     }
 }
 
 // The catalog and its photos ship in the same binary. Only exact file names
 // in this directory resolve, without any access to the runtime filesystem.
-static PHOTOS: include_dir::Dir =
-    include_dir::include_dir!("$CARGO_MANIFEST_DIR/../../examples/bazaar/classic/photos");
+static PHOTOS: include_dir::Dir = include_dir::include_dir!("$CARGO_MANIFEST_DIR/../../examples/bazaar/classic/photos");
 
 fn listing(item: &Json, session: &Json) -> Json {
     let id = item["id"].as_str().unwrap();
@@ -109,10 +98,8 @@ fn basket(session: &Json) -> Json {
             let cost = price(item) * n;
             sum += cost;
             count += n;
-            rows.push(
-                json!({"id":id,"title":item["title"],"format":item["format"],
-                "quantity":n,"amount":money(cost)}),
-            );
+            rows.push(json!({"id":id,"title":item["title"],"format":item["format"],
+                "quantity":n,"amount":money(cost)}));
         }
     }
     json!({"rows":rows, "total":money(sum), "count":count})
@@ -133,10 +120,7 @@ fn change(req: &Req, path: &[&str], session: &mut Json) -> Resp {
         }
         ["place"] => {
             if rev != field(&req.form, "revision").parse().unwrap_or(-1) {
-                return Resp::text(
-                    409,
-                    "Your basket changed. Return to the cart and review it again.",
-                );
+                return Resp::text(409, "Your basket changed. Return to the cart and review it again.");
             }
             let mut order = basket(session);
             if order["count"] == 0 {
@@ -160,9 +144,7 @@ fn change(req: &Req, path: &[&str], session: &mut Json) -> Resp {
                     } else {
                         field(&req.form, "quantity").parse().unwrap_or(-1)
                     };
-                    if !(0..=99).contains(&n) {
-                        return Resp::text(400, "Choose a quantity between 0 and 99.");
-                    }
+                    reject_if!(!(0..=99).contains(&n), 400, "Choose a quantity between 0 and 99.");
                     if n == 0 {
                         session["cart"].as_object_mut().unwrap().remove(id);
                     } else {
@@ -181,9 +163,7 @@ fn change(req: &Req, path: &[&str], session: &mut Json) -> Resp {
                 }
                 "rate" => {
                     let score = field(&req.form, "stars").parse::<i64>().unwrap_or(0);
-                    if !(1..=5).contains(&score) {
-                        return Resp::text(400, "Choose 1 to 5 stars.");
-                    }
+                    reject_if!(!(1..=5).contains(&score), 400, "Choose 1 to 5 stars.");
                     session["ratings"][id] = score.into();
                     "/classic/community".into()
                 }
@@ -197,7 +177,12 @@ fn change(req: &Req, path: &[&str], session: &mut Json) -> Resp {
 }
 
 fn page(core: &mut Core, req: &Req, path: &[&str], session: &Json) -> Result<Resp> {
-    let mut data = json!({"signed":session["signed"], "revision":session["rev"]});
+    let mut data = std::collections::BTreeMap::new();
+    let mut put = |key: &str, value| {
+        data.insert(key.to_owned(), value);
+    };
+    put("signed", to_value(&session["signed"])?);
+    put("revision", to_value(&session["rev"])?);
     let view = match path {
         [] => "home",
         ["search"] | ["wish"] | ["community"] => {
@@ -207,37 +192,38 @@ fn page(core: &mut Core, req: &Req, path: &[&str], session: &Json) -> Result<Res
                 return Ok(Resp::text(400, "Search is too long."));
             }
             let words = q.to_lowercase().replace('é', "e");
-            let rows: Vec<_> = ITEMS
-                .iter()
-                .zip(SEARCH.iter())
-                .filter(|(i, text)| {
+            let mut rows = Vec::new();
+            SEARCH.with(|index| -> Result<()> {
+                for (i, (text, base)) in ITEMS.iter().zip(index) {
                     let id = i["id"].as_str().unwrap();
-                    match path[0] {
+                    let matched = match path[0] {
                         "wish" => session["wish"][id] == true,
                         "community" => !session["ratings"][id].is_null(),
-                        _ => {
-                            if !dept.is_empty() && !tagged(i, dept) {
-                                return false;
-                            }
-                            words.split_whitespace().all(|word| text.contains(word))
+                        _ => (dept.is_empty() || tagged(i, dept)) && words.split_whitespace().all(|w| text.contains(w)),
+                    };
+                    if !matched {
+                        continue;
+                    }
+                    let from = path[0] == "search" && !department(dept).is_empty() && i["tags"][0] != dept;
+                    if !from && ["wish", "ratings", "bids"].iter().all(|&k| session[k][id].is_null()) {
+                        rows.push(base.clone());
+                    } else {
+                        let mut row = listing(i, session);
+                        if from {
+                            row["from"] = dept.into();
                         }
+                        rows.push(to_value(&row)?);
                     }
-                })
-                .map(|(i, _)| {
-                    let mut row = listing(i, session);
-                    if path[0] == "search" && !department(dept).is_empty() && i["tags"][0] != dept {
-                        row["from"] = dept.into();
-                    }
-                    row
-                })
-                .collect();
+                }
+                Ok(())
+            })?;
             if path[0] == "search" {
-                data["active"] = department(dept).into();
+                put("active", Value::string(department(dept)));
             }
-            data["q"] = q.into();
-            data["dept"] = dept.into();
-            data["count"] = rows.len().into();
-            data["rows"] = rows.into();
+            put("q", Value::string(q));
+            put("dept", Value::string(dept));
+            put("count", Value::int(rows.len() as i64));
+            put("rows", Value::list(rows));
             path[0]
         }
         ["item", id] => {
@@ -247,23 +233,23 @@ fn page(core: &mut Core, req: &Req, path: &[&str], session: &Json) -> Result<Res
             // A product may be listed in several departments. Only accept
             // a referring category that actually contains this product.
             let dept = req.query("dept");
-            data["active"] = if tagged(item, dept) && !department(dept).is_empty() {
-                department(dept).into()
-            } else {
-                item["tags"][0].clone()
+            let active = match department(dept) {
+                tag if !tag.is_empty() && tagged(item, dept) => Value::string(tag),
+                _ => to_value(&item["tags"][0])?,
             };
-            data["item"] = listing(item, session);
+            put("active", active);
+            put("item", to_value(&listing(item, session))?);
             let related: Vec<_> = ITEMS
                 .iter()
                 .filter(|i| i["id"] != *id && i["tags"][0] == item["tags"][0])
                 .take(4)
-                .map(|i| listing(i, session))
-                .collect();
-            data["related"] = related.into();
+                .map(|i| to_value(&listing(i, session)))
+                .collect::<Result<_>>()?;
+            put("related", Value::list(related));
             "item"
         }
         ["cart" | "checkout"] => {
-            data["basket"] = basket(session);
+            put("basket", to_value(&basket(session))?);
             path[0]
         }
         ["account"] => {
@@ -273,41 +259,36 @@ fn page(core: &mut Core, req: &Req, path: &[&str], session: &Json) -> Result<Res
                 .iter()
                 .map(|o| json!({"number":o["number"],"total":o["total"]}))
                 .collect();
-            data["orders"] = orders.into();
+            put("orders", to_value(&Json::Array(orders))?);
             "account"
         }
         ["order", number] => {
             let n = number.parse::<i64>().unwrap_or_default();
-            let Some(order) = session["orders"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .find(|o| o["number"] == n)
-            else {
+            let Some(order) = session["orders"].as_array().unwrap().iter().find(|o| o["number"] == n) else {
                 return Ok(Resp::not_found());
             };
-            data["basket"] = order.clone();
+            put("basket", to_value(order)?);
             "order"
         }
         ["cards"] => {
-            data["card"] = match req.query("card") {
+            let card = match req.query("card") {
                 "birthday" => "Happy Birthday!",
                 "thanks" => "Thank you!",
                 _ => "Wish you were here!",
-            }
-            .into();
+            };
+            put("card", Value::string(card));
             "cards"
         }
         ["help"] => "help",
         _ => return Ok(Resp::not_found()),
     };
-    let args = [Value::string(view), to_value(&data)?];
+    let args = [Value::string(view), Value::object(data)];
     Ok(Resp::html(200, core.render_lisp("classic/render", &args)?))
 }
 
 pub(super) async fn route(req: Req, ctx: &Arc<Ctx>) -> Resp {
     if req.method != "POST" {
-        match req.path.as_str() {
+        match req.uri.path() {
             "/classic/style.css" => return Resp::css(include_str!(asset!("classic.css")).into()),
             "/classic/art.png" => {
                 return Resp::image("image/png", include_bytes!(asset!("reference.png")));
@@ -319,17 +300,14 @@ pub(super) async fn route(req: Req, ctx: &Arc<Ctx>) -> Resp {
                 return path
                     .strip_prefix("/classic/")
                     .and_then(|file| PHOTOS.get_file(file))
-                    .map_or_else(Resp::not_found, |image| {
-                        Resp::image("image/jpeg", image.contents())
-                    });
+                    .map_or_else(Resp::not_found, |image| Resp::image("image/jpeg", image.contents()));
             }
             _ => {}
         }
     }
     let token = ctx.get_cookie(&req, COOKIE);
     let context = Arc::clone(ctx);
-    ctx.with("classic", move |core| serve(core, &context, &req, token))
-        .await
+    ctx.with("classic", move |core| serve(core, &context, &req, token)).await
 }
 
 // All reads and writes run on the same owner as the live Lisp image. A
@@ -356,13 +334,11 @@ fn serve(core: &mut Core, ctx: &Ctx, req: &Req, token: Option<String>) -> Result
         // Check expiry first. Equal revisions can have different bids and wishlists.
         let dept = req.query("dept");
         let key = match &parts[..] {
-            [] | ["item", _] | ["search"] if req.query("q").is_empty() && dept.len() <= 40 => {
-                Some(PageKey::Classic(
-                    req.path.clone(),
-                    dept.to_owned(),
-                    stored.as_ref().map(|s| Sha256::digest(s).into()),
-                ))
-            }
+            [] | ["item", _] | ["search"] if req.query("q").is_empty() && dept.len() <= 40 => Some(PageKey::Classic(
+                req.uri.path().into(),
+                dept.to_owned(),
+                stored.as_ref().map(|s| Sha256::digest(s).into()),
+            )),
             _ => None,
         };
         return core.catalog_page(key, |c| page(c, req, &parts, &session()?));
@@ -393,14 +369,8 @@ fn catalog_has_one_embedded_jpeg_per_item() {
         let id = item["id"].as_str().unwrap();
         let file = format!("{id}.jpg");
         assert!(photos.insert(file.clone()), "duplicate product {id}");
-        let bytes = PHOTOS
-            .get_file(&file)
-            .unwrap_or_else(|| panic!("missing {file}"))
-            .contents();
-        assert!(
-            bytes.starts_with(&[0xff, 0xd8, 0xff]),
-            "invalid JPEG {file}"
-        );
+        let bytes = PHOTOS.get_file(&file).unwrap_or_else(|| panic!("missing {file}")).contents();
+        assert!(bytes.starts_with(&[0xff, 0xd8, 0xff]), "invalid JPEG {file}");
     }
     assert_eq!(photos.len(), PHOTOS.files().count());
 }

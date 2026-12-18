@@ -1,5 +1,6 @@
-use crate::{Kind, Native, Value, builtins::args, value::MAX_WEIGHT};
+use crate::{Kind, Native, Value, builtins::natives, value::MAX_WEIGHT};
 use serde_core::de::{DeserializeSeed, Deserializer, Error, MapAccess, SeqAccess, Visitor};
+use serde_core::ser::{Error as _, Serialize, Serializer};
 use serde_json::Value as Json;
 use std::collections::BTreeMap;
 
@@ -9,9 +10,7 @@ const JSON_DEPTH: usize = 48;
 impl Value {
     /// JSON numbers must be exact signed integers. Use minor units for money.
     pub fn from_json(text: &str) -> Output {
-        if text.len() > MAX_WEIGHT {
-            return Err("JSON input too large".into());
-        }
+        fail_if!(text.len() > MAX_WEIGHT, "JSON input too large");
         let mut input = serde_json::Deserializer::from_str(text);
         let value = Self::decode(&mut input)?;
         input.end().map_err(|e| e.to_string())?;
@@ -25,22 +24,13 @@ impl Value {
 
     fn decode<'de>(input: impl Deserializer<'de>) -> Output {
         let mut budget = MAX_WEIGHT;
-        JsonInput {
-            depth: JSON_DEPTH,
-            budget: &mut budget,
-        }
-        .deserialize(input)
-        .map_err(|e| e.to_string())
+        JsonInput { depth: JSON_DEPTH, budget: &mut budget }.deserialize(input).map_err(|e| e.to_string())
     }
 
     pub fn to_json(&self) -> Result<String, String> {
-        if self.weight > MAX_WEIGHT {
-            return Err("JSON value too large".into());
-        }
-        let text = encode(self, JSON_DEPTH)?.to_string();
-        if text.len() > MAX_WEIGHT {
-            return Err("JSON output too large".into());
-        }
+        fail_if!(self.weight > MAX_WEIGHT, "JSON value too large");
+        let text = serde_json::to_string(&JsonOutput(self, JSON_DEPTH)).map_err(|e| e.to_string())?;
+        fail_if!(text.len() > MAX_WEIGHT, "JSON output too large");
         Ok(text)
     }
 }
@@ -54,26 +44,18 @@ struct JsonInput<'a> {
 
 impl JsonInput<'_> {
     fn charge<E: Error>(&mut self, amount: usize) -> Result<(), E> {
-        *self.budget = self
-            .budget
-            .checked_sub(amount)
-            .ok_or_else(|| E::custom("JSON value too large"))?;
+        *self.budget = self.budget.checked_sub(amount).ok_or_else(|| E::custom("JSON value too large"))?;
         Ok(())
     }
     fn child(&mut self) -> JsonInput<'_> {
-        JsonInput {
-            depth: self.depth - 1,
-            budget: self.budget,
-        }
+        JsonInput { depth: self.depth - 1, budget: self.budget }
     }
 }
 
 impl<'de> DeserializeSeed<'de> for JsonInput<'_> {
     type Value = Value;
     fn deserialize<D: Deserializer<'de>>(mut self, deserializer: D) -> Result<Value, D::Error> {
-        if self.depth == 0 {
-            return Err(D::Error::custom("JSON nesting limit exceeded"));
-        }
+        fail_if!(self.depth == 0, D::Error::custom("JSON nesting limit exceeded"));
         self.charge(size_of::<Value>())?;
         deserializer.deserialize_any(self)
     }
@@ -111,34 +93,30 @@ impl<'de> Visitor<'de> for JsonInput<'_> {
         let mut values = BTreeMap::new();
         while let Some(key) = map.next_key::<String>()? {
             self.charge(key.len())?;
-            if values.contains_key(&key) {
+            let std::collections::btree_map::Entry::Vacant(entry) = values.entry(key) else {
                 return Err(A::Error::custom("duplicate object key"));
-            }
-            values.insert(key, map.next_value_seed(self.child())?);
+            };
+            entry.insert(map.next_value_seed(self.child())?);
         }
         Ok(Value::object(values))
     }
 }
 
-fn encode(value: &Value, depth: usize) -> Result<Json, String> {
-    let next = depth.checked_sub(1).ok_or("JSON nesting limit exceeded")?;
-    Ok(match &value.kind {
-        Kind::Nil => Json::Null,
-        Kind::Bool(b) => Json::Bool(*b),
-        Kind::Int(n) => Json::from(*n),
-        Kind::Str(s) => Json::from(s.as_ref()),
-        Kind::List(xs) => Json::Array(
-            xs.iter()
-                .map(|x| encode(x, next))
-                .collect::<Result<_, _>>()?,
-        ),
-        Kind::Object(map) => Json::Object(
-            map.iter()
-                .map(|(k, v)| Ok((k.clone(), encode(v, next)?)))
-                .collect::<Result<_, String>>()?,
-        ),
-        _ => return Err("cannot encode a function or symbol as JSON".into()),
-    })
+// Stream directly from immutable data, without cloning keys, strings or subtrees.
+struct JsonOutput<'a>(&'a Value, usize);
+impl Serialize for JsonOutput<'_> {
+    fn serialize<S: Serializer>(&self, out: S) -> Result<S::Ok, S::Error> {
+        let next = self.1.checked_sub(1).ok_or_else(|| S::Error::custom("JSON nesting limit exceeded"))?;
+        match &self.0.kind {
+            Kind::Nil => out.serialize_unit(),
+            Kind::Bool(b) => out.serialize_bool(*b),
+            Kind::Int(n) => out.serialize_i64(*n),
+            Kind::Str(s) => out.serialize_str(s),
+            Kind::List(xs) => out.collect_seq(xs.iter().map(|v| JsonOutput(v, next))),
+            Kind::Object(map) => out.collect_map(map.iter().map(|(k, v)| (k, JsonOutput(v, next)))),
+            _ => Err(S::Error::custom("cannot encode a function or symbol as JSON")),
+        }
+    }
 }
 
 fn text(value: &Value) -> Result<&str, String> {
@@ -148,17 +126,10 @@ fn object(value: &Value) -> Result<&BTreeMap<String, Value>, String> {
     value.as_object().ok_or_else(|| "expected object".into())
 }
 fn make_object(xs: &[Value]) -> Output {
-    if !xs.len().is_multiple_of(2) {
-        return Err("expected key/value pairs".into());
-    }
+    fail_if!(!xs.len().is_multiple_of(2), "expected key/value pairs");
     let mut map = BTreeMap::new();
     for pair in xs.chunks_exact(2) {
-        if map
-            .insert(text(&pair[0])?.into(), pair[1].clone())
-            .is_some()
-        {
-            return Err("duplicate object key".into());
-        }
+        fail_if!(map.insert(text(&pair[0])?.into(), pair[1].clone()).is_some(), "duplicate object key");
     }
     Ok(Value::object(map))
 }
@@ -180,18 +151,14 @@ fn escape_into(out: &mut String, input: &str, limit: usize) -> Result<(), String
             '\'' => out.push_str("&#39;"),
             _ => out.push(c),
         }
-        if out.len() > limit {
-            return Err("HTML output too large".into());
-        }
+        fail_if!(out.len() > limit, "HTML output too large");
     }
     Ok(())
 }
 
 // Deliberately no attributes, raw HTML, URLs or scriptable elements.
 fn render_node(out: &mut String, node: &Value, depth: usize) -> Result<(), String> {
-    if depth > 48 {
-        return Err("HTML nesting limit exceeded".into());
-    }
+    fail_if!(depth > 48, "HTML nesting limit exceeded");
     match &node.kind {
         Kind::Nil => (),
         Kind::Str(text) => escape_into(out, text, MAX_WEIGHT)?,
@@ -202,12 +169,10 @@ fn render_node(out: &mut String, node: &Value, depth: usize) -> Result<(), Strin
             };
             let tag = tag.as_symbol().ok_or("expected a tag symbol")?;
             const TAGS: &[&str] = &[
-                "fragment", "section", "div", "span", "p", "h1", "h2", "h3", "strong", "em",
-                "small", "ul", "li", "mark",
+                "fragment", "section", "div", "span", "p", "h1", "h2", "h3", "strong", "em", "small", "ul", "li",
+                "mark",
             ];
-            if !TAGS.contains(&tag) {
-                return Err(format!("unsupported HTML tag {tag}"));
-            }
+            fail_if!(!TAGS.contains(&tag), format!("unsupported HTML tag {tag}"));
             if tag != "fragment" {
                 out.push_str(&format!("<{tag}>"));
             }
@@ -220,59 +185,31 @@ fn render_node(out: &mut String, node: &Value, depth: usize) -> Result<(), Strin
         }
         _ => return Err("expected text, number, nil or an HTML element".into()),
     }
-    if out.len() > MAX_WEIGHT {
-        return Err("HTML output too large".into());
-    }
+    fail_if!(out.len() > MAX_WEIGHT, "HTML output too large");
     Ok(())
 }
 
-pub const BUILTINS: &[(&str, Native)] = &[
-    ("core/object", make_object),
-    ("map/get", |xs| {
-        let [map, key] = args(xs)?;
-        Ok(object(map)?
-            .get(text(key)?)
-            .cloned()
-            .unwrap_or_else(Value::nil))
-    }),
-    ("map/assoc", |xs| {
-        let [map, key, v] = args(xs)?;
+natives! {
+    "core/object" xs => make_object(xs);
+    "map/get" [map, key] => Ok(object(map)?.get(text(key)?).cloned().unwrap_or_else(Value::nil));
+    "map/assoc" [map, key, v] => {
         let mut out = object(map)?.clone();
         out.insert(text(key)?.into(), v.clone());
         Ok(Value::object(out))
-    }),
-    ("map/dissoc", |xs| {
-        let [map, key] = args(xs)?;
+    };
+    "map/dissoc" [map, key] => {
         let mut out = object(map)?.clone();
         out.remove(text(key)?);
         Ok(Value::object(out))
-    }),
-    ("map/keys", |xs| {
-        let [map] = args(xs)?;
-        Ok(Value::list(
-            object(map)?.keys().map(|k| Value::string(k)).collect(),
-        ))
-    }),
-    ("core/string?", |xs| {
-        Ok(Value::boolean(args::<1>(xs)?[0].as_str().is_some()))
-    }),
-    ("core/integer?", |xs| {
-        Ok(Value::boolean(args::<1>(xs)?[0].as_int().is_some()))
-    }),
-    ("core/object?", |xs| {
-        Ok(Value::boolean(args::<1>(xs)?[0].as_object().is_some()))
-    }),
-    ("core/list?", |xs| {
-        Ok(Value::boolean(args::<1>(xs)?[0].as_list().is_some()))
-    }),
-    ("json/parse", |xs| {
-        Value::from_json(text(&args::<1>(xs)?[0])?)
-    }),
-    ("json/encode", |xs| {
-        Ok(Value::string(&args::<1>(xs)?[0].to_json()?))
-    }),
-    ("html/escape", |xs| {
-        let [arg] = args(xs)?;
+    };
+    "map/keys" [map] => Ok(Value::list(object(map)?.keys().map(|k| Value::string(k)).collect()));
+    "core/string?" [x] => Ok(Value::boolean(x.as_str().is_some()));
+    "core/integer?" [x] => Ok(Value::boolean(x.as_int().is_some()));
+    "core/object?" [x] => Ok(Value::boolean(x.as_object().is_some()));
+    "core/list?" [x] => Ok(Value::boolean(x.as_list().is_some()));
+    "json/parse" [x] => Value::from_json(text(x)?);
+    "json/encode" [x] => Ok(Value::string(&x.to_json()?));
+    "html/escape" [arg] => {
         let input = text(arg)?;
         if !input.contains(['&', '<', '>', '"', '\'']) {
             return Ok(Value::new(arg.kind.clone()));
@@ -280,10 +217,10 @@ pub const BUILTINS: &[(&str, Native)] = &[
         let mut out = String::with_capacity(input.len());
         escape_into(&mut out, input, MAX_WEIGHT)?;
         Ok(Value::string(&out))
-    }),
-    ("html/render", |xs| {
+    };
+    "html/render" [node] => {
         let mut out = String::new();
-        render_node(&mut out, &args::<1>(xs)?[0], 0)?;
+        render_node(&mut out, node, 0)?;
         Ok(Value::string(&out))
-    }),
-];
+    };
+}

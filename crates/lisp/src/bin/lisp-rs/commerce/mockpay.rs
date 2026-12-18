@@ -31,20 +31,9 @@ pub struct Mock {
     client: reqwest::Client,
 }
 
-fn secret(dir: &Path, name: &str, prefix: &str) -> Result<String> {
-    let path = dir.join(name);
-    if !path.try_exists()? {
-        fs::write(&path, format!("{prefix}{}", random_token()?))?;
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
-    }
-    Ok(fs::read_to_string(path)?.trim().to_owned())
-}
-
 impl Mock {
     pub fn open(dir: &Path, port: u16, public: &str) -> Result<Arc<Self>> {
-        if port == 0 {
-            return Err("mock payments need a fixed port".into());
-        }
+        fail_if!(port == 0, "mock payments need a fixed port");
         let path = dir.join("mock-stripe.sqlite3");
         let db = Connection::open(&path)?;
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
@@ -57,13 +46,11 @@ impl Mock {
         )?;
         Ok(Arc::new(Self {
             db: Mutex::new(db),
-            key: secret(dir, "mock-stripe.key", "sk_test_mock_")?,
-            webhook: secret(dir, "mock-webhook.secret", "whsec_mock_")?,
+            key: crate::app::token(dir, "mock-stripe.key", "sk_test_mock_")?,
+            webhook: crate::app::token(dir, "mock-webhook.secret", "whsec_mock_")?,
             hook_url: format!("http://127.0.0.1:{port}/webhooks/stripe"),
             public: public.into(),
-            client: reqwest::Client::builder()
-                .timeout(Duration::from_secs(10))
-                .build()?,
+            client: reqwest::Client::builder().timeout(Duration::from_secs(10)).build()?,
         }))
     }
 
@@ -81,20 +68,15 @@ impl Mock {
     }
 
     fn load(db: &Connection, id: &str) -> Result<Option<Json>> {
-        let body: Option<String> = db
-            .query_row("SELECT body FROM sessions WHERE id=?", [id], |r| r.get(0))
-            .optional()?;
+        let body: Option<String> =
+            db.query_row("SELECT body FROM sessions WHERE id=?", [id], |r| r.get(0)).optional()?;
         Ok(body.map(|b| serde_json::from_str(&b)).transpose()?)
     }
 
     fn save(db: &Connection, s: &Json) -> Result<()> {
         db.execute(
             "UPDATE sessions SET body=?, intent=? WHERE id=?",
-            params![
-                s.to_string(),
-                s["payment_intent"].as_str(),
-                s["id"].as_str()
-            ],
+            params![s.to_string(), s["payment_intent"].as_str(), s["id"].as_str()],
         )?;
         Ok(())
     }
@@ -144,7 +126,7 @@ impl Mock {
     // ------------------------------------------------------------ API
 
     pub fn api(self: &Arc<Self>, r: &Req, rest: &[&str]) -> Resp {
-        let auth = r.authorization.as_deref().unwrap_or("");
+        let auth = r.header("authorization").unwrap_or("");
         if !super::same(auth, &format!("Bearer {}", self.key)) {
             return error(401, "Invalid API key provided");
         }
@@ -161,20 +143,15 @@ impl Mock {
     }
 
     fn api_inner(&self, r: &Req, rest: &[&str], events: &mut Vec<(String, Json)>) -> Result<Resp> {
-        let form = form_urlencoded::parse(&r.body)
-            .into_owned()
-            .collect::<Vec<(String, String)>>();
+        let form = form_urlencoded::parse(&r.body).into_owned().collect::<Vec<(String, String)>>();
         let get = |k: &str| field(&form, k).to_owned();
-        let idem = r.idempotency.clone();
+        let idem = r.header("idempotency-key").map(String::from);
         Ok(match (r.method.as_str(), rest) {
             ("POST", ["v1", "checkout", "sessions"]) => {
                 let db = self.db.lock().map_err(|_| "mock lock poisoned")?;
                 if let Some(key) = &idem {
-                    let existing: Option<String> = db
-                        .query_row("SELECT body FROM sessions WHERE idem=?", [key], |r| {
-                            r.get(0)
-                        })
-                        .optional()?;
+                    let existing: Option<String> =
+                        db.query_row("SELECT body FROM sessions WHERE idem=?", [key], |r| r.get(0)).optional()?;
                     if let Some(body) = existing {
                         return Ok(Resp::json(200, serde_json::from_str(&body)?));
                     }
@@ -187,24 +164,17 @@ impl Mock {
                     if quantity.is_empty() {
                         break;
                     }
-                    let (Ok(quantity), Ok(unit)) = (
-                        quantity.parse::<i64>(),
-                        get(&format!("{p}[price_data][unit_amount]")).parse::<i64>(),
-                    ) else {
+                    let (Ok(quantity), Ok(unit)) =
+                        (quantity.parse::<i64>(), get(&format!("{p}[price_data][unit_amount]")).parse::<i64>())
+                    else {
                         return Ok(error(400, "Invalid line item"));
                     };
-                    subtotal = subtotal
-                        .checked_add(unit.checked_mul(quantity).ok_or("overflow")?)
-                        .ok_or("overflow")?;
-                    items.push(
-                        json!({"name": get(&format!("{p}[price_data][product_data][name]")),
-                                      "quantity": quantity, "unit_amount": unit}),
-                    );
+                    subtotal = subtotal.checked_add(unit.checked_mul(quantity).ok_or("overflow")?).ok_or("overflow")?;
+                    items.push(json!({"name": get(&format!("{p}[price_data][product_data][name]")),
+                                      "quantity": quantity, "unit_amount": unit}));
                 }
                 let shipping: i64 =
-                    get("shipping_options[0][shipping_rate_data][fixed_amount][amount]")
-                        .parse()
-                        .unwrap_or(0);
+                    get("shipping_options[0][shipping_rate_data][fixed_amount][amount]").parse().unwrap_or(0);
                 if items.is_empty() || get("mode") != "payment" {
                     return Ok(error(400, "A payment session needs line items"));
                 }
@@ -245,10 +215,7 @@ impl Mock {
                     return Ok(error(404, "No such checkout.session"));
                 };
                 if s["status"] != "open" {
-                    return Ok(error(
-                        400,
-                        "Only Checkout Sessions with a status of open can be expired",
-                    ));
+                    return Ok(error(400, "Only Checkout Sessions with a status of open can be expired"));
                 }
                 s["status"] = "expired".into();
                 Self::save(&*self.db.lock().map_err(|_| "mock lock poisoned")?, &s)?;
@@ -258,16 +225,12 @@ impl Mock {
             ("POST", ["v1", "refunds"]) => {
                 let intent = get("payment_intent");
                 let db = self.db.lock().map_err(|_| "mock lock poisoned")?;
-                let existing: Option<String> = db
-                    .query_row("SELECT id FROM refunds WHERE intent=?", [&intent], |r| {
-                        r.get(0)
-                    })
-                    .optional()?;
+                let existing: Option<String> =
+                    db.query_row("SELECT id FROM refunds WHERE intent=?", [&intent], |r| r.get(0)).optional()?;
                 if let Some(id) = existing {
                     // Same key: replay. Different key: Stripe refuses a second full refund.
-                    let same_key: bool = db
-                        .prepare("SELECT 1 FROM refunds WHERE id=? AND idem IS ?")?
-                        .exists(params![id, idem])?;
+                    let same_key: bool =
+                        db.prepare("SELECT 1 FROM refunds WHERE id=? AND idem IS ?")?.exists(params![id, idem])?;
                     return Ok(if same_key {
                         Resp::json(
                             200,
@@ -277,25 +240,17 @@ impl Mock {
                         error(400, "Charge has already been refunded")
                     });
                 }
-                let paid = db
-                    .prepare("SELECT 1 FROM sessions WHERE intent=?")?
-                    .exists([&intent])?;
+                let paid = db.prepare("SELECT 1 FROM sessions WHERE intent=?")?.exists([&intent])?;
                 if !paid {
                     return Ok(error(404, "No such payment_intent"));
                 }
                 let id = format!("re_mock_{}", &random_token()?[..24]);
-                db.execute(
-                    "INSERT INTO refunds VALUES(?,?,?)",
-                    params![id, idem, intent],
-                )?;
+                db.execute("INSERT INTO refunds VALUES(?,?,?)", params![id, idem, intent])?;
                 events.push((
                     "charge.refunded".into(),
                     json!({"object": "charge", "payment_intent": intent, "refunded": true}),
                 ));
-                Resp::json(
-                    200,
-                    json!({"id": id, "object": "refund", "status": "succeeded", "payment_intent": intent}),
-                )
+                Resp::json(200, json!({"id": id, "object": "refund", "status": "succeeded", "payment_intent": intent}))
             }
             _ => error(404, "Unrecognized request URL"),
         })
@@ -323,21 +278,14 @@ impl Mock {
             } else {
                 "This checkout expired. Return to the store and check out again."
             };
-            return Ok(Resp::html(
-                410,
-                checkout_page(&s, &r.form, Some(message), false),
-            ));
+            return Ok(Resp::html(410, checkout_page(&s, &r.form, Some(message), false)));
         }
         if r.method != "POST" {
             return Ok(Resp::html(200, checkout_page(&s, &[], None, true)));
         }
         let f = &r.form;
-        let text =
-            |k: &str, max: usize| super::clean(field(f, k), max, false).filter(|v| !v.is_empty());
-        let card: String = field(f, "card")
-            .chars()
-            .filter(|c| !c.is_whitespace() && *c != '-')
-            .collect();
+        let text = |k: &str, max: usize| super::clean(field(f, k), max, false).filter(|v| !v.is_empty());
+        let card: String = field(f, "card").chars().filter(|c| !c.is_whitespace() && *c != '-').collect();
         let country = field(f, "country");
         let countries: Vec<&str> = s["allowed_countries"]
             .as_array()
@@ -345,19 +293,12 @@ impl Mock {
             .unwrap_or_default();
         let fail = |message: &str| Ok(Resp::html(422, checkout_page(&s, f, Some(message), true)));
         let email = field(f, "email").trim().to_lowercase();
-        if email.len() > 254
-            || !email
-                .split_once('@')
-                .is_some_and(|(a, b)| !a.is_empty() && b.contains('.'))
-        {
+        if email.len() > 254 || !email.split_once('@').is_some_and(|(a, b)| !a.is_empty() && b.contains('.')) {
             return fail("Enter a valid email address.");
         }
-        let (Some(name), Some(line1), Some(city), Some(postal)) = (
-            text("name", 80),
-            text("line1", 120),
-            text("city", 60),
-            text("postal", 16),
-        ) else {
+        let (Some(name), Some(line1), Some(city), Some(postal)) =
+            (text("name", 80), text("line1", 120), text("city", 60), text("postal", 16))
+        else {
             return fail("Fill in your name and shipping address.");
         };
         if !countries.contains(&country) {
@@ -386,10 +327,7 @@ impl Mock {
             }
         }
         events.push(("checkout.session.completed".into(), paid.clone()));
-        let success = paid["success_url"]
-            .as_str()
-            .unwrap_or("")
-            .replace("{CHECKOUT_SESSION_ID}", id);
+        let success = paid["success_url"].as_str().unwrap_or("").replace("{CHECKOUT_SESSION_ID}", id);
         if !success.starts_with(&format!("{}/", self.public)) {
             return Ok(Resp::text(400, "invalid return URL"));
         }
@@ -398,10 +336,7 @@ impl Mock {
 }
 
 fn error(status: u16, message: &str) -> Resp {
-    Resp::json(
-        status,
-        json!({"error": {"message": message, "type": "invalid_request_error"}}),
-    )
+    Resp::json(status, json!({"error": {"message": message, "type": "invalid_request_error"}}))
 }
 
 fn checkout_page(s: &Json, form: &[(String, String)], message: Option<&str>, open: bool) -> String {
@@ -422,23 +357,15 @@ fn checkout_page(s: &Json, form: &[(String, String)], message: Option<&str>, ope
     let back = e(s["cancel_url"].as_str().unwrap_or("/"));
     let value = |k: &str| e(field(form, k));
     let mut countries = String::new();
-    for c in s["allowed_countries"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|c| c.as_str())
-    {
-        let selected =
-            if field(form, "country") == c || (field(form, "country").is_empty() && c == "US") {
-                " selected"
-            } else {
-                ""
-            };
+    for c in s["allowed_countries"].as_array().into_iter().flatten().filter_map(|c| c.as_str()) {
+        let selected = if field(form, "country") == c || (field(form, "country").is_empty() && c == "US") {
+            " selected"
+        } else {
+            ""
+        };
         let _ = write!(countries, "<option{selected}>{}</option>", e(c));
     }
-    let alert = message
-        .map(|m| format!("<p class=error role=alert>{}</p>", e(m)))
-        .unwrap_or_default();
+    let alert = message.map(|m| format!("<p class=error role=alert>{}</p>", e(m))).unwrap_or_default();
     let body = if open {
         format!(
             "<form method=post action=/mock-stripe/pay/{id} class=stack>\
@@ -473,11 +400,7 @@ fn checkout_page(s: &Json, form: &[(String, String)], message: Option<&str>, ope
          <tr><td><strong>Total</strong></td><td class=num><strong>{}</strong></td></tr></tbody></table>\
          </section><section><h2>Checkout</h2>{alert}{body}</section></main></body></html>",
         e(s["description"].as_str().unwrap_or("Checkout")),
-        if shipping == 0 {
-            "Free".into()
-        } else {
-            money(shipping)
-        },
+        if shipping == 0 { "Free".into() } else { money(shipping) },
         money(total)
     )
 }

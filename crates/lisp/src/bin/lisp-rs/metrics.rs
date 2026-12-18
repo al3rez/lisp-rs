@@ -17,9 +17,7 @@ impl Counter {
     }
 }
 
-const BOUNDS_US: [u64; 11] = [
-    100, 250, 500, 1000, 2500, 5000, 10000, 50000, 100000, 500000, 2000000,
-];
+const BOUNDS_US: [u64; 11] = [100, 250, 500, 1000, 2500, 5000, 10000, 50000, 100000, 500000, 2000000];
 
 #[derive(Default)]
 pub struct Histogram {
@@ -38,12 +36,7 @@ impl Histogram {
         let mut total = 0;
         for (bin, bound) in self.bins.iter().zip(BOUNDS_US) {
             total += bin.get();
-            writeln!(
-                out,
-                "{name}_bucket{{le=\"{}\"}} {total}",
-                bound as f64 / 1e6
-            )
-            .unwrap();
+            writeln!(out, "{name}_bucket{{le=\"{}\"}} {total}", bound as f64 / 1e6).unwrap();
         }
         total += self.bins.last().unwrap().get();
         writeln!(out, "{name}_bucket{{le=\"+Inf\"}} {total}").unwrap();
@@ -87,20 +80,12 @@ counters! {
 }
 
 fn sample(out: &mut String, kind: &str, name: &str, help: &str, value: u64) {
-    writeln!(
-        out,
-        "# HELP lisp_{name} {help}\n# TYPE lisp_{name} {kind}\nlisp_{name} {value}"
-    )
-    .unwrap();
+    writeln!(out, "# HELP lisp_{name} {help}\n# TYPE lisp_{name} {kind}\nlisp_{name} {value}").unwrap();
 }
 
 impl Metrics {
     pub fn new(version: u64) -> Self {
-        Self {
-            start: Instant::now().into(),
-            version: AtomicU64::new(version),
-            ..Self::default()
-        }
+        Self { start: Instant::now().into(), version: AtomicU64::new(version), ..Self::default() }
     }
 
     pub fn response(&self, status: u16, elapsed: Duration) {
@@ -132,22 +117,11 @@ impl Metrics {
             "Current committed release, or zero in development mode.",
             self.version.load(Relaxed),
         );
-        sample(
-            &mut out,
-            "gauge",
-            "queue_depth",
-            "Image jobs waiting for dispatch.",
-            depth as u64,
-        );
+        sample(&mut out, "gauge", "queue_depth", "Image jobs waiting for dispatch.", depth as u64);
         self.counters(&mut out);
         writeln!(out, "# HELP lisp_http_responses_total Completed handler responses by status class.\n# TYPE lisp_http_responses_total counter").unwrap();
         for (counter, class) in self.responses.iter().zip(["2xx", "4xx", "5xx"]) {
-            writeln!(
-                out,
-                "lisp_http_responses_total{{class=\"{class}\"}} {}",
-                counter.get()
-            )
-            .unwrap();
+            writeln!(out, "lisp_http_responses_total{{class=\"{class}\"}} {}", counter.get()).unwrap();
         }
         self.latency.render(
             "lisp_http_request_seconds",

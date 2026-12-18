@@ -45,14 +45,9 @@ pub enum Access {
     Key(String),
     Tailnet(Tailnet),
 }
-pub enum Host {
-    Lisp(Mode, Access),
-    Bazaar(Arc<commerce::Ctx>),
-}
-
 #[derive(Clone)]
-enum Service {
-    Lisp(Queue, Arc<Access>, Interrupt),
+pub enum Service {
+    Lisp(Arc<Owner<Mode>>, Arc<Access>, Interrupt),
     Bazaar(Arc<commerce::Ctx>),
 }
 
@@ -65,21 +60,24 @@ pub struct Http {
     pub path: String,
     pub body: String,
 }
+#[derive(Default, Clone)]
 pub struct Reply {
     pub status: u16,
-    editor: bool,
-    mime: &'static str,
-    body: String,
+    pub body: Bytes,
+    pub cookies: Vec<String>,
+    pub location: Option<String>,
+    pub cache: bool,
+    pub mime: &'static str,
+    pub editor: bool,
 }
 
 impl Reply {
+    pub fn new(status: u16, mime: &'static str, body: impl Into<Bytes>) -> Self {
+        Self { status, mime, body: body.into(), ..Self::default() }
+    }
+
     pub fn text(status: u16, body: &str) -> Self {
-        Self {
-            status,
-            editor: false,
-            mime: "text/plain; charset=utf-8",
-            body: body.into(),
-        }
+        Self::new(status, "text/plain; charset=utf-8", Bytes::copy_from_slice(body.as_bytes()))
     }
     pub fn decode(value: Value) -> Result<Self, String> {
         let Some([status, kind, body]) = value.as_list() else {
@@ -93,122 +91,153 @@ impl Reply {
         let (mime, body) = match kind.as_str() {
             Some("json") => ("application/json", body.to_json()?),
             Some("css") => ("text/css; charset=utf-8", text("expected CSS")?),
-            Some("javascript") => (
-                "text/javascript; charset=utf-8",
-                text("expected JavaScript")?,
-            ),
+            Some("javascript") => ("text/javascript; charset=utf-8", text("expected JavaScript")?),
             Some("html" | "editor") => ("text/html; charset=utf-8", text("expected HTML string")?),
             Some("text") => ("text/plain; charset=utf-8", text("expected text string")?),
             _ => return Err("invalid response type".into()),
         };
-        if body.len() > 1024 * 1024 {
-            return Err("response too large".into());
-        }
-        Ok(Self {
-            status,
-            mime,
-            body,
-            editor: kind.as_str() == Some("editor"),
-        })
+        fail_if!(body.len() > 1024 * 1024, "response too large");
+        Ok(Self { editor: kind.as_str() == Some("editor"), ..Self::new(status, mime, body) })
     }
-    fn response(self) -> HttpResponse {
-        let policy = if self.editor {
+
+    fn response(self, bazaar: bool) -> HttpResponse {
+        let policy = if bazaar {
+            "default-src 'none'; style-src 'self'; img-src 'self' data:; form-action 'self' https://checkout.stripe.com; frame-ancestors 'none'; base-uri 'none'"
+        } else if self.editor {
             "default-src 'none'; script-src 'self'; connect-src 'self'; style-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
         } else {
             "default-src 'none'; style-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
         };
-        Response::builder()
+        let mut headers = Response::builder()
             .status(self.status)
             .header("content-type", self.mime)
-            .header("cache-control", "no-store")
+            .header("cache-control", if self.cache { "public, max-age=300" } else { "no-store" })
             .header("x-content-type-options", "nosniff")
             .header("content-security-policy", policy)
-            .header("referrer-policy", "no-referrer")
-            .body(Full::new(Bytes::from(self.body)))
-            .unwrap()
+            .header("referrer-policy", if bazaar { "same-origin" } else { "no-referrer" });
+        if let Some(location) = self.location {
+            headers = headers.header("location", location);
+        }
+        for cookie in self.cookies {
+            headers = headers.header("set-cookie", cookie);
+        }
+        headers.body(Full::new(self.body)).unwrap_or_else(|_| {
+            let mut response = Response::new(Full::new(Bytes::from_static(b"error")));
+            *response.status_mut() = hyper::StatusCode::INTERNAL_SERVER_ERROR;
+            response
+        })
     }
 }
 
-enum Job {
-    Control(String, oneshot::Sender<Result<String, String>>),
-    Request(Http, oneshot::Sender<Reply>),
+pub fn header<'a>(headers: &'a hyper::HeaderMap, name: &str) -> Option<&'a str> {
+    headers.get(name)?.to_str().ok()
 }
-#[derive(Clone)]
-struct Queue {
-    sender: mpsc::Sender<Job>,
+
+pub async fn collect(body: Incoming, limit: usize) -> Option<Bytes> {
+    Some(Limited::new(body, limit).collect().await.ok()?.to_bytes())
+}
+
+type Task<T> = Box<dyn FnOnce(&mut T) + Send>;
+
+pub struct Owner<T> {
+    sender: mpsc::Sender<Task<T>>,
     metrics: Arc<Metrics>,
 }
 
-impl Queue {
-    fn push(&self, job: Job) -> bool {
-        if self.sender.try_send(job).is_err() {
+impl<T> Owner<T> {
+    fn push(&self, task: Task<T>) -> Result<(), &'static str> {
+        self.sender.try_send(task).map_err(|_| {
             self.metrics.queue_full.inc();
-            return false;
-        }
-        true
+            "busy"
+        })
+    }
+
+    // A disconnected client can abandon a queued edit. Payment callbacks
+    // must run to completion even if the caller has gone away.
+    pub async fn submit<R: Send + 'static>(
+        &self,
+        cancellable: bool,
+        f: impl FnOnce(&mut T) -> R + Send + 'static,
+    ) -> Result<R, &'static str> {
+        let (tx, rx) = oneshot::channel();
+        self.push(Box::new(move |state| {
+            if !cancellable || !tx.is_closed() {
+                let _ = tx.send(f(state));
+            }
+        }))?;
+        rx.await.map_err(|_| "shutting down")
+    }
+}
+
+impl Owner<Mode> {
+    async fn control(&self, source: String) -> Result<String, String> {
+        let metrics = self.metrics.clone();
+        self.submit(true, move |mode| match mode {
+            Mode::Demo(image) => image.eval("<socket>", &source).map(|x| x.to_string()).map_err(|e| e.to_string()),
+            Mode::App(app) => app.control(&source, &metrics).map_err(|e| e.to_string()),
+        })
+        .await?
     }
 }
 
 impl Mode {
-    fn dispatch(&mut self, job: Job, metrics: &Metrics) {
-        match job {
-            Job::Control(source, tx) if !tx.is_closed() => {
-                let result = match self {
-                    Self::Demo(image) => image
-                        .eval("<socket>", &source)
-                        .map(|x| x.to_string())
-                        .map_err(|e| e.to_string()),
-                    Self::App(app) => app.control(&source, metrics).map_err(|e| e.to_string()),
-                };
-                let _ = tx.send(result);
-            }
-            Job::Request(request, tx) if !tx.is_closed() => {
-                let reply = match self {
-                    Self::Demo(image) => {
-                        match image.call("user/handle", &[Value::string(&request.path)]) {
-                            Ok(v) => Reply::text(
-                                200,
-                                &v.as_str()
-                                    .map(str::to_owned)
-                                    .unwrap_or_else(|| v.to_string()),
-                            ),
-                            Err(e) => {
-                                eprintln!("{e}");
-                                Reply::text(500, "handler failed")
-                            }
-                        }
-                    }
-                    Self::App(app) => app.handle(request, metrics),
-                };
-                let _ = tx.send(reply);
-            }
-            _ => {}
-        }
+    pub fn serve(self, access: Access, path: &Path, port: u16) -> io::Result<()> {
+        let (interrupt, version) = match &self {
+            Mode::Demo(image) => (image.interrupt(), 0),
+            Mode::App(app) => (app.interrupt(), app.version as u64),
+        };
+        serve(self, path, port, version, 32, |queue| Service::Lisp(Arc::new(queue), Arc::new(access), interrupt))
     }
 }
 
-pub fn serve(host: Host, path: &Path, port: u16) -> io::Result<()> {
-    app::private_dir(
-        path.parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or(Path::new(".")),
-    )?;
+pub fn serve<T: 'static>(
+    mut state: T,
+    path: &Path,
+    port: u16,
+    version: u64,
+    capacity: usize,
+    setup: impl FnOnce(Owner<T>) -> Service,
+) -> io::Result<()> {
+    let metrics = Arc::new(Metrics::new(version));
+    let (sender, mut jobs) = mpsc::channel(capacity);
+    let service = setup(Owner { sender, metrics: metrics.clone() });
+    let bazaar = matches!(service, Service::Bazaar(_));
+    app::private_dir(path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new(".")))?;
     // App owns the exclusive directory lock. Recover a stale socket after SIGKILL.
-    if !matches!(host, Host::Lisp(Mode::Demo(_), _))
+    if !matches!(&service, Service::Lisp(_, access, _) if matches!(**access, Access::Demo))
         && let Ok(meta) = path.symlink_metadata()
         && meta.file_type().is_socket()
     {
         fs::remove_file(path)?;
     }
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(if matches!(host, Host::Bazaar(_)) {
-            4
-        } else {
-            2
-        })
-        .enable_all()
-        .build()?;
-    runtime.block_on(listen(host, path, port))
+    let runtime =
+        tokio::runtime::Builder::new_multi_thread().worker_threads(if bazaar { 4 } else { 2 }).enable_all().build()?;
+    runtime.block_on(async {
+        let web = TcpListener::bind(("127.0.0.1", port)).await?;
+        let control = UnixListener::bind(path)?;
+        let _guard = SocketGuard(path);
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+        let signals = [signal(SignalKind::terminate())?, signal(SignalKind::interrupt())?];
+        println!("http://{}", web.local_addr()?);
+        io::stdout().flush()?;
+        if let Service::Bazaar(ctx) = &service {
+            ctx.start();
+        }
+        let mut network = tokio::spawn(accept(web, control, service, metrics, signals));
+        loop {
+            tokio::select! {
+                biased;
+                done = &mut network => return done.map_err(io::Error::other)?,
+                Some(task) = jobs.recv() => {
+                    if !bazaar {
+                        task(&mut state);
+                    } else if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| task(&mut state))).is_err() {
+                        eprintln!("event=owner_panic");
+                    }
+                }
+            }
+        }
+    })
 }
 
 struct SocketGuard<'a>(&'a Path);
@@ -216,49 +245,6 @@ impl Drop for SocketGuard<'_> {
     fn drop(&mut self) {
         let _ = fs::remove_file(self.0);
     }
-}
-
-async fn listen(host: Host, path: &Path, port: u16) -> io::Result<()> {
-    let web = TcpListener::bind(("127.0.0.1", port)).await?;
-    let control = UnixListener::bind(path)?;
-    let _guard = SocketGuard(path);
-    fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
-    let signals = [
-        signal(SignalKind::terminate())?,
-        signal(SignalKind::interrupt())?,
-    ];
-    println!("http://{}", web.local_addr()?);
-    io::stdout().flush()?;
-    let (mut mode, access) = match host {
-        Host::Bazaar(ctx) => {
-            ctx.start();
-            return accept(
-                web,
-                control,
-                Service::Bazaar(ctx),
-                Arc::new(Metrics::new(0)),
-                signals,
-            )
-            .await;
-        }
-        Host::Lisp(mode, access) => (mode, access),
-    };
-    let (interrupt, version) = match &mode {
-        Mode::Demo(image) => (image.interrupt(), 0),
-        Mode::App(app) => (app.interrupt(), app.version as u64),
-    };
-    let metrics = Arc::new(Metrics::new(version));
-    let (sender, mut jobs) = mpsc::channel(32);
-    let queue = Queue {
-        sender,
-        metrics: metrics.clone(),
-    };
-    let service = Service::Lisp(queue, Arc::new(access), interrupt);
-    let network = tokio::spawn(accept(web, control, service, metrics.clone(), signals));
-    while let Some(job) = jobs.recv().await {
-        mode.dispatch(job, &metrics);
-    }
-    network.await.map_err(io::Error::other)?
 }
 
 async fn accept(
@@ -271,11 +257,7 @@ async fn accept(
     let mut tasks = JoinSet::new();
     let bazaar = matches!(service, Service::Bazaar(_));
     let connections = Arc::new(Semaphore::new(if bazaar { 256 } else { 64 }));
-    let lifetime = if bazaar {
-        Duration::from_secs(120)
-    } else {
-        IO_TIMEOUT
-    };
+    let lifetime = if bazaar { Duration::from_secs(120) } else { IO_TIMEOUT };
     let editors = Arc::new(Semaphore::new(4));
     let mut retry_web = tokio::time::Instant::now();
     let mut retry_control = retry_web;
@@ -340,17 +322,11 @@ async fn accept(
     if bazaar {
         return Ok(());
     }
-    let _ = timeout(IO_TIMEOUT, async {
-        while tasks.join_next().await.is_some() {}
-    })
-    .await;
+    let _ = timeout(IO_TIMEOUT, async { while tasks.join_next().await.is_some() {} }).await;
     Ok(())
 }
 
-async fn connection_http(
-    stream: tokio::net::TcpStream,
-    service: Service,
-) -> Result<(), hyper::Error> {
+async fn connection_http(stream: tokio::net::TcpStream, service: Service) -> Result<(), hyper::Error> {
     let bazaar = matches!(service, Service::Bazaar(_));
     let service = service_fn(move |req| {
         let service = service.clone();
@@ -361,10 +337,10 @@ async fn connection_http(
                     let start = std::time::Instant::now();
                     let reply = handle(req, &queue, access).await;
                     queue.metrics.response(reply.status, start.elapsed());
-                    reply.response()
+                    reply
                 }
             };
-            Ok::<_, Infallible>(response)
+            Ok::<_, Infallible>(response.response(bazaar))
         }
     });
     http1::Builder::new()
@@ -376,7 +352,7 @@ async fn connection_http(
         .await
 }
 
-async fn handle(req: Request<Incoming>, queue: &Queue, access: Arc<Access>) -> Reply {
+async fn handle(req: Request<Incoming>, queue: &Owner<Mode>, access: Arc<Access>) -> Reply {
     let method = req.method().to_string();
     let write = method != "GET";
     if let Access::Tailnet(policy) = &*access
@@ -385,93 +361,65 @@ async fn handle(req: Request<Incoming>, queue: &Queue, access: Arc<Access>) -> R
         return Reply::text(403, "This store requires its owner's Tailscale account.");
     }
     if write {
-        if matches!(&*access, Access::Demo) {
-            return Reply::text(405, "GET only");
-        }
-        if !matches!(method.as_str(), "POST" | "PUT" | "DELETE") {
-            return Reply::text(405, "method not allowed");
-        }
+        reject_if!(matches!(&*access, Access::Demo), 405, "GET only");
+        reject_if!(!matches!(method.as_str(), "POST" | "PUT" | "DELETE"), 405, "method not allowed");
         if let Access::Key(key) = &*access {
-            let token = req
-                .headers()
-                .get("authorization")
-                .and_then(|h| h.to_str().ok())
-                .and_then(|s| s.strip_prefix("Bearer "))
-                .unwrap_or("");
-            if !bool::from(token.as_bytes().ct_eq(key.as_bytes())) {
-                return Reply::text(401, "unauthorized");
-            }
+            let token = header(req.headers(), "authorization").and_then(|s| s.strip_prefix("Bearer ")).unwrap_or("");
+            reject_if!(!bool::from(token.as_bytes().ct_eq(key.as_bytes())), 401, "unauthorized");
         }
-        if !req
-            .headers()
-            .get("content-type")
-            .and_then(|h| h.to_str().ok())
+        if !header(req.headers(), "content-type")
             .and_then(|v| v.split(';').next())
             .is_some_and(|v| v.trim().eq_ignore_ascii_case("application/json"))
         {
             return Reply::text(415, "expected application/json");
         }
     }
-    if req.uri().scheme().is_some() || !req.uri().path().starts_with('/') {
-        return Reply::text(400, "invalid path");
-    }
+    reject_if!(req.uri().scheme().is_some() || !req.uri().path().starts_with('/'), 400, "invalid path");
     let path = req.uri().to_string();
-    if path.len() > 4096 {
-        return Reply::text(414, "path too long");
-    }
-    let Ok(data) = Limited::new(req.into_body(), MAX_BODY).collect().await else {
+    reject_if!(path.len() > 4096, 414, "path too long");
+    let Some(bytes) = collect(req.into_body(), MAX_BODY).await else {
         return Reply::text(413, "invalid or excessive body");
     };
-    let bytes = data.to_bytes();
-    if !write && !bytes.is_empty() {
-        return Reply::text(400, "unexpected body");
-    }
+    reject_if!(!write && !bytes.is_empty(), 400, "unexpected body");
     let Ok(text) = std::str::from_utf8(&bytes) else {
         return Reply::text(400, "expected UTF-8");
     };
     if let Access::Tailnet(policy) = &*access {
         if !write && path == "/_image" {
-            return Tailnet::version(
-                queue
-                    .metrics
-                    .version
-                    .load(std::sync::atomic::Ordering::Relaxed),
-            );
+            return Tailnet::version(queue.metrics.version.load(std::sync::atomic::Ordering::Relaxed));
         }
         if write && path.starts_with("/_image/") {
             let Some(command) = policy.publication(&path, text) else {
                 return Reply::text(400, "expected a release number");
             };
-            let (tx, rx) = oneshot::channel();
-            if !queue.push(Job::Control(command, tx)) {
-                return Reply::text(503, "busy");
-            }
-            return match rx.await {
-                Ok(Ok(version)) => Reply::text(200, &version),
-                Ok(Err(e)) if e.starts_with("stale release") => Reply::text(409, "stale release"),
+            return match queue.control(command).await {
+                Ok(version) => Reply::text(200, &version),
+                Err(e) if e.starts_with("stale release") => Reply::text(409, "stale release"),
+                Err(e) if e == "busy" => Reply::text(503, "busy"),
                 _ => Reply::text(503, "could not publish template"),
             };
         }
     }
-    let (tx, rx) = oneshot::channel();
-    let request = Http {
-        method,
-        path,
-        body: text.to_owned(),
-    };
-    if !queue.push(Job::Request(request, tx)) {
-        return Reply::text(503, "busy");
-    }
-    rx.await
-        .unwrap_or_else(|_| Reply::text(503, "shutting down"))
+    let request = Http { method, path, body: text.to_owned() };
+    let metrics = queue.metrics.clone();
+    queue
+        .submit(true, move |mode| match mode {
+            Mode::Demo(image) => match image.call("user/handle", &[Value::string(&request.path)]) {
+                Ok(v) => Reply::text(200, &v.as_str().map(str::to_owned).unwrap_or_else(|| v.to_string())),
+                Err(e) => {
+                    eprintln!("{e}");
+                    Reply::text(500, "handler failed")
+                }
+            },
+            Mode::App(app) => app.handle(request, &metrics),
+        })
+        .await
+        .unwrap_or_else(|e| Reply::text(503, e))
 }
 
 async fn control_batch(mut stream: tokio::net::UnixStream, service: Service) -> io::Result<()> {
     let mut source = String::new();
-    (&mut stream)
-        .take(MAX_CONTROL + 1)
-        .read_to_string(&mut source)
-        .await?;
+    (&mut stream).take(MAX_CONTROL + 1).read_to_string(&mut source).await?;
     let reply = match service {
         _ if source.len() as u64 > MAX_CONTROL => Err("batch too large".into()),
         Service::Bazaar(ctx) => ctx.control(source).await,
@@ -485,14 +433,7 @@ async fn control_batch(mut stream: tokio::net::UnixStream, service: Service) -> 
                 let depth = queue.sender.max_capacity() - queue.sender.capacity();
                 Ok(queue.metrics.render(depth).trim_end().to_owned())
             }
-            _ => {
-                let (tx, rx) = oneshot::channel();
-                if queue.push(Job::Control(source, tx)) {
-                    rx.await.unwrap_or_else(|_| Err("shutting down".into()))
-                } else {
-                    Err("busy".into())
-                }
-            }
+            _ => queue.control(source).await,
         },
     };
     let message = match reply {
@@ -504,9 +445,7 @@ async fn control_batch(mut stream: tokio::net::UnixStream, service: Service) -> 
 }
 
 pub fn send(path: &Path, source: &str) -> io::Result<()> {
-    if source.len() as u64 > MAX_CONTROL {
-        return Err(io::Error::other("batch too large"));
-    }
+    fail_if!(source.len() as u64 > MAX_CONTROL, io::Error::other("batch too large"));
     let mut stream = UnixStream::connect(path)?;
     stream.set_read_timeout(Some(IO_TIMEOUT))?;
     stream.set_write_timeout(Some(IO_TIMEOUT))?;
@@ -519,12 +458,7 @@ pub fn send(path: &Path, source: &str) -> io::Result<()> {
         Ok(())
     } else {
         Err(io::Error::other(
-            if reply.is_empty() {
-                "no reply, check status before retrying"
-            } else {
-                reply.trim_end()
-            }
-            .to_owned(),
+            if reply.is_empty() { "no reply, check status before retrying" } else { reply.trim_end() }.to_owned(),
         ))
     }
 }
@@ -533,24 +467,32 @@ pub fn send(path: &Path, source: &str) -> io::Result<()> {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn disconnect_cancels_edits_but_keeps_payment_work() {
+        let (sender, mut jobs) = mpsc::channel(1);
+        let owner = Owner { sender, metrics: Arc::new(Metrics::new(0)) };
+        let mut count = 0;
+        for cancellable in [true, false] {
+            tokio::select! {
+                biased;
+                _ = owner.submit(cancellable, |n| *n += 1) => panic!("owner has not started yet"),
+                _ = std::future::ready(()) => {}
+            }
+            jobs.try_recv().unwrap()(&mut count);
+            assert_eq!(count, i32::from(!cancellable));
+        }
+    }
+
     #[test]
     fn overload_does_not_queue_mutations_beyond_capacity() {
         let (sender, mut jobs) = mpsc::channel(1);
-        let queue = Queue {
-            sender,
-            metrics: Arc::new(Metrics::new(3)),
-        };
-        let (a, _) = oneshot::channel();
-        let (b, _) = oneshot::channel();
-        assert!(queue.push(Job::Control("first".into(), a)));
-        assert!(!queue.push(Job::Control("second".into(), b)));
-        assert!(matches!(jobs.try_recv(),Ok(Job::Control(command,_)) if command=="first"));
+        let queue = Owner { sender, metrics: Arc::new(Metrics::new(3)) };
+        queue.push(Box::new(|n| *n = 1)).unwrap();
+        assert_eq!(queue.push(Box::new(|n| *n = 2)), Err("busy"));
+        let mut state = 0;
+        jobs.try_recv().unwrap()(&mut state);
+        assert_eq!(state, 1);
         assert!(jobs.try_recv().is_err());
-        assert!(
-            queue
-                .metrics
-                .render(0)
-                .contains("lisp_queue_overflows_total 1\n")
-        );
+        assert!(queue.metrics.render(0).contains("lisp_queue_overflows_total 1\n"));
     }
 }

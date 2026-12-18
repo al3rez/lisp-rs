@@ -148,5 +148,91 @@ homepage pixels after waiting for the background artwork to decode. Payments
 remained simulated.
 
 Counting Rust, Lisp, CSS and HTML under `crates/lisp/src` and `examples/bazaar`
-gives 10,539 lines at `fa9d5d1`, 10,331 at `60ab888` and 10,236 now. The count
-excludes separate test suites, benchmarks and tooling. The 50% goal is still open.
+gives 10,539 lines at `fa9d5d1`, 10,331 at `60ab888` and 10,236 at `0e92bed`.
+The count excludes separate test suites, benchmarks and tooling. The 50% goal is still open.
+
+## Shared owner and durable writes, 2026-12-18
+
+The original size baseline is `fa9d5d1`. It passes the original formatting check.
+Count every Rust, Lisp, HTML and CSS file under `crates/lisp/src` and
+`examples/bazaar`, including inline tests, the new guard macro and the store's
+templates. Separate test suites, lockfiles, build configuration, scripts,
+images and generated artifacts are outside the count.
+
+| Source | Lines | Bytes |
+| --- | ---: | ---: |
+| Original | 10,539 | 406,830 |
+| Candidate | 8,787 | 379,275 |
+| Candidate with original rustfmt settings | 10,112 | 395,754 |
+
+The candidate contains 1,841 lines of runtime and compiler source, 1,432
+in the shared host, 4,453 in commerce and 1,061 in the bundled store templates
+and styles. The 120-column Rust style accounts for 1,325 lines of the difference.
+With formatting held constant, 427 lines were removed (4.1%). The target is
+5,269 lines. To reproduce the normalized count, copy the source tree into a
+temporary directory, omit `crates/lisp/src/rustfmt.toml`, run `cargo fmt --all`
+and repeat the same count. The host-free library has five distinct transitive
+and direct dependencies on macOS versus 125 for the default build. Compare
+`cargo tree --locked -e normal --prefix none --format '{p}'` with and without
+`--no-default-features`, stripping repeat markers and counting unique package
+versions excluding the root. This dependency reduction is separate from source size.
+
+The library-only build passed 39 tests in each profile. An external Rust client
+with default features disabled registered a native callback, preserved a
+running total across a reload, and rolled back an invalid update. The full
+macOS gate passed 72 tests
+in each profile, formatting, Clippy, dependency audit, the recovery and editor
+drills, the shell demos and a separate 4,000-request soak during 200 publications.
+The suite now exercises state captured by a macro or initializer, an incompatible
+state write, disconnect handling and a live change to the Classic tab renderer
+followed by rollback. `scripts/verify-ops.sh` verified the systemd definitions,
+Prometheus rules and recovery drill locally. Short coverage-guided fuzz runs
+used two workers for 30 seconds per target. The final runs recorded
+1,965,578 JSON inputs, 63,972 evaluations and 33,755 reload inputs without
+a crash, timeout or out-of-memory failure. These were smoke tests.
+
+The network-isolated Linux amd64 run under emulation passed 72 release tests,
+the separate 4,000-request load test, TLS hostname and access checks, and
+disk-full rejection followed by forced restart and a successful retry.
+The emulated timings are excluded from the native comparison.
+
+Chrome visited 50 destinations, tested all 11 Classic tabs, decoded the 34
+listing and detail images, and exercised cart, receipt, checkout and merchant
+flows. A separate browser test saved an edit left open during publication and
+verified rejection of a stale edit. The Classic homepage screenshot matched the previous build's SHA-256
+digest. The payment processor was a local simulator. The final soak ran at
+6,007 requests/s with p99 of 1.48 ms for reads, 2.57 ms for edits and 2.01 ms
+for publishing a release.
+
+### Local timing results
+
+These are local medians, with 15 rounds for the VM, five for durable writes
+and three for eight-client browsing. Lower times and higher rates are better.
+The original release was rebuilt from a local archive of `fa9d5d1`. The
+previous release was `0e92bed`. The write comparison used
+`scripts/bench-writes.py` and verified the final product after every restart.
+
+| Workload | Original | Previous | Candidate |
+| --- | ---: | ---: | ---: |
+| Host call, ns | 207 | 87 | 86 |
+| 1,000 tail calls, µs | 72.562 | 23.665 | 22.799 |
+| Read through definition replacement, µs | 1.936 | 1.922 | 1.660 |
+| Sample app, writes/s | 3,129 | 3,105 | 5,684 |
+| Editor, writes/s | 2,146 | 2,202 | 5,864 |
+
+For the byte-for-byte HTTP comparison we used `60ab888` as the baseline.
+It includes the same 34 photos as the candidate. The earlier source baseline
+had only two product photos and generated different markup. Its standalone
+rates in the same workload order were 19,225, 19,149, 18,919 and 13,982
+requests/s. All response digests matched across the three full-photo versions.
+
+| Workload in requests/s | Full-photo baseline | Previous | Candidate |
+| --- | ---: | ---: | ---: |
+| Classic | 19,612 | 56,920 | 53,133 |
+| Classic with cart | 19,360 | 48,819 | 49,997 |
+| Merchant | 18,948 | 57,213 | 56,860 |
+| Uncached search | 14,200 | 32,516 | 39,829 |
+
+Classic and merchant medians fell 6.7% and 0.6% relative to the previous
+release in this run. Sample ranges overlapped. Treat cached throughput as
+variable and avoid inferring a general speedup from a single workload.

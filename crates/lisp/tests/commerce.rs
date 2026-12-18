@@ -1561,10 +1561,17 @@ fn classic_shopping_survives_a_live_release_and_restart() {
     assert!(guest.get("/classic/cart").body.contains("is empty"));
 
     let theme = fs::read_to_string(THEME).unwrap();
-    let release =
-        format!("LISP/1 PUBLISH 1\n{theme}\n(ns classic)\n(defn home (data) \"New shop window\")");
+    let release = format!(
+        r#"LISP/1 PUBLISH 1
+        {theme}
+        (ns classic)
+        (defn home (data) "New shop window")
+        (defn tab (active key label) (str "Live tab " label))"#
+    );
     assert!(control(&dir, &release).starts_with("ok 2"));
-    assert!(guest.get("/classic").body.contains("New shop window"));
+    let home = guest.get("/classic").body;
+    assert!(home.contains("New shop window"));
+    assert!(home.contains("Live tab Electronics"));
     assert!(shopper.get("/classic").body.contains("New shop window"));
     assert!(
         shopper
@@ -1579,6 +1586,7 @@ fn classic_shopping_survives_a_live_release_and_restart() {
             .body
             .contains("Always Two There Are")
     );
+    assert!(!guest.get("/classic").body.contains("Live tab Electronics"));
     shopper.post("/classic/quantity", &[("id", "hearts"), ("quantity", "2")]);
     assert_eq!(
         shopper.post("/classic/place", &[("revision", "1")]).status,

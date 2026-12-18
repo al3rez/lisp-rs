@@ -20,40 +20,21 @@ struct Frame {
 }
 
 impl Frame {
-    fn enter(
-        function: Rc<Closure>,
-        stack: &mut Vec<Value>,
-        base: usize,
-        at: &Span,
-    ) -> Result<Self> {
+    fn enter(function: Rc<Closure>, stack: &mut Vec<Value>, base: usize, at: &Span) -> Result<Self> {
         let code = &function.code;
-        if base.saturating_add(code.locals) > 262_144 {
-            return Err(at.limit("VM stack limit exceeded"));
-        }
+        fail_if!(base.saturating_add(code.locals) > 262_144, at.limit("VM stack limit exceeded"));
         let argc = stack.len() - base;
         if argc < code.arity || (!code.rest && argc != code.arity) {
-            let noun = if code.arity == 1 {
-                "argument"
-            } else {
-                "arguments"
-            };
+            let noun = if code.arity == 1 { "argument" } else { "arguments" };
             let qualifier = if code.rest { "at least " } else { "" };
-            return Err(at.error(format!(
-                "{} expected {qualifier}{} {noun}, got {argc}",
-                code.name, code.arity
-            )));
+            return Err(at.error(format!("{} expected {qualifier}{} {noun}, got {argc}", code.name, code.arity)));
         }
         if code.rest {
             let rest = stack.split_off(base + code.arity);
             stack.push(Value::list(rest).checked(at)?);
         }
         stack.resize_with(base + code.locals, Value::nil);
-        Ok(Self {
-            function,
-            base,
-            ip: 0,
-            handlers: Vec::new(),
-        })
+        Ok(Self { function, base, ip: 0, handlers: Vec::new() })
     }
     fn load(&self, stack: &[Value], from: Place) -> Value {
         match from {
@@ -63,16 +44,8 @@ impl Frame {
     }
 }
 
-pub(crate) fn run(
-    tx: &mut Transaction,
-    function: Rc<Closure>,
-    args: &[Value],
-    at: &Span,
-) -> Result<Value> {
-    let Scratch {
-        mut stack,
-        mut frames,
-    } = std::mem::take(&mut tx.image.scratch);
+pub(crate) fn run(tx: &mut Transaction, function: Rc<Closure>, args: &[Value], at: &Span) -> Result<Value> {
+    let Scratch { mut stack, mut frames } = std::mem::take(&mut tx.image.scratch);
     stack.extend_from_slice(args);
     frames.push(Frame::enter(function, &mut stack, 0, at)?);
     loop {
@@ -113,16 +86,11 @@ fn execute(tx: &mut Transaction, frames: &mut Vec<Frame>, stack: &mut Vec<Value>
         let frame = frames.last_mut().unwrap();
         let (op, at) = &frame.function.code.ops[frame.ip];
         frame.ip += 1;
-        tx.fuel = tx
-            .fuel
-            .checked_sub(1)
-            .ok_or_else(|| at.limit("instruction budget exceeded"))?;
+        tx.fuel = tx.fuel.checked_sub(1).ok_or_else(|| at.limit("instruction budget exceeded"))?;
         if tx.fuel.is_multiple_of(1024) {
             tx.poll(at)?;
         }
-        if stack.len() > 262_144 {
-            return Err(at.limit("VM stack limit exceeded"));
-        }
+        fail_if!(stack.len() > 262_144, at.limit("VM stack limit exceeded"));
         match op {
             Op::Guard(target) => frame.handlers.push((*target, stack.len())),
             Op::Unguard => {
@@ -133,7 +101,10 @@ fn execute(tx: &mut Transaction, frames: &mut Vec<Frame>, stack: &mut Vec<Value>
             Op::StoreLocal(i) => stack[frame.base + i] = stack.pop().unwrap(),
             Op::Global(slot, hint) => {
                 let i = slot.resolve(tx.image, at)?;
-                let binding = &tx.image.slots[i];
+                let binding = &mut tx.image.slots[i];
+                if tx.strict {
+                    binding.load_dependency = true;
+                }
                 // Fuse load, literal and call without crossing an interrupt poll.
                 const COST: usize = 3 * size_of::<Value>();
                 if let Some((local, rhs)) = hint
@@ -150,10 +121,7 @@ fn execute(tx: &mut Transaction, frames: &mut Vec<Frame>, stack: &mut Vec<Value>
                     stack.push(result);
                     continue;
                 }
-                let value = binding
-                    .value
-                    .as_ref()
-                    .ok_or_else(|| at.error(format!("unbound global {}", slot.name)))?;
+                let value = binding.value.as_ref().ok_or_else(|| at.error(format!("unbound global {}", slot.name)))?;
                 value.validate(at)?;
                 stack.push(value.clone());
             }
@@ -167,25 +135,16 @@ fn execute(tx: &mut Transaction, frames: &mut Vec<Frame>, stack: &mut Vec<Value>
             }
             Op::Set(slot) => {
                 let i = slot.resolve(tx.image, at)?;
-                if tx.image.slots[i].value.is_none() {
-                    return Err(at.error(format!("cannot set unbound global {}", slot.name)));
-                }
+                fail_if!(
+                    tx.image.slots[i].value.is_none(),
+                    at.error(format!("cannot set unbound global {}", slot.name))
+                );
                 tx.edit(i).value = stack.last().cloned();
             }
             Op::Closure(code) => {
                 tx.charge(code.captures.len() * size_of::<Value>(), at)?;
-                let captures = code
-                    .captures
-                    .iter()
-                    .map(|&p| frame.load(stack, p))
-                    .collect();
-                stack.push(
-                    Value::new(Kind::Function(Rc::new(Closure {
-                        code: code.clone(),
-                        captures,
-                    })))
-                    .checked(at)?,
-                );
+                let captures = code.captures.iter().map(|&p| frame.load(stack, p)).collect();
+                stack.push(Value::new(Kind::Function(Rc::new(Closure { code: code.clone(), captures }))).checked(at)?);
             }
             Op::Pop => {
                 stack.pop().unwrap();
@@ -203,11 +162,8 @@ fn execute(tx: &mut Transaction, frames: &mut Vec<Frame>, stack: &mut Vec<Value>
                 for (i, x) in stack.drain(start..).enumerate() {
                     if next.peek() == Some(&i) {
                         next.next();
-                        let part = x
-                            .as_list()
-                            .ok_or_else(|| at.error("unquote-splicing expects a list"))?;
-                        if items.len() + part.len() > crate::value::MAX_WEIGHT / size_of::<Value>()
-                        {
+                        let part = x.as_list().ok_or_else(|| at.error("unquote-splicing expects a list"))?;
+                        if items.len() + part.len() > crate::value::MAX_WEIGHT / size_of::<Value>() {
                             return Err(at.limit("spliced list size limit exceeded"));
                         }
                         items.extend_from_slice(part);
@@ -256,9 +212,7 @@ fn execute(tx: &mut Transaction, frames: &mut Vec<Frame>, stack: &mut Vec<Value>
                             stack.drain(frame.base..=pos);
                             *frame = Frame::enter(function, stack, frame.base, at)?;
                         } else {
-                            if depth >= 4096 {
-                                return Err(at.error("call depth limit exceeded"));
-                            }
+                            fail_if!(depth >= 4096, at.error("call depth limit exceeded"));
                             stack.remove(pos);
                             let next = Frame::enter(function, stack, pos, at)?;
                             frames.push(next);

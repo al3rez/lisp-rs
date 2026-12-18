@@ -9,7 +9,7 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4"
-lisp-rs = { path = "../crates/lisp" }
+lisp-rs = { path = "../crates/lisp", default-features = false }
 
 # Keep the fuzz crate out of the main stable workspace.
 [workspace]

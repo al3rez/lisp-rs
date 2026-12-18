@@ -6,6 +6,7 @@ export PATH="$HOME/.cargo/bin:$PATH"
 export LISP_SOAK_ROUNDS="${LISP_SOAK_ROUNDS:-1000}"
 cargo fmt --all --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo test --workspace --locked --no-default-features
 cargo test --workspace --locked
 cargo test --workspace --locked --release
 cargo bench --locked --bench image

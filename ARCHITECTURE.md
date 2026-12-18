@@ -78,11 +78,16 @@ The owner commits the release and current version together before swapping image
 Old code can be recompiled against current state as a new release.
 
 GET rejects writes. A write handler runs on a fork with shared immutable code.
-Only a valid 2xx response may commit a change to `user/state`. Before changing
-the durable row the host decodes the proposed JSON and runs the same build
-and check as recovery. This pays compilation cost on changed writes and prevents
-a successful update from leaving unusable data. Recovery reads the committed
-source and state. No native pointers or live stacks are serialized.
+Only a valid 2xx response may commit a change to `user/state`. The host encodes
+and decodes the proposed JSON and runs the read-only check before every commit.
+Strict compilation records which globals were actually read or assigned while
+loading, including through macros and functions. If loading touched the state,
+the host rebuilds from source with the new state, as recovery would. Otherwise
+it reuses the compiled fork with canonical state. A dormant reference in a
+handler does not require recompilation. This assumes deterministic startup code
+and a single durable binding. Adding new host capabilities or persisted globals
+requires revisiting this rule. Recovery always builds from committed source
+and state. No native pointers or live stacks are serialized.
 
 The writer publishes only after a SQLite WAL commit with FULL synchronization.
 An independent reader can export a consistent copy while the writer serves
@@ -97,8 +102,11 @@ limitations are in [OPERATIONS.md](OPERATIONS.md).
 
 ## Shared application host
 
-Demo, durable image and Bazaar use one HTTP and Unix socket listener loop.
-Each keeps its access policy, timeouts and owner queue. The image owner retains
+Demo, durable image and Bazaar share the HTTP and Unix socket listener, bounded
+owner queue, and response builder. Each keeps its access policy and timeouts.
+Network tasks submit owned work to the thread holding the image and SQLite.
+A dropped reply cancels queued image edits. Bazaar finishes accepted work even
+after a disconnect so payment callbacks can complete. The image owner retains
 only small, empty VM stacks between calls. Bazaar owns a bounded catalog cache
 per release (128 entries of up to 64 KiB each). Publishing or rolling back
 replaces the cache together with the image.

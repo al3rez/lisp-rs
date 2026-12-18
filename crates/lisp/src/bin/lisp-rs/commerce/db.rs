@@ -13,9 +13,7 @@ pub const MAX_PRICE: i64 = 10_000_000;
 pub const CHECKOUT_SECONDS: i64 = 31 * 60;
 
 pub fn now() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs() as i64)
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64)
 }
 
 pub fn create(db: &mut Connection, theme: &str) -> Result<()> {
@@ -151,7 +149,7 @@ macro_rules! read {
     ($name:ident($db:ident $(, $arg:ident: $ty:ty)*) -> $out:ty,
         $mode:ident $sql:expr, $row:expr) => {
         pub fn $name($db: &Connection, $($arg: $ty),*) -> Result<$out> {
-            let mut stmt = $db.prepare_cached(&$sql)?;
+            let mut stmt = $db.prepare_cached($sql)?;
             read!(@$mode stmt, params![$($arg),*], $row)
         }
     };
@@ -165,75 +163,54 @@ macro_rules! read {
 read!(live_release(db) -> (i64, String),
     one "SELECT version, source FROM live JOIN releases USING(version) WHERE id=1", |r| r.try_into());
 
-pub struct Session {
-    pub store: i64,
-    pub csrf: String,
+// Decode typed query results in SELECT order.
+macro_rules! record {
+    ($name:ident { $($key:ident: $ty:ty),+ $(,)? }) => {
+        pub struct $name { $(pub $key: $ty),+ }
+        impl $name {
+            fn read(row: &rusqlite::Row) -> rusqlite::Result<Self> {
+                let ($($key,)+) = row.try_into()?;
+                Ok(Self { $($key),+ })
+            }
+        }
+    };
 }
 
-pub fn session(db: &Connection, hashed: &str) -> Result<Option<Session>> {
-    let mut stmt = db.prepare_cached(
-        "SELECT st.id, s.csrf FROM sessions s JOIN stores st ON st.merchant=s.merchant
-         WHERE s.token=? AND s.expires>?",
-    )?;
-    Ok(stmt
-        .query_row((hashed, now()), |r| {
-            Ok(Session {
-                store: r.get(0)?,
-                csrf: r.get(1)?,
-            })
-        })
-        .optional()?)
-}
+record!(Session { store: i64, csrf: String });
+read!(session(db, hashed: &str, at: i64) -> Option<Session>,
+    optional "SELECT st.id, s.csrf FROM sessions s JOIN stores st ON st.merchant=s.merchant
+              WHERE s.token=? AND s.expires>?", Session::read);
 
 pub fn start_session(db: &Connection, merchant: i64, hashed: &str, csrf: &str) -> Result<()> {
     db.execute("DELETE FROM sessions WHERE expires<=?", [now()])?;
-    db.execute(
-        "INSERT INTO sessions VALUES(?,?,?,?)",
-        params![hashed, merchant, csrf, now() + 14 * 86400],
-    )?;
+    db.execute("INSERT INTO sessions VALUES(?,?,?,?)", params![hashed, merchant, csrf, now() + 14 * 86400])?;
     Ok(())
 }
 
 read!(password_hash(db, email: &str) -> Option<(i64, String)>,
     optional "SELECT id, password FROM merchants WHERE email=?", |r| r.try_into());
 
-pub struct NewStore<'a> {
-    pub email: &'a str,
-    pub password: &'a str,
-    pub name: &'a str,
-    pub slug: &'a str,
-    pub theme: &'a str,
-}
-
-pub fn sign_up(db: &mut Connection, s: &NewStore) -> Result<std::result::Result<i64, String>> {
+pub fn sign_up(
+    db: &mut Connection,
+    email: &str,
+    password: &str,
+    name: &str,
+    slug: &str,
+    theme: &str,
+) -> Result<std::result::Result<i64, String>> {
     let tx = db.transaction()?;
-    if tx
-        .prepare("SELECT 1 FROM merchants WHERE email=?")?
-        .exists([s.email])?
-    {
+    if tx.prepare("SELECT 1 FROM merchants WHERE email=?")?.exists([email])? {
         return Ok(Err("That email already has an account.".into()));
     }
-    if tx
-        .prepare("SELECT 1 FROM stores WHERE slug=?")?
-        .exists([s.slug])?
-    {
+    if tx.prepare("SELECT 1 FROM stores WHERE slug=?")?.exists([slug])? {
         return Ok(Err("That store address is taken.".into()));
     }
-    tx.execute(
-        "INSERT INTO merchants(email,password,created) VALUES(?,?,?)",
-        params![s.email, s.password, now()],
-    )?;
+    tx.execute("INSERT INTO merchants(email,password,created) VALUES(?,?,?)", params![email, password, now()])?;
     let merchant = tx.last_insert_rowid();
     tx.execute(
         "INSERT INTO stores(merchant,slug,name,headline,theme,accent,shipping,free_over)
          VALUES(?,?,?,?,?,'ink',500,5000)",
-        params![
-            merchant,
-            s.slug,
-            s.name,
-            "Small-batch goods, made with care.",
-            s.theme
-        ],
+        params![merchant, slug, name, "Small-batch goods, made with care.", theme],
     )?;
     tx.commit()?;
     Ok(Ok(merchant))
@@ -241,37 +218,26 @@ pub fn sign_up(db: &mut Connection, s: &NewStore) -> Result<std::result::Result<
 
 // ---------------------------------------------------------------- catalog
 
-pub fn store_by_slug(db: &Connection, slug: &str) -> Result<Option<Json>> {
-    store_where(db, "slug=?", slug)
-}
-
-pub fn store_by_id(db: &Connection, id: i64) -> Result<Json> {
-    store_where(db, "id=?", id)?.ok_or_else(|| "missing store".into())
-}
-
-// Map only explicitly named columns. Keep SQLite's type checks and avoid
-// positional indexes drifting when the order of a SELECT changes.
-macro_rules! fields_json {
-    ($row:ident, $($key:ident: $ty:ty),+ $(,)?) => {
-        json!({ $( (stringify!($key)): $row.get::<_, $ty>(stringify!($key))? ),+ })
+// Generate static SQL and named, type-checked row decoding from the same
+// projection. New table columns are never implicitly exposed to Lisp.
+macro_rules! projection {
+    ($table:ident, $decode:ident, $($column:ident: $ty:ty),+ $(,)?) => {
+        macro_rules! $table {
+            ($filter:literal) => {
+                concat!("SELECT ", stringify!($($column),+), " FROM ", stringify!($table), " WHERE ", $filter)
+            };
+        }
+        fn $decode(row: &rusqlite::Row) -> rusqlite::Result<Json> {
+            Ok(json!({ $( (stringify!($column)): row.get::<_, $ty>(stringify!($column))? ),+ }))
+        }
     };
 }
 
-fn store_where(db: &Connection, clause: &str, key: impl rusqlite::ToSql) -> Result<Option<Json>> {
-    let sql = format!(
-        "SELECT id,slug,name,headline,theme,accent,shipping,free_over,published
-                       FROM stores WHERE {clause}"
-    );
-    Ok(db
-        .prepare_cached(&sql)?
-        .query_row([key], |r| {
-            Ok(fields_json!(r,
-                id:i64, slug:String, name:String, headline:String, theme:String,
-                accent:String, shipping:i64, free_over:i64, published:bool,
-            ))
-        })
-        .optional()?)
-}
+projection!(stores, store_fields,
+    id:i64, slug:String, name:String, headline:String, theme:String,
+    accent:String, shipping:i64, free_over:i64, published:bool);
+read!(store_by_slug(db, slug: &str) -> Option<Json>, optional stores!("slug=?"), store_fields);
+read!(store_by_id(db, id: i64) -> Json, one stores!("id=?"), store_fields);
 
 pub struct Settings {
     pub name: String,
@@ -287,25 +253,18 @@ pub fn save_settings(db: &Connection, store: i64, s: &Settings) -> Result<()> {
     db.execute(
         "UPDATE stores SET name=?,headline=?,theme=?,accent=?,shipping=?,free_over=?,published=?
          WHERE id=?",
-        params![
-            s.name,
-            s.headline,
-            s.theme,
-            s.accent,
-            s.shipping,
-            s.free_over,
-            s.published,
-            store
-        ],
+        params![s.name, s.headline, s.theme, s.accent, s.shipping, s.free_over, s.published, store],
     )?;
     Ok(())
 }
 
+projection!(products, product_fields,
+    id:i64, handle:String, title:String, description:String, art:String, status:String);
+
 fn product_row(db: &Connection, r: &rusqlite::Row) -> rusqlite::Result<Json> {
     let id: i64 = r.get("id")?;
-    let mut options = db.prepare_cached(
-        "SELECT id,name,price,stock FROM variants WHERE product=? ORDER BY position,id",
-    )?;
+    let mut options =
+        db.prepare_cached("SELECT id,name,price,stock FROM variants WHERE product=? ORDER BY position,id")?;
     let mut variants = Vec::new();
     let mut minimum = None;
     let mut available = false;
@@ -321,27 +280,23 @@ fn product_row(db: &Connection, r: &rusqlite::Row) -> rusqlite::Result<Json> {
             "price":price, "stock":stock, "available":in_stock,
         }));
     }
-    let mut product = fields_json!(r,
-        id:i64, handle:String, title:String, description:String, art:String, status:String,
-    );
+    let mut product = product_fields(r)?;
     product["price_from"] = minimum.unwrap_or(0).into();
     product["available"] = available.into();
     product["variants"] = Json::Array(variants);
     Ok(product)
 }
 
-const PRODUCTS: &str = "SELECT id,handle,title,description,art,status FROM products WHERE store=?";
-
 // All products for the admin, or only active ones for the storefront.
 read!(products(db, store: i64, active_only: bool) -> Vec<Json>,
-    many format!("{PRODUCTS} AND (?=0 OR status='active') ORDER BY created DESC,id DESC"),
+    many products!("store=? AND (?=0 OR status='active') ORDER BY created DESC,id DESC"),
     |r| product_row(db, r));
 
 read!(product(db, store: i64, id: i64) -> Option<Json>,
-    optional format!("{PRODUCTS} AND id=?"), |r| product_row(db, r));
+    optional products!("store=? AND id=?"), |r| product_row(db, r));
 
 read!(product_by_handle(db, store: i64, handle: &str) -> Option<Json>,
-    optional format!("{PRODUCTS} AND handle=? AND status='active'"), |r| product_row(db, r));
+    optional products!("store=? AND handle=? AND status='active'"), |r| product_row(db, r));
 
 pub struct ProductInput {
     pub title: String,
@@ -380,26 +335,14 @@ pub fn save_product(
             id
         }
         None => {
-            let count: i64 = tx.query_row(
-                "SELECT COUNT(*) FROM products WHERE store=?",
-                [store],
-                |r| r.get(0),
-            )?;
+            let count: i64 = tx.query_row("SELECT COUNT(*) FROM products WHERE store=?", [store], |r| r.get(0))?;
             if count >= MAX_PRODUCTS {
                 return Ok(Err(format!("A store can hold {MAX_PRODUCTS} products.")));
             }
             tx.execute(
                 "INSERT INTO products(store,handle,title,description,art,status,created)
                  VALUES(?,?,?,?,?,?,?)",
-                params![
-                    store,
-                    p.handle,
-                    p.title,
-                    p.description,
-                    p.art,
-                    p.status,
-                    now()
-                ],
+                params![store, p.handle, p.title, p.description, p.art, p.status, now()],
             )?;
             tx.last_insert_rowid()
         }
@@ -409,11 +352,7 @@ pub fn save_product(
     Ok(Ok(id))
 }
 
-fn replace_variants(
-    tx: &Transaction,
-    product: i64,
-    list: &[(Option<i64>, String, i64, Option<i64>)],
-) -> Result<()> {
+fn replace_variants(tx: &Transaction, product: i64, list: &[(Option<i64>, String, i64, Option<i64>)]) -> Result<()> {
     let keep: Vec<i64> = list.iter().filter_map(|v| v.0).collect();
     let existing: Vec<i64> = tx
         .prepare("SELECT id FROM variants WHERE product=?")?
@@ -451,13 +390,7 @@ read!(cart_store(db, token: &str) -> Option<i64>,
     optional "SELECT store FROM carts WHERE token=?", |r| r.get(0));
 
 /// Add to a cart only if the variant belongs to an active product of this store.
-pub fn add_to_cart(
-    db: &Connection,
-    token: &str,
-    store: i64,
-    variant: i64,
-    quantity: i64,
-) -> Result<bool> {
+pub fn add_to_cart(db: &Connection, token: &str, store: i64, variant: i64, quantity: i64) -> Result<bool> {
     let ok = db
         .prepare(
             "SELECT 1 FROM variants v JOIN products p ON p.id=v.product
@@ -468,11 +401,7 @@ pub fn add_to_cart(
         return Ok(false);
     }
     ensure_cart(db, token, store)?;
-    let lines: i64 = db.query_row(
-        "SELECT COUNT(*) FROM cart_items WHERE cart=?",
-        [token],
-        |r| r.get(0),
-    )?;
+    let lines: i64 = db.query_row("SELECT COUNT(*) FROM cart_items WHERE cart=?", [token], |r| r.get(0))?;
     if lines >= 50 {
         return Ok(false);
     }
@@ -486,10 +415,7 @@ pub fn add_to_cart(
 
 pub fn set_quantity(db: &Connection, token: &str, variant: i64, quantity: i64) -> Result<()> {
     if quantity <= 0 {
-        db.execute(
-            "DELETE FROM cart_items WHERE cart=? AND variant=?",
-            params![token, variant],
-        )?;
+        db.execute("DELETE FROM cart_items WHERE cart=? AND variant=?", params![token, variant])?;
     } else {
         db.execute(
             "UPDATE cart_items SET quantity=? WHERE cart=? AND variant=?",
@@ -499,25 +425,16 @@ pub fn set_quantity(db: &Connection, token: &str, variant: i64, quantity: i64) -
     Ok(())
 }
 
-pub struct Line {
-    pub handle: String,
-    pub art: String,
-    pub variant: i64,
-    pub title: String,
-    pub price: i64,
-    pub quantity: i64,
-    pub stock: Option<i64>,
-}
+record!(Line {
+    variant: i64, title: String, price: i64, quantity: i64, stock: Option<i64>, handle: String, art: String,
+});
 
 read!(cart_lines(db, token: &str, store: i64) -> Vec<Line>,
 many "SELECT v.id, p.title || CASE WHEN v.name='' THEN '' ELSE ' — ' || v.name END,
                  v.price, c.quantity, v.stock,p.handle,p.art
           FROM cart_items c JOIN variants v ON v.id=c.variant JOIN products p ON p.id=v.product
           WHERE c.cart=? AND p.store=? AND p.status='active' ORDER BY p.title, v.position",
-|row| {
-    let (variant, title, price, quantity, stock, handle, art) = row.try_into()?;
-    Ok(Line {variant, title, price, quantity, stock, handle, art})
-});
+Line::read);
 
 read!(cart_count(db, token: &str, store: i64) -> i64,
     one "SELECT COALESCE(SUM(c.quantity),0) FROM cart_items c
@@ -526,11 +443,7 @@ read!(cart_count(db, token: &str, store: i64) -> i64,
 
 pub fn shipping_for(store: &Json, subtotal: i64) -> i64 {
     let free = store["free_over"].as_i64().unwrap_or(0);
-    if subtotal == 0 || (free > 0 && subtotal >= free) {
-        0
-    } else {
-        store["shipping"].as_i64().unwrap_or(0)
-    }
+    if subtotal == 0 || (free > 0 && subtotal >= free) { 0 } else { store["shipping"].as_i64().unwrap_or(0) }
 }
 
 // ---------------------------------------------------------------- orders
@@ -558,25 +471,18 @@ pub fn begin_checkout(
     if lines.is_empty() {
         return Ok(Err("Your cart is empty.".into()));
     }
-    let super::merchant::Quote {
-        subtotal,
-        shipping,
-        savings,
-    } = super::merchant::price(program, store, &mut lines)?;
+    let super::merchant::Quote { subtotal, shipping, savings } = super::merchant::price(program, store, &mut lines)?;
     if subtotal + shipping > 99_999_999 {
         return Ok(Err("This order is too large to check out online.".into()));
     }
     if expected_total.is_some_and(|total| total != subtotal + shipping) {
-        return Ok(Err(
-            "Your total changed. Review the new price before checking out.".into(),
-        ));
+        return Ok(Err("Your total changed. Review the new price before checking out.".into()));
     }
     let tx = db.transaction()?;
-    let number: i64 = tx.query_row(
-        "UPDATE stores SET next_order=next_order+1 WHERE id=? RETURNING next_order-1",
-        [store_id],
-        |r| r.get(0),
-    )?;
+    let number: i64 =
+        tx.query_row("UPDATE stores SET next_order=next_order+1 WHERE id=? RETURNING next_order-1", [store_id], |r| {
+            r.get(0)
+        })?;
     let created = now();
     tx.execute(
         "INSERT INTO orders(store,number,token,status,subtotal,shipping,total,created,expires,cart,savings)
@@ -618,13 +524,7 @@ pub fn begin_checkout(
         )?;
     }
     tx.commit()?;
-    Ok(Ok(Pending {
-        order,
-        number,
-        token: order_token.into(),
-        lines,
-        shipping,
-    }))
+    Ok(Ok(Pending { order, number, token: order_token.into(), lines, shipping }))
 }
 
 pub fn attach_session(db: &Connection, order: i64, session: &str) -> Result<()> {
@@ -638,11 +538,7 @@ pub fn attach_session(db: &Connection, order: i64, session: &str) -> Result<()> 
 /// Return reserved stock and close a pending order. Idempotent.
 pub fn expire(db: &mut Connection, order: i64) -> Result<bool> {
     let tx = db.transaction()?;
-    if tx.execute(
-        "UPDATE orders SET status='expired' WHERE id=? AND status='pending'",
-        [order],
-    )? != 1
-    {
+    if tx.execute("UPDATE orders SET status='expired' WHERE id=? AND status='pending'", [order])? != 1 {
         return Ok(false);
     }
     tx.execute(
@@ -665,23 +561,11 @@ pub struct Paid<'a> {
 }
 
 /// Mark paid only when Stripe's captured total matches the order exactly.
-pub fn mark_paid(
-    db: &Connection,
-    session: &str,
-    p: &Paid,
-) -> Result<std::result::Result<bool, String>> {
+pub fn mark_paid(db: &Connection, session: &str, p: &Paid) -> Result<std::result::Result<bool, String>> {
     let Some((id, total, status)) = db
-        .query_row(
-            "SELECT id,total,status FROM orders WHERE session=?",
-            [session],
-            |r| {
-                Ok((
-                    r.get::<_, i64>(0)?,
-                    r.get::<_, i64>(1)?,
-                    r.get::<_, String>(2)?,
-                ))
-            },
-        )
+        .query_row("SELECT id,total,status FROM orders WHERE session=?", [session], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?))
+        })
         .optional()?
     else {
         return Ok(Err("unknown checkout session".into()));
@@ -690,10 +574,7 @@ pub fn mark_paid(
         return Ok(Ok(false));
     }
     if p.amount != total || p.currency != "usd" {
-        return Ok(Err(format!(
-            "order {id} amount mismatch: expected {total} usd, got {} {}",
-            p.amount, p.currency
-        )));
+        return Ok(Err(format!("order {id} amount mismatch: expected {total} usd, got {} {}", p.amount, p.currency)));
     }
     let tx = db.unchecked_transaction()?;
     tx.execute(
@@ -702,10 +583,7 @@ pub fn mark_paid(
         params![p.email, p.ship_to, p.payment_intent, now(), id],
     )?;
     // The customer bought what was in the cart; empty it.
-    tx.execute(
-        "DELETE FROM cart_items WHERE cart=(SELECT cart FROM orders WHERE id=?)",
-        [id],
-    )?;
+    tx.execute("DELETE FROM cart_items WHERE cart=(SELECT cart FROM orders WHERE id=?)", [id])?;
     tx.commit()?;
     Ok(Ok(true))
 }
@@ -728,58 +606,46 @@ transition!(fulfil(store: i64, order: i64, tracking: &str),
     tracking, order, store);
 transition!(first_event(id: &str), "INSERT OR IGNORE INTO events VALUES(?,?)", id, now());
 
+projection!(orders, order_fields,
+    id:i64, number:i64, token:String, status:String, fulfillment:String, tracking:String,
+    subtotal:i64, shipping:i64, total:i64, email:String, ship_to:String,
+    session:Option<String>, payment_intent:Option<String>, created:i64, expires:i64, store:i64, savings:i64);
+
 fn order_json(db: &Connection, r: &rusqlite::Row) -> rusqlite::Result<Json> {
-    let id: i64 = r.get(0)?;
+    let mut order = order_fields(r)?;
     let mut items = db.prepare_cached(
-        "SELECT title,price,quantity FROM order_items WHERE order_id=? ORDER BY rowid",
+        "SELECT title, price, quantity, price * quantity AS line
+                                       FROM order_items WHERE order_id=? ORDER BY rowid",
     )?;
-    let items: Vec<Json> = items
-        .query_map([id], |i| {
-            let price: i64 = i.get(1)?;
-            let quantity: i64 = i.get(2)?;
-            Ok(json!({"title": i.get::<_, String>(0)?, "price": price,
-                      "quantity": quantity, "line": price * quantity}))
-        })?
-        .collect::<rusqlite::Result<_>>()?;
-    let mut order = fields_json!(r,
-        id:i64, number:i64, token:String, status:String, fulfillment:String,
-        tracking:String, subtotal:i64, shipping:i64, total:i64, email:String,
-        ship_to:String, session:Option<String>, payment_intent:Option<String>,
-        created:i64, expires:i64, store:i64, savings:i64,
+    order["items"] = Json::Array(
+        items
+            .query_map([r.get::<_, i64>("id")?], |r| {
+                let (title, price, quantity, line): (String, i64, i64, i64) = r.try_into()?;
+                Ok(json!({"title":title, "price":price, "quantity":quantity, "line":line}))
+            })?
+            .collect::<rusqlite::Result<_>>()?,
     );
-    order["items"] = Json::Array(items);
     Ok(order)
 }
 
-const ORDER_COLUMNS: &str = "id,number,token,status,fulfillment,tracking,subtotal,shipping,total,
-    email,ship_to,session,payment_intent,created,expires,store,savings";
+read!(pending_session(db, token: &str) -> Option<String>,
+    optional "SELECT session FROM orders WHERE token=? AND status='pending' AND session IS NOT NULL", |r| r.get(0));
 
 read!(order_by_token(db, token: &str) -> Option<Json>,
-    optional format!("SELECT {ORDER_COLUMNS} FROM orders WHERE token=?"), |r| order_json(db, r));
+    optional orders!("token=?"), |r| order_json(db, r));
 
 read!(order(db, store: i64, id: i64) -> Option<Json>,
-    optional format!("SELECT {ORDER_COLUMNS} FROM orders WHERE store=? AND id=?"), |r| order_json(db, r));
+    optional orders!("store=? AND id=?"), |r| order_json(db, r));
 
 read!(orders(db, store: i64, limit: i64) -> Vec<Json>,
-    many format!("SELECT {ORDER_COLUMNS} FROM orders WHERE store=? AND status!='expired'
+    many orders!("store=? AND status!='expired'
                   ORDER BY id DESC LIMIT ?"), |r| order_json(db, r));
 
-/// Pending orders older than `age` seconds, oldest first.
-pub fn stale_pending(db: &Connection, age: i64) -> Result<Vec<(i64, Option<String>, i64)>> {
-    let mut q = db.prepare(
-        "SELECT id, session, expires FROM orders WHERE status='pending' AND created<=?
-         ORDER BY created LIMIT 50",
-    )?;
-    let rows = q.query_map([now() - age], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
-    Ok(rows.collect::<rusqlite::Result<_>>()?)
-}
+read!(stale_pending(db, cutoff: i64) -> Vec<(i64, Option<String>, i64)>,
+    many "SELECT id, session, expires FROM orders WHERE status='pending' AND created<=? ORDER BY created LIMIT 50",
+    |r| r.try_into());
 
-pub struct Summary {
-    pub paid_orders: i64,
-    pub revenue: i64,
-    pub to_fulfil: i64,
-    pub products: i64,
-}
+record!(Summary { paid_orders: i64, revenue: i64, to_fulfil: i64, products: i64 });
 
 read!(summary(db, store: i64) -> Summary,
 one "SELECT
@@ -788,10 +654,7 @@ one "SELECT
             (SELECT COUNT(*) FROM orders WHERE store=?1 AND status='paid'
                 AND fulfillment='unfulfilled'),
             (SELECT COUNT(*) FROM products WHERE store=?1 AND status!='archived')",
-|row| {
-    let (paid_orders, revenue, to_fulfil, products) = row.try_into()?;
-    Ok(Summary {paid_orders, revenue, to_fulfil, products})
-});
+Summary::read);
 
 read!(store_slugs(db) -> Vec<(String, String)>,
     many "SELECT slug, name FROM stores WHERE published=1 ORDER BY id DESC LIMIT 24",

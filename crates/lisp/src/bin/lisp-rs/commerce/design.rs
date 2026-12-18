@@ -25,16 +25,10 @@ impl Draft {
                 "SELECT name,headline,theme,accent,source FROM designs WHERE store=? AND version=?",
                 params![store["id"].as_i64(), version],
                 |row| {
-                    for (i, k) in ["name", "headline", "theme", "accent"]
-                        .into_iter()
-                        .enumerate()
-                    {
+                    for (i, k) in ["name", "headline", "theme", "accent"].into_iter().enumerate() {
                         copy[k] = row.get::<_, String>(i)?.into();
                     }
-                    Ok(Self {
-                        store: copy,
-                        source: row.get(4)?,
-                    })
+                    Ok(Self { store: copy, source: row.get(4)? })
                 },
             )
             .optional()?)
@@ -82,9 +76,7 @@ impl Draft {
 
     fn check(&self, c: &Core) -> Result<Program> {
         let s = &self.store;
-        if !c.release.themes.iter().any(|t| s["theme"] == *t)
-            || !c.release.accents.iter().any(|a| s["accent"] == *a)
-        {
+        if !c.release.themes.iter().any(|t| s["theme"] == *t) || !c.release.accents.iter().any(|a| s["accent"] == *a) {
             return Err("Choose a current layout and colour.".into());
         }
         Program::compile(&self.source)
@@ -95,12 +87,7 @@ fn options(values: &[String], selected: &Json) -> String {
     values
         .iter()
         .map(|v| {
-            format!(
-                "<option value=\"{}\"{}>{}</option>",
-                e(v),
-                if selected == v { " selected" } else { "" },
-                e(v)
-            )
+            format!("<option value=\"{}\"{}>{}</option>", e(v), if selected == v { " selected" } else { "" }, e(v))
         })
         .collect()
 }
@@ -119,18 +106,12 @@ struct Editor<'a> {
 impl Editor<'_> {
     fn controls(&self, c: &Core, draft: &Draft, preview: &str) -> Result<String> {
         let store = &draft.store;
-        let mut q = c.db.prepare(
-            "SELECT version,headline FROM designs WHERE store=? ORDER BY version DESC LIMIT 30",
-        )?;
+        let mut q =
+            c.db.prepare("SELECT version,headline FROM designs WHERE store=? ORDER BY version DESC LIMIT 30")?;
         let mut history = String::new();
-        for row in q.query_map([store["id"].as_i64()], |row| {
-            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
-        })? {
+        for row in q.query_map([store["id"].as_i64()], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)))? {
             let (n, title) = row?;
-            history += &format!(
-                "<li><a href=/admin/design?restore={n}>Load v{n}</a> {}</li>",
-                e(&title)
-            );
+            history += &format!("<li><a href=/admin/design?restore={n}>Load v{n}</a> {}</li>", e(&title));
         }
         if history.is_empty() {
             history = "<li>Publish to save your first version.</li>".into();
@@ -140,11 +121,7 @@ impl Editor<'_> {
         } else {
             format!("<p role=status>{}</p>", e(self.message))
         };
-        let open = if self.error.is_some() || self.testing {
-            " open"
-        } else {
-            ""
-        };
+        let open = if self.error.is_some() || self.testing { " open" } else { "" };
         Ok(format!(
             r#"<div class=tools>
           <input type=hidden name=csrf value="{csrf}"><input type=hidden name=revision value="{rev}">
@@ -180,24 +157,14 @@ impl Editor<'_> {
 
 pub fn page(c: &mut Core, nav: &Nav, r: &Req) -> Result<Resp> {
     if !c.release.design {
-        return Ok(Resp::text(
-            409,
-            "Publish a theme that supports the visual editor first.",
-        ));
+        return Ok(Resp::text(409, "Publish a theme that supports the visual editor first."));
     }
     let store = nav.store;
     let id = store["id"].as_i64().ok_or("missing store")?;
-    let version: i64 = c.db.query_row(
-        "SELECT coalesce(max(version),0) FROM designs WHERE store=?",
-        [id],
-        |r| r.get(0),
-    )?;
-    let source =
-        Draft::read(&c.db, store, version)?.map_or_else(|| STARTER.to_owned(), |d| d.source);
-    let live = Draft {
-        store: store.clone(),
-        source,
-    };
+    let version: i64 =
+        c.db.query_row("SELECT coalesce(max(version),0) FROM designs WHERE store=?", [id], |r| r.get(0))?;
+    let source = Draft::read(&c.db, store, version)?.map_or_else(|| STARTER.to_owned(), |d| d.source);
+    let live = Draft { store: store.clone(), source };
     let rev = sha256(&format!("{version}:{}:{store}", c.release.version));
     let mut editor = Editor {
         csrf: nav.csrf,
@@ -209,10 +176,7 @@ pub fn page(c: &mut Core, nav: &Nav, r: &Req) -> Result<Resp> {
         units: 1,
         testing: field(&r.form, "action") == "test",
     };
-    let mut draft = Draft {
-        store: store.clone(),
-        source: live.source.clone(),
-    };
+    let mut draft = Draft { store: store.clone(), source: live.source.clone() };
     let mut publish = false;
     if r.method == "POST" {
         let f = &r.form;
@@ -246,14 +210,13 @@ pub fn page(c: &mut Core, nav: &Nav, r: &Req) -> Result<Resp> {
             draft.store[k] = field(f, k).into();
         }
         draft.source = field(f, "source").replace("\r\n", "\n");
-        editor.sample = pages::parse_dollars(field(f, "sample"))
-            .filter(|n| *n <= 99_999_900)
-            .unwrap_or(10000);
+        editor.sample = pages::parse_dollars(field(f, "sample")).filter(|n| *n <= 99_999_900).unwrap_or(10000);
         editor.units = field(f, "units").parse::<i64>().unwrap_or(1).clamp(1, 4950);
         editor.message = "Private preview. Your customers still see the published store.";
     } else if r.query("sample") == "summer" {
         draft.source = SUMMER.to_owned();
-        editor.message = "Sample preview only. Publish to replace your store code or return to the dashboard to discard.";
+        editor.message =
+            "Sample preview only. Publish to replace your store code or return to the dashboard to discard.";
         editor.testing = true;
         editor.sample = 4000;
     } else if !r.query("restore").is_empty() {
@@ -276,16 +239,8 @@ pub fn page(c: &mut Core, nav: &Nav, r: &Req) -> Result<Resp> {
         let offer = program.offer(editor.sample, editor.units)?;
         // Exercise the customer view too, without any editing controls.
         c.render_page("home", &draft.store, &data)?;
-        let shipping = if offer.free_shipping {
-            0
-        } else {
-            db::shipping_for(&draft.store, editor.sample)
-        };
-        Ok(format!(
-            "{}% off · {} shipping",
-            offer.percent,
-            pages::money(shipping)
-        ))
+        let shipping = if offer.free_shipping { 0 } else { db::shipping_for(&draft.store, editor.sample) };
+        Ok(format!("{}% off · {} shipping", offer.percent, pages::money(shipping)))
     })();
     let preview = match checked {
         Ok(_) if publish => {
@@ -306,8 +261,5 @@ pub fn page(c: &mut Core, nav: &Nav, r: &Req) -> Result<Resp> {
     draft.store["banner_html"] = data["banner_html"].clone();
     draft.store["controls"] = editor.controls(c, &draft, &preview)?.into();
     let html = c.render_page("home", &draft.store, &data)?;
-    Ok(Resp::html(
-        if editor.error.is_some() { 422 } else { 200 },
-        html,
-    ))
+    Ok(Resp::html(if editor.error.is_some() { 422 } else { 200 }, html))
 }

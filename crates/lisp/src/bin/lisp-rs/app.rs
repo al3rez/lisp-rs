@@ -3,6 +3,7 @@
 //! publication boundary. A crash after commit recovers the published version.
 use super::metrics::Metrics;
 use super::server::{Http, Reply};
+use super::storage;
 use lisp_rs::{Image, Interrupt, Value};
 use rusqlite::{Connection, params};
 use std::{
@@ -30,13 +31,8 @@ pub struct App {
 
 pub fn private_dir(path: &Path) -> io::Result<()> {
     let meta = fs::symlink_metadata(path)?;
-    if !meta.is_dir()
-        || meta.uid() != rustix::process::geteuid().as_raw()
-        || meta.mode() & 0o077 != 0
-    {
-        return Err(io::Error::other(
-            "use a private directory owned by this user (mode 0700)",
-        ));
+    if !meta.is_dir() || meta.uid() != rustix::process::geteuid().as_raw() || meta.mode() & 0o077 != 0 {
+        return Err(io::Error::other("use a private directory owned by this user (mode 0700)"));
     }
     Ok(())
 }
@@ -47,61 +43,54 @@ pub fn lock_instance(dir: &Path) -> Result<(PathBuf, File)> {
     }
     private_dir(dir)?;
     let dir = fs::canonicalize(dir)?;
-    let lock = OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .mode(0o600)
-        .open(dir.join("owner.lock"))?;
-    lock.try_lock()
-        .map_err(|_| "application directory already locked")?;
+    let lock = OpenOptions::new().create(true).truncate(false).write(true).mode(0o600).open(dir.join("owner.lock"))?;
+    lock.try_lock().map_err(|_| "application directory already locked")?;
     Ok((dir, lock))
 }
 
-fn token(dir: &Path) -> Result<String> {
-    let path = dir.join("write.token");
+// Install generated credentials atomically, including mock processor keys.
+pub fn token(dir: &Path, name: &str, prefix: &str) -> storage::DbResult<String> {
+    let path = dir.join(name);
     if !path.try_exists()? {
         let mut file = tempfile::NamedTempFile::new_in(dir)?;
-        file.write_all(super::random_token()?.as_bytes())?;
+        write!(file, "{prefix}{}", super::random_token()?)?;
         file.as_file().sync_all()?;
         file.persist_noclobber(&path)?;
         File::open(dir)?.sync_all()?;
     }
     let meta = fs::symlink_metadata(&path)?;
-    if !meta.is_file() || meta.mode() & 0o077 != 0 || meta.len() != 64 {
-        return Err("write.token must be a private file containing 64 hex digits".into());
-    }
+    fail_if!(
+        !meta.is_file() || meta.mode() & 0o077 != 0 || meta.len() != prefix.len() as u64 + 64,
+        format!("{name} must be a private file containing {prefix} and 64 hex digits")
+    );
     let value = fs::read_to_string(path)?;
-    if !value.bytes().all(|x| x.is_ascii_hexdigit()) {
-        return Err("invalid write.token".into());
-    }
+    fail_if!(
+        !value.strip_prefix(prefix).is_some_and(|s| s.bytes().all(|x| x.is_ascii_hexdigit())),
+        format!("invalid {name}")
+    );
     Ok(value)
 }
 
-pub(super) fn build(
-    source: &str,
-    version: i64,
-    state: Option<&Value>,
-    interrupt: Interrupt,
-) -> Result<Image> {
+pub(super) fn build(source: &str, version: i64, state: Option<&Value>, interrupt: Interrupt) -> Result<Image> {
     let mut image = Image::with_interrupt(interrupt);
     if let Some(data) = state {
         image.bind(STATE, data.clone());
     }
     image.eval_strict(&format!("<release:{version}>"), source)?;
     if !image.accepts(ENTRY, 3) || !image.accepts("user/check", 0) {
-        return Err(
-            "expected (defn request (method path body) ...) and (defn check () ...)".into(),
-        );
+        return Err("expected (defn request (method path body) ...) and (defn check () ...)".into());
     }
     let next = image.lookup(STATE).ok_or("missing (defonce state ...)")?;
-    if state.is_some_and(|old| next != old) {
-        return Err("release attempted to replace persisted state".into());
-    }
+    fail_if!(state.is_some_and(|old| next != old), "release attempted to replace persisted state");
     next.to_json()?;
-    if image.call_restricted("user/check", &[], &[])? != Value::boolean(true) {
-        return Err("release check did not return true".into());
-    }
+    checked(image)
+}
+
+fn checked(mut image: Image) -> Result<Image> {
+    fail_if!(
+        image.call_restricted("user/check", &[], &[])? != Value::boolean(true),
+        "release check did not return true"
+    );
     Ok(image)
 }
 
@@ -111,15 +100,8 @@ impl App {
             return Err("missing database, restore the instance from a verified backup".into());
         }
         let (dir, lock) = lock_instance(dir)?;
-        let (
-            db,
-            super::storage::Loaded {
-                version,
-                image,
-                source,
-            },
-        ) = super::storage::open(&dir, seed)?;
-        let secret = token(&dir)?;
+        let (db, storage::Loaded { version, image, source }) = storage::open(&dir, seed)?;
+        let secret = token(&dir, "write.token", "").map_err(storage::local)?;
         let metadata = fs::symlink_metadata(dir.join("image.sqlite3"))?;
         Ok((
             Self {
@@ -143,27 +125,16 @@ impl App {
 
     fn check_storage(&self) -> Result<()> {
         let file = fs::symlink_metadata(self.dir.join("image.sqlite3"))?;
-        if (file.dev(), file.ino()) != self.identity {
-            return Err(io::Error::other("database identity changed").into());
-        }
+        fail_if!((file.dev(), file.ino()) != self.identity, io::Error::other("database identity changed"));
         Ok(())
     }
 
     fn probe(&mut self) -> Result<String> {
         self.check_storage()?;
         // SQLite can still take a writer lock on a completely full volume.
-        let volume = rustix::fs::statvfs(&self.dir).map_err(io::Error::from)?;
-        if volume.f_bavail == 0
-            || volume
-                .f_flag
-                .contains(rustix::fs::StatVfsMountFlags::RDONLY)
-        {
-            return Err(io::Error::other("database volume is full or read-only").into());
-        }
+        storage::check_volume(&self.dir)?;
         let encoded = self.image.lookup(STATE).ok_or("missing state")?.to_json()?;
-        let tx = self
-            .db
-            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let tx = self.db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let matches = tx
             .prepare(
                 "SELECT 1 FROM live JOIN releases USING(version)
@@ -171,12 +142,11 @@ impl App {
             )?
             .exists(params![self.version, self.source, encoded])?;
         tx.rollback()?;
-        if !matches {
-            return Err("database and running image disagree".into());
-        }
-        if self.image.call_restricted("user/check", &[], &[])? != Value::boolean(true) {
-            return Err("application check failed".into());
-        }
+        fail_if!(!matches, "database and running image disagree");
+        fail_if!(
+            self.image.call_restricted("user/check", &[], &[])? != Value::boolean(true),
+            "application check failed"
+        );
         Ok(serde_json::json!({"ready":true,"version":self.version}).to_string())
     }
 
@@ -189,9 +159,7 @@ impl App {
                 metrics.publication_time.observe(start.elapsed());
                 if result.is_ok() {
                     metrics.published.inc();
-                    metrics
-                        .version
-                        .store(self.version as u64, std::sync::atomic::Ordering::Relaxed);
+                    metrics.version.store(self.version as u64, std::sync::atomic::Ordering::Relaxed);
                 } else {
                     metrics.rejected.inc();
                 }
@@ -208,57 +176,33 @@ impl App {
     }
 
     fn execute_control(&mut self, batch: &str) -> Result<String> {
-        let (command, source) = batch.split_once('\n').unwrap_or((batch, ""));
-        let words: Vec<_> = command.split_ascii_whitespace().collect();
-        match words.as_slice() {
-            ["LISP/1", "PROBE"] => self.probe(),
-            ["LISP/1", "STATUS"] => {
-                let oldest = self
-                    .db
-                    .query_row("SELECT MIN(version) FROM releases", [], |r| {
-                        r.get::<_, i64>(0)
-                    })?;
+        use storage::Command::*;
+        match storage::command(&self.db, batch).map_err(storage::local)? {
+            Probe => self.probe(),
+            Status => {
+                let oldest = self.db.query_row("SELECT MIN(version) FROM releases", [], |r| r.get::<_, i64>(0))?;
                 Ok(serde_json::json!({
                     "version": self.version, "oldest": oldest,
                     "requests": self.requests, "errors": self.errors,
                 })
                 .to_string())
             }
-            ["LISP/1", "PUBLISH", expected] => self.publish(expected.parse()?, source),
-            ["LISP/1", "ROLLBACK", expected, target] => {
-                let code: String = self.db.query_row(
-                    "SELECT source FROM releases WHERE version=?",
-                    [target.parse::<i64>()?],
-                    |r| r.get(0),
-                )?;
-                self.publish(expected.parse()?, &code)
-            }
-            ["LISP/1", "SNAPSHOT", name] => self.snapshot(name),
-            _ => Err(
-                "expected LISP/1 STATUS, PROBE, METRICS, CANCEL, PUBLISH, ROLLBACK or SNAPSHOT"
-                    .into(),
-            ),
+            Publish(expected, code) => self.publish(expected, &code),
+            Snapshot(name) => self.snapshot(name),
         }
     }
 
     fn snapshot(&self, name: &str) -> Result<String> {
-        let path = super::storage::snapshot_path(&self.dir, name)?;
-        super::storage::snapshot(&self.db, &path, super::storage::validate)?;
+        let path = storage::snapshot_path(&self.dir, name)?;
+        storage::snapshot(&self.db, &path, storage::validate)?;
         Ok(path.display().to_string())
     }
 
     fn publish(&mut self, expected: i64, code: &str) -> Result<String> {
-        if expected != self.version {
-            return Err(format!("stale release, current version is {}", self.version).into());
-        }
-        let version = self
-            .version
-            .checked_add(1)
-            .ok_or("release counter exhausted")?;
+        let version = storage::next_version(self.version, expected).map_err(storage::local)?;
         let candidate = build(code, version, self.image.lookup(STATE), self.interrupt())?;
         self.check_storage()?;
-        super::storage::publish(&mut self.db, expected, version, code, None)
-            .map_err(super::storage::local)?;
+        storage::publish(&mut self.db, expected, version, code, None).map_err(storage::local)?;
         self.image = candidate;
         self.version = version;
         self.source = code.to_owned();
@@ -280,10 +224,7 @@ impl App {
                     "contract"
                 };
                 // Avoid writing user-controlled error messages and request bodies to logs.
-                eprintln!(
-                    "event=request_failed version={} request={} reason={reason}",
-                    self.version, self.requests
-                );
+                eprintln!("event=request_failed version={} request={} reason={reason}", self.version, self.requests);
                 Reply::text(500, "handler failed")
             }
         };
@@ -294,52 +235,38 @@ impl App {
     }
 
     fn request(&mut self, request: Http) -> Result<Reply> {
-        let write = request.method != "GET";
-        let body = if request.body.is_empty() {
-            Value::nil()
-        } else {
-            match Value::from_json(&request.body) {
+        let body = match request.body.as_str() {
+            "" => Value::nil(),
+            json => match Value::from_json(json) {
                 Ok(value) => value,
                 Err(_) => return Ok(Reply::text(400, "invalid JSON")),
-            }
+            },
         };
-        let args = [
-            Value::string(&request.method),
-            Value::string(&request.path),
-            body,
-        ];
-        if !write {
-            return Ok(Reply::decode(self.image.call_restricted(
-                ENTRY,
-                &args,
-                &[],
-            )?)?);
+        let args = [Value::string(&request.method), Value::string(&request.path), body];
+        if request.method == "GET" {
+            let value = self.image.call_restricted(ENTRY, &args, &[])?;
+            return Ok(Reply::decode(value)?);
         }
-        // Immutable code and data are shared. Discard the fork on any error,
-        // invalid response, non-success status, or persistence failure.
+
         let mut fork = self.image.clone();
-        let value = fork.call_restricted(ENTRY, &args, &[STATE])?;
-        let reply = Reply::decode(value)?;
-        if (200..300).contains(&reply.status) && fork.lookup(STATE) != self.image.lookup(STATE) {
-            let data = fork.lookup(STATE).ok_or("missing state")?.to_json()?;
-            // Use the exact recovery path. A successful handler must never
-            // commit a state that prevents the next boot or fails its check.
-            let recovered = build(
-                &self.source,
-                self.version,
-                Some(&Value::from_json(&data)?),
-                self.interrupt(),
-            )?;
-            self.check_storage()?;
-            if self.db.execute(
-                "UPDATE live SET state=? WHERE id=1 AND version=?",
-                params![data, self.version],
-            )? != 1
-            {
-                return Err("externally changed database".into());
-            }
-            self.image = recovered;
+        let reply = Reply::decode(fork.call_restricted(ENTRY, &args, &[STATE])?)?;
+        if !(200..300).contains(&reply.status) || fork.lookup(STATE) == self.image.lookup(STATE) {
+            return Ok(reply);
         }
+        let data = fork.lookup(STATE).ok_or("missing state")?.to_json()?;
+        let state = Value::from_json(&data)?;
+        // Only initializer execution can capture a value from the previous boot.
+        // Always validate the canonical JSON state before the SQLite commit.
+        let candidate = if fork.used_during_load(STATE) {
+            build(&self.source, self.version, Some(&state), self.interrupt())?
+        } else {
+            fork.bind(STATE, state);
+            checked(fork)?
+        };
+        self.check_storage()?;
+        let mut save = self.db.prepare_cached("UPDATE live SET state=? WHERE id=1 AND version=?")?;
+        fail_if!(save.execute(params![data, self.version])? != 1, "externally changed database");
+        self.image = candidate;
         Ok(reply)
     }
 }

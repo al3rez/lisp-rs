@@ -1,3 +1,15 @@
+#[macro_use]
+#[path = "../../guard.rs"]
+mod guard;
+#[cfg(unix)]
+macro_rules! reject_if {
+    ($condition:expr, $status:expr, $message:expr $(,)?) => {
+        if $condition {
+            return crate::server::Reply::text($status, $message);
+        }
+    };
+}
+
 #[cfg(unix)]
 mod app;
 #[cfg(unix)]
@@ -48,19 +60,10 @@ fn main() -> ExitCode {
 }
 
 #[cfg(unix)]
-pub fn hex_encode(bytes: &[u8]) -> String {
-    use std::fmt::Write;
-    bytes.iter().fold(String::new(), |mut s, b| {
-        let _ = write!(s, "{b:02x}");
-        s
-    })
-}
-
-#[cfg(unix)]
 fn random_token() -> io::Result<String> {
     let mut bytes = [0u8; 32];
-    fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
-    Ok(hex_encode(&bytes))
+    getrandom::fill(&mut bytes)?;
+    Ok(hex::encode(bytes))
 }
 
 fn read_source(path: &str) -> io::Result<String> {
@@ -71,27 +74,21 @@ fn read_source(path: &str) -> io::Result<String> {
     } else {
         read(&mut fs::File::open(path)?)?;
     }
-    if text.len() > 1048576 {
-        return Err(io::Error::other("source exceeds 1 MiB"));
-    }
+    fail_if!(text.len() > 1048576, io::Error::other("source exceeds 1 MiB"));
     Ok(text)
 }
 
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<_> = env::args().skip(1).collect();
-    let mut image = Image::new();
     match args.as_slice() {
-        [] => repl(&mut image)?,
+        [] => repl(&mut Image::new())?,
         [flag] if flag == "--help" || flag == "-h" => println!("{USAGE}"),
-        [file] => println!("{}", image.eval(file, &read_source(file)?)?),
+        [file] => println!("{}", Image::new().eval(file, &read_source(file)?)?),
         #[cfg(unix)]
         [cmd, file, socket] if cmd == "serve" => {
+            let mut image = Image::new();
             image.eval(file, &read_source(file)?)?;
-            server::serve(
-                server::Host::Lisp(server::Mode::Demo(Box::new(image)), server::Access::Demo),
-                Path::new(socket),
-                0,
-            )?;
+            server::Mode::Demo(Box::new(image)).serve(server::Access::Demo, Path::new(socket), 0)?;
         }
         #[cfg(unix)]
         [cmd, socket] if cmd == "send" => server::send(Path::new(socket), &read_source("-")?)?,
@@ -101,35 +98,22 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         {
             let port = extra.first().map(|x| x.parse()).transpose()?.unwrap_or(0);
             let path = Path::new(dir);
-            let policy = if cmd == "tailnet" {
-                Some(tailnet::Tailnet::load(path)?)
-            } else {
-                None
-            };
+            let policy = if cmd == "tailnet" { Some(tailnet::Tailnet::load(path)?) } else { None };
             let (application, token) = app::App::open(file, path)?;
-            server::serve(
-                server::Host::Lisp(
-                    server::Mode::App(Box::new(application)),
-                    policy.map_or(server::Access::Key(token), server::Access::Tailnet),
-                ),
+            server::Mode::App(Box::new(application)).serve(
+                policy.map_or(server::Access::Key(token), server::Access::Tailnet),
                 &path.join("control.sock"),
                 port,
             )?;
         }
         #[cfg(unix)]
-        [cmd, theme, dir, port] if cmd == "bazaar" => {
-            commerce::serve(theme, Path::new(dir), port.parse()?)?
-        }
+        [cmd, theme, dir, port] if cmd == "bazaar" => commerce::serve(theme, Path::new(dir), port.parse()?)?,
         #[cfg(unix)]
         [cmd, dir, file] if cmd == "backup" => storage::backup(Path::new(dir), Path::new(file))?,
         #[cfg(unix)]
-        [cmd, file, hash] if cmd == "verify-backup" => {
-            storage::restore(Path::new(file), hash, None)?
-        }
+        [cmd, file, hash] if cmd == "verify-backup" => storage::restore(Path::new(file), hash, None)?,
         #[cfg(unix)]
-        [cmd, file, hash, dir] if cmd == "restore" => {
-            storage::restore(Path::new(file), hash, Some(Path::new(dir)))?
-        }
+        [cmd, file, hash, dir] if cmd == "restore" => storage::restore(Path::new(file), hash, Some(Path::new(dir)))?,
         #[cfg(unix)]
         [cmd, dir, rest @ ..] => {
             let path = Path::new(dir);
@@ -139,16 +123,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 ("metrics", []) => "LISP/1 METRICS".into(),
                 ("status", []) => "LISP/1 STATUS".into(),
                 ("snapshot", [name]) => format!("LISP/1 SNAPSHOT {name}"),
-                ("publish", [expected, file]) => format!(
-                    "LISP/1 PUBLISH {}\n{}",
-                    expected.parse::<i64>()?,
-                    read_source(file)?
-                ),
-                ("rollback", [expected, target]) => format!(
-                    "LISP/1 ROLLBACK {} {}",
-                    expected.parse::<i64>()?,
-                    target.parse::<i64>()?
-                ),
+                ("publish", [expected, file]) => {
+                    format!("LISP/1 PUBLISH {}\n{}", expected.parse::<i64>()?, read_source(file)?)
+                }
+                ("rollback", [expected, target]) => {
+                    format!("LISP/1 ROLLBACK {} {}", expected.parse::<i64>()?, target.parse::<i64>()?)
+                }
                 _ => return Err(USAGE.into()),
             };
             app::private_dir(path)?;
@@ -168,11 +148,7 @@ fn repl(image: &mut Image) -> Result<(), Box<dyn std::error::Error>> {
     let mut failed = false;
     loop {
         if interactive {
-            let prompt = if source.is_empty() {
-                "user> "
-            } else {
-                "....> "
-            };
+            let prompt = if source.is_empty() { "user> " } else { "....> " };
             print!("{prompt}");
             io::stdout().flush()?;
         }
@@ -195,8 +171,6 @@ fn repl(image: &mut Image) -> Result<(), Box<dyn std::error::Error>> {
         source.clear();
         submission += 1;
     }
-    if failed && !interactive {
-        return Err("one or more submissions failed".into());
-    }
+    fail_if!(failed && !interactive, "one or more submissions failed");
     Ok(())
 }

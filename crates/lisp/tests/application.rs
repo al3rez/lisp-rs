@@ -675,3 +675,38 @@ fn monitor_can_scrape_during_blocked_probe() {
     });
     db.execute_batch("ROLLBACK").unwrap();
 }
+
+#[test]
+fn state_dependent_releases_rebuild_across_writes_and_restarts() {
+    let dir = Directory::new("load-dependencies");
+    let app = Running::start(&dir, SEED);
+    let program = r#"LISP/1 PUBLISH 1
+        (defonce state (object))
+        (defn read-state () state)
+        (defmacro at-load () (list 'quote (read-state)))
+        (def snapshot (at-load))
+        (defn check () (= snapshot state))
+        (defn request (m p v)
+          (if (= m "GET") (list 200 "json" snapshot)
+            (do (set! state v) (list 200 "json" state))))"#;
+    assert_eq!(app.control(program), "ok 2\n");
+    for v in ["1", "2"] {
+        assert_eq!(app.request("PUT", "/", v, true, 200), v);
+        assert_eq!(app.get("/"), v);
+    }
+    drop(app);
+    let app = Running::start(&dir, "-");
+    assert_eq!(app.get("/"), "2");
+    // A constant initializer that happens to match today's value must still
+    // prevent a write that would be overwritten at the next boot.
+    assert_eq!(
+        app.control(
+            "LISP/1 PUBLISH 2\n(def state 2) (defn check () true)
+        (defn request (m p v) (if (= m \"GET\") (list 200 \"json\" state)
+            (do (set! state v) (list 200 \"json\" state))))"
+        ),
+        "ok 3\n"
+    );
+    app.request("PUT", "/", "3", true, 500);
+    assert_eq!(app.get("/"), "2");
+}

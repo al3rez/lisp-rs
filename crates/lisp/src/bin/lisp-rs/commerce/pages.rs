@@ -30,12 +30,7 @@ pub fn dollars(cents: i64) -> String {
 
 /// Parse "18", "18.5", "$1,234.56" into cents.
 pub fn parse_dollars(text: &str) -> Option<i64> {
-    let t: String = text
-        .trim()
-        .trim_start_matches('$')
-        .chars()
-        .filter(|c| *c != ',')
-        .collect();
+    let t: String = text.trim().trim_start_matches('$').chars().filter(|c| *c != ',').collect();
     let (whole, frac) = t.split_once('.').unwrap_or((&t, ""));
     if whole.is_empty() && frac.is_empty()
         || whole.len() > 8
@@ -45,11 +40,7 @@ pub fn parse_dollars(text: &str) -> Option<i64> {
     {
         return None;
     }
-    let whole: i64 = if whole.is_empty() {
-        0
-    } else {
-        whole.parse().ok()?
-    };
+    let whole: i64 = if whole.is_empty() { 0 } else { whole.parse().ok()? };
     let frac: i64 = match frac.len() {
         0 => 0,
         1 => frac.parse::<i64>().ok()? * 10,
@@ -86,18 +77,9 @@ pub fn public(title: &str, body: &str) -> String {
 
 pub fn admin(nav: &Nav, title: &str, flash: Option<&str>, body: &str) -> String {
     let link = |href: &str, label: &str, key: &str| {
-        format!(
-            "<a href={href}{}>{label}</a>",
-            if nav.section == key {
-                " aria-current=page"
-            } else {
-                ""
-            }
-        )
+        format!("<a href={href}{}>{label}</a>", if nav.section == key { " aria-current=page" } else { "" })
     };
-    let flash = flash
-        .map(|f| format!("<p class=flash role=status>{}</p>", e(f)))
-        .unwrap_or_default();
+    let flash = flash.map(|f| format!("<p class=flash role=status>{}</p>", e(f))).unwrap_or_default();
     document(
         &format!("{title} · {}", s(nav.store, "name")),
         &format!(
@@ -152,9 +134,7 @@ pub fn landing(stores: &[(String, String)]) -> String {
 }
 
 fn error_box(error: Option<&str>) -> String {
-    error
-        .map(|m| format!("<p class=error role=alert>{}</p>", e(m)))
-        .unwrap_or_default()
+    error.map(|m| format!("<p class=error role=alert>{}</p>", e(m))).unwrap_or_default()
 }
 
 pub fn signup(error: Option<&str>, form: &[(String, String)]) -> String {
@@ -209,8 +189,7 @@ fn status_badge(order: &Json) -> String {
 
 fn order_rows(orders: &[Json]) -> String {
     if orders.is_empty() {
-        return "<p class=muted>No orders yet. Orders appear here once a customer checks out.</p>"
-            .into();
+        return "<p class=muted>No orders yet. Orders appear here once a customer checks out.</p>".into();
     }
     let mut rows = String::new();
     for o in orders {
@@ -219,11 +198,7 @@ fn order_rows(orders: &[Json]) -> String {
             "<tr><td><a href=/admin/orders/{}>#{}</a></td><td>{}</td><td>{}</td><td class=num>{}</td></tr>",
             n(o, "id"),
             n(o, "number"),
-            if s(o, "email").is_empty() {
-                "—".into()
-            } else {
-                e(s(o, "email"))
-            },
+            if s(o, "email").is_empty() { "—".into() } else { e(s(o, "email")) },
             status_badge(o),
             money(n(o, "total"))
         );
@@ -279,11 +254,8 @@ pub fn product_list(nav: &Nav, flash: Option<&str>, products: &[Json]) -> String
             .as_array()
             .map(|vs| vs.iter().filter_map(|v| v["stock"].as_i64()).collect())
             .unwrap_or_default();
-        let stock = if stock.is_empty() {
-            "Not tracked".into()
-        } else {
-            format!("{} in stock", stock.iter().sum::<i64>())
-        };
+        let stock =
+            if stock.is_empty() { "Not tracked".into() } else { format!("{} in stock", stock.iter().sum::<i64>()) };
         let _ = write!(
             rows,
             "<tr><td><a href=/admin/products/{}>{}</a></td><td><span class=\"badge {}\">{}</span></td>\
@@ -303,12 +275,7 @@ pub fn product_list(nav: &Nav, flash: Option<&str>, products: &[Json]) -> String
              <th class=num>Price</th></tr></thead><tbody>{rows}</tbody></table>"
         )
     };
-    admin(
-        nav,
-        "Products",
-        flash,
-        &format!("<p><a class=button href=/admin/products/new>Add product</a></p>{table}"),
-    )
+    admin(nav, "Products", flash, &format!("<p><a class=button href=/admin/products/new>Add product</a></p>{table}"))
 }
 
 pub struct ProductForm<'a> {
@@ -333,12 +300,8 @@ fn choice(name: &str, list: &[String], current: &str) -> String {
 }
 
 pub(super) fn submitted_variants(form: &[(String, String)]) -> [Vec<&str>; 4] {
-    ["vid", "vname", "vprice", "vstock"].map(|key| {
-        form.iter()
-            .filter(|(k, _)| k == key)
-            .map(|(_, v)| v.as_str())
-            .collect()
-    })
+    ["vid", "vname", "vprice", "vstock"]
+        .map(|key| form.iter().filter(|(k, _)| k == key).map(|(_, v)| v.as_str()).collect())
 }
 
 pub fn product_form(nav: &Nav, f: &ProductForm) -> String {
@@ -350,34 +313,18 @@ pub fn product_form(nav: &Nav, f: &ProductForm) -> String {
         }
     };
     let art = value("art");
-    let arts = choice(
-        "art",
-        f.arts,
-        if art.is_empty() { &f.arts[0] } else { &art },
-    );
+    let arts = choice("art", f.arts, if art.is_empty() { &f.arts[0] } else { &art });
     let status = value("status");
     let status = if status.is_empty() { "active" } else { &status };
     let mut statuses = String::new();
-    for (v, label) in [
-        ("active", "Active, visible in store"),
-        ("draft", "Draft, hidden"),
-        ("archived", "Archived"),
-    ] {
-        let _ = write!(
-            statuses,
-            "<option value={v}{}>{label}</option>",
-            if status == v { " selected" } else { "" }
-        );
+    for (v, label) in [("active", "Active, visible in store"), ("draft", "Draft, hidden"), ("archived", "Archived")] {
+        let _ = write!(statuses, "<option value={v}{}>{label}</option>", if status == v { " selected" } else { "" });
     }
     // Variant rows: submitted values, saved variants, or one blank default.
     let mut variants: Vec<[String; 4]> = if let Some(form) = f.form {
         let columns = submitted_variants(form);
         (0..columns[1].len())
-            .map(|i| {
-                columns
-                    .each_ref()
-                    .map(|col| col.get(i).copied().unwrap_or("").to_owned())
-            })
+            .map(|i| columns.each_ref().map(|col| col.get(i).copied().unwrap_or("").to_owned()))
             .collect()
     } else {
         f.product
@@ -389,10 +336,7 @@ pub fn product_form(nav: &Nav, f: &ProductForm) -> String {
                     n(v, "id").to_string(),
                     s(v, "name").into(),
                     dollars(n(v, "price")),
-                    v["stock"]
-                        .as_i64()
-                        .map(|x| x.to_string())
-                        .unwrap_or_default(),
+                    v["stock"].as_i64().map(|x| x.to_string()).unwrap_or_default(),
                 ]
             })
             .collect()
@@ -416,20 +360,12 @@ pub fn product_form(nav: &Nav, f: &ProductForm) -> String {
             e(stock)
         );
     }
-    let action = f.id.map_or("/admin/products/new".to_string(), |id| {
-        format!("/admin/products/{id}")
-    });
-    let title = if f.id.is_some() {
-        "Edit product"
-    } else {
-        "Add product"
-    };
+    let action = f.id.map_or("/admin/products/new".to_string(), |id| format!("/admin/products/{id}"));
+    let title = if f.id.is_some() { "Edit product" } else { "Add product" };
     let view = match (f.id, f.product) {
-        (Some(_), Some(p)) if s(p, "status") == "active" => format!(
-            "<p><a href=/s/{}/p/{}>View in store ↗</a></p>",
-            e(s(nav.store, "slug")),
-            e(s(p, "handle"))
-        ),
+        (Some(_), Some(p)) if s(p, "status") == "active" => {
+            format!("<p><a href=/s/{}/p/{}>View in store ↗</a></p>", e(s(nav.store, "slug")), e(s(p, "handle")))
+        }
         _ => String::new(),
     };
     admin(
@@ -503,17 +439,10 @@ pub fn order_detail(nav: &Nav, flash: Option<&str>, o: &Json) -> String {
     let customer = if s(o, "email").is_empty() {
         String::new()
     } else {
-        format!(
-            "<h2>Customer</h2><p>{}<br>{}</p>",
-            e(s(o, "email")),
-            e(s(o, "ship_to"))
-        )
+        format!("<h2>Customer</h2><p>{}<br>{}</p>", e(s(o, "email")), e(s(o, "ship_to")))
     };
-    let tracking = if s(o, "tracking").is_empty() {
-        String::new()
-    } else {
-        format!("<p>Tracking: {}</p>", e(s(o, "tracking")))
-    };
+    let tracking =
+        if s(o, "tracking").is_empty() { String::new() } else { format!("<p>Tracking: {}</p>", e(s(o, "tracking"))) };
     admin(
         nav,
         &format!("Order #{}", n(o, "number")),
@@ -537,12 +466,7 @@ pub fn order_detail(nav: &Nav, flash: Option<&str>, o: &Json) -> String {
     )
 }
 
-pub fn settings(
-    nav: &Nav,
-    release: &super::Release,
-    error: Option<&str>,
-    flash: Option<&str>,
-) -> String {
+pub fn settings(nav: &Nav, release: &super::Release, error: Option<&str>, flash: Option<&str>) -> String {
     let store = nav.store;
     admin(
         nav,
@@ -568,29 +492,19 @@ pub fn settings(
             choice("accent", &release.accents, s(store, "accent")),
             dollars(n(store, "shipping")),
             dollars(n(store, "free_over")),
-            if store["published"] == true {
-                " checked"
-            } else {
-                ""
-            }
+            if store["published"] == true { " checked" } else { "" }
         ),
     )
 }
 
 pub fn not_found() -> String {
-    public(
-        "Not found",
-        "<h1>Not found</h1><p>That page doesn't exist. <a href=/>Go home</a></p>",
-    )
+    public("Not found", "<h1>Not found</h1><p>That page doesn't exist. <a href=/>Go home</a></p>")
 }
 
 pub fn problem(message: &str) -> String {
     public(
         "Something went wrong",
-        &format!(
-            "<h1>Something went wrong</h1><p>{}</p><p><a href=/>Go home</a></p>",
-            e(message)
-        ),
+        &format!("<h1>Something went wrong</h1><p>{}</p><p><a href=/>Go home</a></p>", e(message)),
     )
 }
 
@@ -613,9 +527,6 @@ mod tests {
 
     #[test]
     fn markup_is_escaped() {
-        assert_eq!(
-            e("<a href='x'>&\""),
-            "&lt;a href=&#39;x&#39;&gt;&amp;&quot;"
-        );
+        assert_eq!(e("<a href='x'>&\""), "&lt;a href=&#39;x&#39;&gt;&amp;&quot;");
     }
 }

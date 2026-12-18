@@ -16,13 +16,8 @@ impl Tailnet {
         super::app::private_dir(dir)?;
         let read = |name: &str| -> io::Result<String> {
             let file = dir.join(name);
-            if !file.symlink_metadata()?.is_file() {
-                return Err(io::Error::other("expected regular file"));
-            }
-            read_source(
-                file.to_str()
-                    .ok_or_else(|| io::Error::other("invalid path"))?,
-            )
+            fail_if!(!file.symlink_metadata()?.is_file(), io::Error::other("expected regular file"));
+            read_source(file.to_str().ok_or_else(|| io::Error::other("invalid path"))?)
         };
         let config = lisp_rs::Value::from_json(&read("tailnet.json")?)?;
         let config = config.as_object().ok_or("expected tailnet settings")?;
@@ -36,16 +31,10 @@ impl Tailnet {
         };
         let host = field("host")?;
         let authority = host.parse::<hyper::http::uri::Authority>()?;
-        if !authority.host().ends_with(".ts.net") || host.contains('@') {
-            return Err("expected Tailscale DNS authority".into());
-        }
+        fail_if!(!authority.host().ends_with(".ts.net") || host.contains('@'), "expected Tailscale DNS authority");
         let login = field("login")?;
         let mut templates = BTreeMap::new();
-        for value in config
-            .get("templates")
-            .and_then(|v| v.as_list())
-            .ok_or("expected templates")?
-        {
+        for value in config.get("templates").and_then(|v| v.as_list()).ok_or("expected templates")? {
             let id = value.as_str().ok_or("expected template name")?;
             if id.is_empty()
                 || id.len() > 32
@@ -56,20 +45,13 @@ impl Tailnet {
             }
             templates.insert(id.to_string(), read(&format!("{id}.lisp"))?);
         }
-        Ok(Self {
-            host,
-            login,
-            templates,
-        })
+        Ok(Self { host, login, templates })
     }
 
     pub fn authorize(&self, headers: &HeaderMap, method: &str, path: &str) -> bool {
         let matches = |key: &str, expected: &str| {
             let mut values = headers.get_all(key).iter();
-            values
-                .next()
-                .is_some_and(|v| v.as_bytes() == expected.as_bytes())
-                && values.next().is_none()
+            values.next().is_some_and(|v| v.as_bytes() == expected.as_bytes()) && values.next().is_none()
         };
         matches("host", &self.host)
             && matches("tailscale-user-login", &self.login)
@@ -77,10 +59,7 @@ impl Tailnet {
             && (method == "GET"
                 || (method == "POST"
                     && matches("origin", &format!("https://{}", self.host))
-                    && (path == "/edit"
-                        || self
-                            .templates
-                            .contains_key(path.strip_prefix("/_image/").unwrap_or("")))))
+                    && (path == "/edit" || self.templates.contains_key(path.strip_prefix("/_image/").unwrap_or("")))))
     }
 
     pub fn publication(&self, path: &str, expected: &str) -> Option<String> {

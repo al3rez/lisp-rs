@@ -7,7 +7,7 @@ use std::collections::BTreeSet;
 #[derive(Default)]
 pub(super) struct Saved(BTreeSet<i64>);
 impl Saved {
-    pub fn read(raw: Option<&String>) -> Self {
+    pub fn read(raw: Option<&str>) -> Self {
         Self(
             raw.into_iter()
                 .flat_map(|s| s.split('.'))
@@ -19,10 +19,7 @@ impl Saved {
     }
 
     pub fn mark(&self, p: &mut Json) {
-        p["saved"] = self
-            .0
-            .contains(&p["id"].as_i64().unwrap_or_default())
-            .into();
+        p["saved"] = self.0.contains(&p["id"].as_i64().unwrap_or_default()).into();
     }
 
     pub fn update(&mut self, id: i64, save: bool) -> Option<String> {
@@ -34,13 +31,7 @@ impl Saved {
         } else {
             self.0.remove(&id);
         }
-        Some(
-            self.0
-                .iter()
-                .map(i64::to_string)
-                .collect::<Vec<_>>()
-                .join("."),
-        )
+        Some(self.0.iter().map(i64::to_string).collect::<Vec<_>>().join("."))
     }
 }
 
@@ -83,11 +74,7 @@ impl Browse {
                 _ => "",
             },
             saved: req.query("view") == "saved",
-            page: req
-                .query("page")
-                .parse::<usize>()
-                .unwrap_or(1)
-                .clamp(1, 200),
+            page: req.query("page").parse::<usize>().unwrap_or(1).clamp(1, 200),
             studio,
         }
     }
@@ -112,11 +99,7 @@ impl Browse {
         if self.page == 1 && q.is_empty() {
             return String::new();
         }
-        format!(
-            "?{q}{}page={}",
-            if q.is_empty() { "" } else { "&" },
-            self.page
-        )
+        format!("?{q}{}page={}", if q.is_empty() { "" } else { "&" }, self.page)
     }
 
     pub fn data(&self, mut products: Vec<Json>, saved: &Saved) -> Json {
@@ -134,11 +117,9 @@ impl Browse {
             };
             matches
                 && (term.is_empty()
-                    || ["title", "description"].iter().any(|key| {
-                        p[*key]
-                            .as_str()
-                            .is_some_and(|s| s.to_lowercase().contains(&term))
-                    }))
+                    || ["title", "description"]
+                        .iter()
+                        .any(|key| p[*key].as_str().is_some_and(|s| s.to_lowercase().contains(&term))))
         });
         let price = |p: &Json| p["price_from"].as_i64().unwrap_or(0);
         match self.order {
@@ -154,21 +135,13 @@ impl Browse {
         };
         let mut groups = vec![link("All", "", self.order)];
         if self.studio {
-            for (label, key) in [
-                ("Tableware", "tableware"),
-                ("Home décor", "decor"),
-                ("Linens", "linens"),
-            ] {
+            for (label, key) in [("Tableware", "tableware"), ("Home décor", "decor"), ("Linens", "linens")] {
                 groups.push(link(label, key, self.order));
             }
         }
         groups.push(link("In stock", "available", self.order));
-        let sorts = [
-            ("Featured", ""),
-            ("Newest", "new"),
-            ("Price: low to high", "low"),
-            ("Price: high to low", "high"),
-        ];
+        let sorts =
+            [("Featured", ""), ("Newest", "new"), ("Price: low to high", "low"), ("Price: high to low", "high")];
         let q = self.query(self.group, self.order);
         json!({"page":self.page,"query":self.term,"group":self.group,"saved":self.saved,
             "filtered":!q.is_empty()||self.page>1,"suffix":self.suffix(),

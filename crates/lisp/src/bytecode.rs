@@ -46,9 +46,6 @@ pub struct Closure {
 impl Closure {
     pub fn closed(code: Rc<Code>) -> Rc<Self> {
         debug_assert!(code.captures.is_empty());
-        Rc::new(Self {
-            code,
-            captures: Vec::new(),
-        })
+        Rc::new(Self { code, captures: Vec::new() })
     }
 }

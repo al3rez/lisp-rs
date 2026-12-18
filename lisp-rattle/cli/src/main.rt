@@ -6,6 +6,7 @@ mod digest;
 mod durable;
 mod live;
 mod metrics;
+mod owner;
 mod renderer;
 mod session;
 

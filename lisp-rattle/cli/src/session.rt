@@ -132,7 +132,7 @@ pub fn listen(seed: &str, directory: &str) -> Fallible<()> {
     let mut session = open(seed, Some(directory))?;
     let mut completed = 0u64;
     let mut rejected = 0u64;
-    crate::control::listen(|line| {
+    crate::owner::listen(|line| {
         if line.trim_end() == "LISP/1 METRICS" {
             return Ok(format!(
                 "lisp_release_version {}\nlisp_owner_commands_total {completed}\nlisp_owner_errors_total {rejected}",

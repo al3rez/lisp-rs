@@ -597,7 +597,10 @@ The macOS portable preview passed 58 compiled tests and the Python fixtures.
 The compiler checks do not establish the correctness of the filesystem,
 digest or socket protocol. The Rust host gate at `e846a02` passed 42 minimal,
 97 debug and 97 release tests, dependency audit and 16,000 HTTP requests
-with 800 publications. Later CLI changes leave the Cargo code unchanged.
+with 800 publications. That gate predated a change in the shared socket
+client. A subsequent Cargo rebuild found a CLI-only import in that change.
+The standalone listener has since moved to its own CLI module. Do not use
+the host gate at `e846a02` as evidence for building the host at `078eead`.
 
 - The runner retained an acknowledged edit after SIGKILL. Ten stops with
   varying delays after delivering an edit or publication recovered either

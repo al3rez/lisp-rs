@@ -28,6 +28,22 @@ See [Bazaar recovery instructions](examples/bazaar/README.md#operate) for the
 schema change and the required credential backup. These tests leave the
 deployment and the pinned endurance run unchanged.
 
+## Native worker review
+
+A separate local AI reviewer inspected `ecedfd2` on 2026-12-19. It identified
+two medium-priority gaps and one missing recovery test. The changes in
+`7a35b0f` were tested by the author. A fresh independent review remains open.
+
+| Finding | Change and evidence |
+| --- | --- |
+| A plausible response for the wrong visitor could pass the revision check | Sequence every command and compare the full proposed state and destination against the requested transition. The host discards stale and altered replies and retires the worker. |
+| Rehearsal could select the new worker with the previous host | Pin the two launchers separately. Check their hashes and read the same synthetic cart in both disposable copies. |
+| Killing a worker before dispatch left a gap in recovery coverage | Cut the response after the worker has calculated an order. Reopen SQLite and require one order, one revision increment and an empty cart. |
+
+The worker and host run the same transition source. Agreement detects a
+transport or execution discrepancy. A shared business logic error could
+still pass both checks. The worker remains trusted to generate HTML.
+
 ## What the reviewer receives
 
 Use a clean checkout of the candidate commit or a local `git archive` of

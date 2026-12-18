@@ -339,3 +339,53 @@ program under the toolchain's assumptions. It does not establish business
 correctness, secure deployment or high availability. The trusted Rust host,
 SQLite, Docker, the bootstrap and machine translation remain outside the
 application proof. See [release review](SECURITY-REVIEW.md) for open checks.
+
+## Native Classic shopping
+
+On 2026-12-19 the private mock store switched to `7a35b0f` with
+`classic/2`. The active Lisp release stayed at 6. Use the host and worker
+from the same build. The preceding renderer protocol is incompatible.
+
+| Artifact | SHA-256 |
+| --- | --- |
+| Native Rattle CLI and verdict executable | `7fa71c290a122d8542b0b23314e123a0962ba401f63cb254a0692b1d93144956` |
+| macOS arm64 host | `17bedd8f1fa5c76fa923c8ee4a231d85ec3ef7dc85ba72f14a5e1288283125c7` |
+| Linux x86-64 host | `38feb21b70881e61f9dc185d3801864810ba287108cc4cf2a4df84412049899a` |
+
+The native build passed the proof check, 14 engine tests, five external CLI
+tests and the session suite. The host passed 97 release tests on each OS
+and all eight Linux commerce tests with the native worker. The Mac gate
+also passed 42 minimal tests, lint, dependency audit and the application
+soak with 16,000 HTTP requests and 800 publications. Linux checks included
+TLS, disk exhaustion and a separate process under memory pressure.
+
+On both platforms the [fault test](lisp-rattle/renderer_test.py) rejected a
+stale sequence and a same-revision foreign update. After a truncated reply,
+the reopened database had exactly one Classic order. Each short endurance
+run took 11 synthetic merchant orders through 11 worker terminations and
+five host restarts. Chrome exercised 11 tabs, 34 photos, eight viewport
+widths and two mock payments on a disposable instance. The final build's
+48-hour run started at 05:18 Bangkok time on December 19. It remains pending.
+
+The [upgrade rehearsal](scripts/check-bazaar-upgrade.py) paired the previous
+host with its own launcher and read a synthetic cart before and after the
+candidate restart. The live worker's executable matched the verdict hash.
+Two uncached HTTPS requests advanced the process render count from 55 to 57
+and the Classic count from 48 to 49. Live checks covered all 34 JPEGs, 11
+departments and six Fieldwork products. The nine tables listed above and
+`classic_sessions` matched the pre-switch snapshot in both directions.
+
+The same eight-client benchmark checked matching body hashes. Median
+loopback throughput in requests per second follows.
+
+| Workload | Embedded | Native Linux worker on Mac |
+| --- | ---: | ---: |
+| Classic | 51,356 | 31,470 |
+| Classic with cart | 46,738 | 30,398 |
+| Merchant | 45,172 | 45,327 |
+| Uncached search | 30,138 | 4,213 |
+
+Uncached search remains the largest performance gap. The private deployment
+continues to depend on Docker, the Rust host and local SQLite. The proof
+covers the specified resource accounting contract. Checkout correctness,
+host security and availability still require separate evidence.

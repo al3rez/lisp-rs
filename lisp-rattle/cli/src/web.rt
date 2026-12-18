@@ -89,20 +89,22 @@ pub fn serve(seed: &str, dir: &str) -> Fallible<()> {
                     metrics.queue_full.inc();
                     error(503, "busy")
                 } else {
-                    let handle = || -> Fallible<Response> {
+                    let validate = || -> Fallible<()> {
                         let disk = session.storage()?;
                         disk.guard()?;
                         if request.method != "GET" && disk.web_key(false)? != key {
                             return Err("web key changed".into());
                         }
-                        session.request(request, Ok)
+                        Ok(())
                     };
-                    handle().unwrap_or_else(|e| {
-                        if e.is::<io::Error>() {
-                            metrics.db_errors.inc();
-                        }
-                        error(500, "handler failed")
-                    })
+                    if validate().is_err() {
+                        metrics.db_errors.inc();
+                        error(503, "storage unavailable")
+                    } else {
+                        session
+                            .request(request, Ok)
+                            .unwrap_or_else(|_| error(500, "handler failed"))
+                    }
                 };
                 let _ = reply.send(response);
             }

@@ -28,6 +28,21 @@ card `4242 4242 4242 4242` at checkout. `4000 0000 0000 0002` is declined.
 Reopen an existing instance with `-` in place of the theme file. Keep the
 instance path short, because the Unix control socket path has a length limit.
 
+## Browse the Fieldwork demo
+
+The [private storefront](https://macmini.tailb27ab0.ts.net:9445/s/fieldwork)
+uses the same Lisp theme as the other stores. Search matches active product
+titles and descriptions. Filtering and sorting happen before pagination.
+Explicit price or newest sorting overrides the merchant's featured order.
+Hearts save up to 100 product IDs in a browser-local cookie for 90 days.
+The saved view shows only the current store's active products.
+
+The Fieldwork demo uses two locally served, AI-generated WebP assets.
+The banner, category tabs and six product images are specific to the
+`fieldwork` slug and its sample product handles. Other listings use the
+merchant's chosen artwork. Changing the WebP files requires a binary build.
+The layout and CSS are still published live from [theme.lisp](theme.lisp).
+
 ## Edit a store in the browser
 
 1. Sign in and open **Design**. Edit the name and headline on the storefront.
@@ -155,7 +170,8 @@ Anyone on the tailnet can open a store. To withdraw it, run
   and 390 pixels. It fails on console errors, CSP violations and horizontal
   overflow. For an isolated, empty loopback instance with mock payments,
   set `BAZAAR_TEST_DESIGN=1` to also test private preview, inline editing,
-  publication, a separate shopper session, and restoration of v0. This test
+  publication, a separate shopper session, saved items, search, sorting,
+  category filters and restoration of v0. This test
   writes fixture data and should only be run on disposable stores.
 
 ## Not included yet

@@ -570,6 +570,8 @@ pub fn set_quantity(db: &Connection, token: &str, variant: i64, quantity: i64) -
 }
 
 pub struct Line {
+    pub handle: String,
+    pub art: String,
     pub variant: i64,
     pub title: String,
     pub price: i64,
@@ -580,7 +582,7 @@ pub struct Line {
 pub fn cart_lines(db: &Connection, token: &str, store: i64) -> Result<Vec<Line>> {
     let mut q = db.prepare(
         "SELECT v.id, p.title || CASE WHEN v.name='' THEN '' ELSE ' — ' || v.name END,
-                v.price, c.quantity, v.stock
+                v.price, c.quantity, v.stock,p.handle,p.art
          FROM cart_items c JOIN variants v ON v.id=c.variant JOIN products p ON p.id=v.product
          WHERE c.cart=? AND p.store=? AND p.status='active' ORDER BY p.title, v.position",
     )?;
@@ -591,6 +593,8 @@ pub fn cart_lines(db: &Connection, token: &str, store: i64) -> Result<Vec<Line>>
             price: r.get(2)?,
             quantity: r.get(3)?,
             stock: r.get(4)?,
+            handle: r.get(5)?,
+            art: r.get(6)?,
         })
     })?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)

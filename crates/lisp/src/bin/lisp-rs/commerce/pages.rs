@@ -138,19 +138,28 @@ pub fn landing(stores: &[(String, String)]) -> String {
     for (slug, name) in stores {
         let _ = write!(list, "<li><a href=/s/{}>{}</a></li>", e(slug), e(name));
     }
-    public(
+    let spotlight = if let Some((_, name)) = stores.iter().find(|(slug, _)| slug == "fieldwork") {
+        format!(
+            r#"<section class=spotlight><div><p>Featured store</p><h1>{}</h1>
+            <a class=button href=/s/fieldwork>Shop the collection →</a></div>
+            <img src=/assets/fieldwork.webp width=1774 height=887 alt="Handmade pottery in the studio"></section>"#,
+            e(name)
+        )
+    } else {
+        String::new()
+    };
+    let directory = if list.is_empty() {
+        "<section><h1>Open your first store</h1><p>List products and preview your storefront before publishing.</p><a class=button href=/signup>Open a store</a></section>".to_owned()
+    } else {
+        format!("<section><h2>Stores on Bazaar</h2><ul class=stores>{list}</ul></section>")
+    };
+    document(
         "Bazaar",
         &format!(
-            "<section class=intro><h1>Open an online store in a minute.</h1>\
-             <p>Add products, choose a look, and take payments through Stripe. \
-             Store designs are Lisp code that we improve while your store stays open.</p>\
-             <p><a class=button href=/signup>Open a store</a></p></section>\
-             {}",
-            if list.is_empty() {
-                String::new()
-            } else {
-                format!("<section><h2>Stores on Bazaar</h2><ul class=stores>{list}</ul></section>")
-            }
+            r#"<div class=marketplace>
+        <header class=pub><a class=logo href=/>Bazaar</a><nav>
+        <a href=/login>Log in</a><a class=button href=/signup>Open a store</a></nav></header>
+        <main>{spotlight}{directory}<p class=muted>Demo stores · Test payments only</p></main></div>"#
         ),
     )
 }

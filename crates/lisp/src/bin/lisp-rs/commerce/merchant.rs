@@ -292,11 +292,17 @@ impl Program {
         Ok(text.into())
     }
 
+    pub fn banner(&mut self, store: &Json) -> Result<Json> {
+        let headline = Value::string(store["headline"].as_str().unwrap_or(""));
+        self.component("user/banner", &[headline])
+    }
+
     pub fn catalog(mut program: Option<&mut Program>, store: &Json, data: &mut Json) -> Result<()> {
         const PAGE: usize = 16;
         let Json::Array(products) = data["products"].take() else {
             return Err("expected product list".into());
         };
+        data["count"] = products.len().into();
         let last = products.len().div_ceil(PAGE).max(1);
         let page = data["page"].as_u64().unwrap_or(1).clamp(1, last as u64) as usize;
         if page > 1 {
@@ -317,7 +323,8 @@ impl Program {
         // Classify the complete catalog before slicing so featured products
         // stay first, including when their position in the catalog changes.
         for p in products {
-            if let Some(live) = program.as_deref_mut()
+            if data["sorted"] != true
+                && let Some(live) = program.as_deref_mut()
                 && live.0.accepts("user/featured", 3)
                 && live
                     .0
@@ -340,8 +347,7 @@ impl Program {
             .take(PAGE)
             .collect();
         if let Some(live) = program {
-            let headline = Value::string(store["headline"].as_str().unwrap_or(""));
-            data["banner_html"] = live.component("user/banner", &[headline])?;
+            data["banner_html"] = live.banner(store)?;
             for p in &mut visible {
                 p["caption_html"] = live.component("user/caption", &args(p))?;
             }

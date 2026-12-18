@@ -308,6 +308,7 @@ pub fn page(c: &mut Core, nav: &Nav, r: &Req) -> Result<Resp> {
             "Fix the error above and preview again.".to_owned()
         }
     };
+    draft.store["banner_html"] = data["banner_html"].clone();
     draft.store["controls"] = editor.controls(c, &draft, &preview)?.into();
     let html = c.render_page("home", &draft.store, &data)?;
     Ok(Resp::html(

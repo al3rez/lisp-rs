@@ -43,3 +43,37 @@ tr:last-child td{border-bottom:0}.num{text-align:right;font-variant-numeric:tabu
 @media (max-width:760px){.shell{grid-template-columns:1fr}aside{border-right:0;border-bottom:1px solid var(--line);flex-direction:row;flex-wrap:wrap;align-items:center;padding:12px 16px}
 aside nav{display:flex;flex-wrap:wrap;width:100%}.store-name{display:none}.shell main{padding:20px 16px 48px}.stats{grid-template-columns:repeat(2,minmax(0,1fr))}
 th:nth-child(2),td:nth-child(2){display:none}.variants th:nth-child(2),.variants td:nth-child(2){display:table-cell}}
+
+/* Public shop directory and simulated payment page. */
+.marketplace,.checkout{--brand:#243c30;--brand-ink:white;--soft:#f1ebdf;--ink:#23291f;--line:#dcdad0;--muted:#606158;--panel:#fff;--bg:#fdfcf8;background:var(--bg);color:var(--ink);min-height:100dvh}
+.marketplace .pub,.marketplace main{max-width:1280px;margin:auto;padding:24px 5%}
+.marketplace .logo,.marketplace h1,.marketplace h2,.checkout h1,.checkout h2{font:normal 32px/1.15 'Iowan Old Style',Georgia,serif;letter-spacing:normal;text-wrap:balance}
+.marketplace main{padding-top:0}
+.marketplace .spotlight{display:grid;grid-template-columns:40% 60%;background:var(--soft);align-items:center;overflow:hidden;border-radius:10px;margin-bottom:40px}
+.spotlight div{padding:8% 11%}
+.spotlight h1{font-size:clamp(34px,4vw,58px)}
+.spotlight p{font-size:12px;text-transform:uppercase;font-weight:650}
+.spotlight img{width:100%;height:100%;object-fit:cover}
+.marketplace .stores{grid-template-columns:repeat(auto-fit,minmax(min(280px,100%),1fr))}
+.marketplace .stores a{padding:20px;color:var(--ink)}
+.marketplace .stores a:after{content:'↗';float:right}
+.marketplace .stores a:hover{background:var(--soft)}
+.checkout{display:grid;grid-template-columns:1fr 1fr;gap:6%;padding:54px max(5%,calc((100% - 1080px)/2));overflow-wrap:anywhere}
+.checkout section{min-width:0}
+.checkout h2{margin:0 0 24px}
+.checkout .stack{gap:14px}
+.checkout .flash{margin:0 0 28px}
+.checkout input,.checkout select{font-size:16px;font-weight:400;background:white;min-width:0}
+.checkout td.num{display:table-cell;white-space:nowrap}
+.checkout .primary{min-height:50px}
+@media(max-width:760px){
+.marketplace .spotlight,.checkout{grid-template-columns:minmax(0,1fr);gap:0}
+.marketplace .pub{padding-block:16px}
+.marketplace .logo{font-size:25px}
+.marketplace .button{padding:0 12px;font-size:14px}
+.spotlight img{order:-1;height:auto}
+.spotlight div{padding:22px}
+.checkout{padding-block:24px}
+.checkout h1,.checkout h2{font-size:26px}
+.checkout h2{margin:16px 0}
+}

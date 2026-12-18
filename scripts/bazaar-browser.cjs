@@ -100,7 +100,7 @@ async function noOverflow(page, label) {
       const headline = m.getByLabel('Headline', {exact:true});
       assert.equal(await name.inputValue(), store.name);
       await m.click('a:has-text("Preview a summer sale")');
-      assert.match(await m.textContent('.hero'), /Summer sale/);
+      assert.match(await m.textContent('.announcement'), /Summer sale/);
       assert.match(await m.textContent('.workbench'), /15% off/);
       await name.fill('Fieldwork Studio');
       await headline.fill('Porcelain & stoneware');
@@ -116,7 +116,7 @@ async function noOverflow(page, label) {
       await m.fill('input[name=sample]','100');
       await m.click('button:has-text("Test changes")');
       assert.match(await m.textContent('main'), /Featured/);
-      assert.match(await m.textContent('.hero'), /Summer sale/);
+      assert.match(await m.textContent('.announcement'), /Summer sale/);
       assert.match(await m.textContent('.workbench'), /15% off/);
       await visitor.goto(base + '/s/fieldwork');
       assert.doesNotMatch(await visitor.textContent('body'), /Summer sale/);
@@ -128,7 +128,7 @@ async function noOverflow(page, label) {
       await m.click('button:has-text("Publish")');
       await m.waitForURL(/m=published/);
       await visitor.reload();
-      assert.match(await visitor.textContent('main'), /Summer sale/);
+      assert.match(await visitor.textContent('.announcement'), /Summer sale/);
       assert.equal(await visitor.textContent('.brand'),'Fieldwork Studio');
       assert.equal(await visitor.locator('.rows').first().locator('a').count(),1);
       await m.click('summary:has-text("Version history")');
@@ -140,6 +140,51 @@ async function noOverflow(page, label) {
       assert.equal(await visitor.textContent('.brand'),store.name);
       assert.doesNotMatch(await visitor.textContent('body'), /Summer sale/);
       await visitor.close();
+    }
+
+    // Test discovery, filtering and private saved items across page loads.
+    if (process.env.BAZAAR_TEST_DESIGN === '1') {
+      const guest = await browser.newPage({viewport:{width:390,height:844}});
+      watch(guest, 'catalog');
+      await guest.goto(base);
+      await shot(guest, '14-directory-phone');
+      await guest.click('.spotlight a');
+      assert.equal(await guest.locator('img.scene').evaluate(img => img.naturalWidth > 0), true);
+      assert.equal(await guest.locator('.photo').count(), 6);
+      const search = guest.getByRole('searchbox');
+      await search.fill('MUG');
+      await search.press('Enter');
+      await guest.waitForURL(/q=MUG/);
+      assert.equal(await guest.locator('a.card').count(), 1);
+      await guest.click('button[aria-label="Save Speckled Mug"]');
+      await guest.waitForSelector('button[aria-pressed=true]');
+      assert.equal(await search.inputValue(), 'MUG');
+      await guest.click('a[aria-label="Saved items"]');
+      await guest.waitForURL(/view=saved/);
+      assert.equal(await guest.locator('a.card').count(), 1);
+      await guest.reload();
+      assert.match(await guest.textContent('a.card'),/Speckled Mug/);
+      const second=await browser.newPage();
+      await second.goto(guest.url());
+      assert.equal(await second.locator('a.card').count(), 0);
+      await second.close();
+      await guest.click('a.card');
+      await guest.click('button[aria-label="Unsave Speckled Mug"]');
+      await guest.waitForSelector('button[aria-pressed=false]');
+      await guest.click('.brand');
+      await guest.click('a:has-text("Tableware")');
+      await guest.waitForURL(/category=tableware/);
+      assert.equal(await guest.locator('a.card').count(), 3);
+      await guest.click('.sort summary');
+      await guest.click('a:has-text("Price: high to low")');
+      await guest.waitForURL(/sort=high/);
+      assert.deepEqual(await guest.locator('.meta h2').allTextContents(),['Serving Bowl','Tile Coasters','Speckled Mug']);
+      await noOverflow(guest, 'sorted');
+      await search.fill('nothing <b>here</b>');
+      await search.press('Enter');
+      await guest.waitForSelector('.empty');
+      assert.equal(await guest.locator('.toolbar b').count(),0);
+      await guest.close();
     }
 
     // ---- shopper, desktop then phone
@@ -164,6 +209,9 @@ async function noOverflow(page, label) {
       assert.match(await s.textContent('.totals'), /\$80\.00/);
       await noOverflow(s, `${label} cart`);
       await shot(s, `06-cart-${label}`);
+      for (const total of await s.locator('td.num').all()) {
+        assert(await total.evaluate(el => el.scrollWidth <= el.clientWidth), 'price clipped');
+      }
       await s.click('button:has-text("Check out")');
       await s.waitForURL(/\/mock-stripe\/pay\/|checkout\.stripe\.com/);
       if (s.url().includes('/mock-stripe/pay/')) {

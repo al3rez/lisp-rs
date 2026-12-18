@@ -1,4 +1,5 @@
 //! Shopper routes, stock reservations and payment reconciliation.
+use super::catalog::{Browse, Saved};
 use super::{
     Core, Ctx, Json, Req, Resp, Result, cart_key, db, field, merchant, random_token, stripe,
 };
@@ -32,7 +33,7 @@ fn cart_view(
     } = merchant::price(c.programs.get(&c.db, id)?, store, &mut lines)?;
     Ok(json!({
         "lines": lines.iter().map(|l| json!({
-            "variant": l.variant, "title": l.title, "price": l.price,
+            "variant": l.variant, "title": l.title, "handle":l.handle,"art":l.art, "price": l.price,
             "quantity": l.quantity, "line": l.price * l.quantity,
         })).collect::<Vec<_>>(),
         "subtotal": subtotal,
@@ -45,6 +46,8 @@ fn cart_view(
 
 pub(super) async fn storefront(r: Req, slug: String, rest: Vec<String>, ctx: &Arc<Ctx>) -> Resp {
     let cookie = ctx.get_cookie(&r, "bz_cart");
+    let mut saved = Saved::read(r.cookies.get(&ctx.cookie_name("bz_saved")));
+    let browse = Browse::read(&r, &slug);
     let post = r.method == "POST";
     let rest_ref: Vec<&str> = rest.iter().map(String::as_str).collect();
     match (post, rest_ref.as_slice()) {
@@ -54,6 +57,43 @@ pub(super) async fn storefront(r: Req, slug: String, rest: Vec<String>, ctx: &Ar
         (false, ["order", token]) => return order_page(slug, token.to_string(), ctx).await,
         (false, ["cancelled", token]) => return cancelled(slug, token.to_string(), ctx).await,
         _ => {}
+    }
+    if let (true, ["save", handle]) = (post, rest_ref.as_slice()) {
+        let handle = handle.to_string();
+        let save = field(&r.form, "save") == "1";
+        let product = field(&r.form, "return") == "product";
+        let sender = Arc::clone(ctx);
+        return ctx
+            .with("save item", move |c| {
+                let Some(store) = db::store_by_slug(&c.db, &slug)? else {
+                    return Ok(Resp::not_found());
+                };
+                if store["published"] != true {
+                    return Ok(Resp::not_found());
+                }
+                let Some(p) = db::product_by_handle(
+                    &c.db,
+                    store["id"].as_i64().ok_or("store missing")?,
+                    &handle,
+                )?
+                else {
+                    return Ok(Resp::not_found());
+                };
+                let id = p["id"].as_i64().ok_or("missing product")?;
+                let Some(list) = saved.update(id, save) else {
+                    return Ok(Resp::text(
+                        422,
+                        "Remove a saved item before saving more than 100.",
+                    ));
+                };
+                let target = if product {
+                    format!("/s/{slug}/p/{handle}")
+                } else {
+                    format!("/s/{slug}{}#collection", browse.suffix())
+                };
+                Ok(Resp::redirect(target).cookie(sender.set_cookie("bz_saved", &list, 86400 * 90)))
+            })
+            .await;
     }
     // Adding to a cart may need a new cart cookie.
     let (cookie, new_cookie) = match (&cookie, post) {
@@ -86,11 +126,14 @@ pub(super) async fn storefront(r: Req, slug: String, rest: Vec<String>, ctx: &Ar
             match (post, rest.as_slice()) {
                 (false, [] | [""]) => {
                     let products = db::products(&c.db, id, true)?;
-                    page(c, 200, "home", json!({ "products": products, "page":r.query("page").parse::<u64>().unwrap_or(1) }))
+                    page(c, 200, "home", browse.data(products, &saved))
                 }
                 (false, ["theme.css"]) => Ok(Resp::css(c.stylesheet()?)),
                 (false, ["p", handle]) => match db::product_by_handle(&c.db, id, handle)? {
-                    Some(p) => page(c, 200, "product", json!({ "product": p })),
+                    Some(mut p) => {
+                        saved.mark(&mut p);
+                        page(c, 200, "product", json!({ "product": p }))
+                    }
                     None => page(c, 404, "missing", json!({})),
                 },
                 (false, ["cart"]) => {

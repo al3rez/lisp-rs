@@ -1371,3 +1371,91 @@ fn full_catalog_features_before_pagination_and_keeps_products_reachable() {
     drop(app);
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn catalog_discovery_limits_visibility_and_remembers_saved_pieces() {
+    let (dir, port) = setup("discover", &stripe_double());
+    let app = start(&dir, THEME, port);
+    let mut owner = Browser::new(&app.base);
+    let mut shopper = Browser::new(&app.base);
+    let mut other = Browser::new(&app.base);
+    owner.post(
+        "/signup",
+        &[
+            ("name", "Fieldwork"),
+            ("slug", "fieldwork"),
+            ("email", "potter@example.org"),
+            ("password", "local test account 123"),
+        ],
+    );
+    let csrf = owner.get("/admin").csrf();
+    for (title, price, stock, state) in [
+        ("Speckled Mug", "18", "2", "active"),
+        ("Bud Vase", "32", "0", "active"),
+        ("Serving Bowl", "64", "2", "active"),
+        ("Test Draft", "2", "2", "draft"),
+    ] {
+        let response = owner.post(
+            "/admin/products/new",
+            &[
+                ("csrf", &csrf),
+                ("title", title),
+                ("art", "sun"),
+                ("description", "Fired in small batches"),
+                ("status", state),
+                ("vid", ""),
+                ("vname", ""),
+                ("vprice", price),
+                ("vstock", stock),
+            ],
+        );
+        assert_eq!(response.status, 303);
+    }
+    let get = |s: &mut Browser, q: &str| s.get(&format!("/s/fieldwork?{q}")).body;
+    let home = get(&mut shopper, "");
+    assert!(home.contains("3 items") && home.contains("/assets/fieldwork.webp"));
+    let all = get(&mut shopper, "q=FIRED&sort=low");
+    assert!(all.find("/p/speckled-mug").unwrap() < all.find("/p/bud-vase").unwrap());
+    assert!(all.find("/p/bud-vase").unwrap() < all.find("/p/serving-bowl").unwrap());
+    assert!(!all.contains("/p/test-draft"));
+    let ware = get(&mut shopper, "category=tableware&sort=high");
+    assert!(ware.find("/p/speckled-mug").unwrap() > ware.find("/p/serving-bowl").unwrap());
+    assert!(!ware.contains("/p/bud-vase"));
+    assert!(!get(&mut shopper, "category=available").contains("/p/bud-vase"));
+    let invalid = get(&mut shopper, "q=%22%3E%3Cscript%3E");
+    assert!(
+        invalid.contains("No matches")
+            && invalid.contains("&lt;script&gt;")
+            && !invalid.contains("<script>")
+    );
+    let save = "/s/fieldwork/save/speckled-mug?q=mug&sort=low";
+    assert_eq!(
+        shopper
+            .send("POST", save, "save=1", Some("https://elsewhere.invalid"))
+            .status,
+        403
+    );
+    assert_eq!(
+        shopper
+            .post("/s/fieldwork/save/test-draft", &[("save", "1")])
+            .status,
+        404
+    );
+    let stored = shopper.post(save, &[("save", "1")]);
+    assert_eq!(
+        stored.location(),
+        "/s/fieldwork?q=mug&sort=low&page=1#collection"
+    );
+    assert!(stored.header("set-cookie").unwrap().contains("HttpOnly"));
+    assert!(get(&mut shopper, "view=saved").contains("/p/speckled-mug"));
+    assert!(!get(&mut other, "view=saved").contains("/p/speckled-mug"));
+    assert_eq!(
+        shopper
+            .post(save, &[("save", "0"), ("return", "product")])
+            .location(),
+        "/s/fieldwork/p/speckled-mug"
+    );
+    assert!(!get(&mut shopper, "view=saved").contains("/p/speckled-mug"));
+    drop(app);
+    fs::remove_dir_all(dir).unwrap();
+}

@@ -457,7 +457,7 @@ fn checkout_page(s: &Json, form: &[(String, String)], message: Option<&str>, ope
              <label>Postal code<input name=postal required maxlength=16 autocomplete=postal-code value=\"{}\"></label>\
              <label>Country<select name=country>{countries}</select></label>\
              <label>Card number<span class=hint>Test card 4242 4242 4242 4242 succeeds. \
-             4000 0000 0000 0002 is declined. Any expiry and CVC.</span>\
+             4000 0000 0000 0002 is declined. Use test numbers only.</span>\
              <input name=card required inputmode=numeric autocomplete=off placeholder=\"4242 4242 4242 4242\"></label>\
              <button class=primary>Pay {}</button></form>\
              <p><a href=\"{back}\">← Back to the store</a></p>",
@@ -475,11 +475,11 @@ fn checkout_page(s: &Json, form: &[(String, String)], message: Option<&str>, ope
         "<!doctype html><html lang=en><meta charset=utf-8>\
          <meta name=viewport content=\"width=device-width,initial-scale=1\">\
          <title>Test checkout</title><link rel=stylesheet href=/assets/admin.css><body>\
-         <main class=narrow><p class=flash><strong>Test checkout.</strong> This is a payment simulator. \
+         <main class=checkout><section><p class=flash><strong>Test checkout.</strong> This is a payment simulator. \
          No real card is charged and card numbers are not stored.</p>\
          <h1>{}</h1><table><tbody>{items}<tr><td>Shipping</td><td class=num>{}</td></tr>\
          <tr><td><strong>Total</strong></td><td class=num><strong>{}</strong></td></tr></tbody></table>\
-         {alert}{body}</main></body></html>",
+         </section><section><h2>Checkout</h2>{alert}{body}</section></main></body></html>",
         e(s["description"].as_str().unwrap_or("Checkout")),
         if shipping == 0 {
             "Free".into()

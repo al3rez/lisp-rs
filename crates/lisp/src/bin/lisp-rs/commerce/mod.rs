@@ -7,6 +7,7 @@
 //! webhook whose signature verifies.
 mod accounts;
 mod admin;
+mod catalog;
 mod db;
 mod design;
 mod merchant;
@@ -259,7 +260,7 @@ impl Core {
         };
         store["cart_count"] = count.into();
         store["release"] = self.release.version.into();
-        if view == "home"
+        if matches!(view, "home" | "product" | "cart")
             && self
                 .release
                 .image
@@ -270,7 +271,14 @@ impl Core {
             let program = self
                 .programs
                 .get(&self.db, store["id"].as_i64().ok_or("missing store")?)?;
-            merchant::Program::catalog(program, &store, &mut data)?;
+            if view == "home" {
+                merchant::Program::catalog(program, &store, &mut data)?;
+                store["query"] = data["query"].clone();
+                store["saved"] = data["saved"].clone();
+            } else if let Some(live) = program {
+                data["banner_html"] = live.banner(&store)?;
+            }
+            store["banner_html"] = data["banner_html"].clone();
         }
         self.render_page(view, &store, &data)
     }
@@ -547,7 +555,7 @@ impl Req {
 pub struct Resp {
     status: u16,
     mime: &'static str,
-    body: String,
+    body: Bytes,
     location: Option<String>,
     cookies: Vec<String>,
     cache: bool,
@@ -558,7 +566,7 @@ impl Resp {
         Self {
             status,
             mime: "text/html; charset=utf-8",
-            body,
+            body: body.into(),
             location: None,
             cookies: vec![],
             cache: false,
@@ -574,6 +582,14 @@ impl Resp {
         Self {
             mime: "application/json",
             ..Self::html(status, value.to_string())
+        }
+    }
+    fn webp(bytes: &'static [u8]) -> Self {
+        Self {
+            mime: "image/webp",
+            body: Bytes::from_static(bytes),
+            cache: true,
+            ..Self::html(200, String::new())
         }
     }
     fn css(body: String) -> Self {
@@ -630,7 +646,7 @@ impl Resp {
             builder = builder.header("set-cookie", c);
         }
         builder
-            .body(Full::new(Bytes::from(self.body)))
+            .body(Full::new(self.body))
             .unwrap_or_else(|_| Response::new(Full::new(Bytes::from_static(b"error"))))
     }
 }
@@ -783,6 +799,12 @@ async fn route(r: Req, ctx: &Arc<Ctx>) -> Resp {
         }
         (false, ["healthz"]) => Resp::text(200, "ok"),
         (false, ["favicon.ico"]) => Resp::text(204, ""),
+        (false, ["assets", "fieldwork.webp"]) => Resp::webp(include_bytes!(
+            "../../../../../../examples/bazaar/assets/fieldwork.webp"
+        )),
+        (false, ["assets", "wares.webp"]) => Resp::webp(include_bytes!(
+            "../../../../../../examples/bazaar/assets/wares.webp"
+        )),
         (false, ["assets", "admin.css"]) => Resp::css(ADMIN_CSS.into()),
         (false, ["signup"]) => Resp::html(200, pages::signup(None, &[])),
         (true, ["signup"]) => accounts::signup(r, ctx).await,

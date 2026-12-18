@@ -179,12 +179,17 @@ pub fn login(error: Option<&str>, email: &str) -> String {
 
 fn status_badge(order: &Json) -> String {
     let status = s(order, "status");
-    let label = match (status, s(order, "fulfillment")) {
-        ("paid", "fulfilled") => "Fulfilled",
-        ("paid", _) => "Paid · to ship",
-        ("pending", _) => "Awaiting payment",
-        ("refunded", _) => "Refunded",
-        _ => "Expired",
+    let label = match s(order, "refund_state") {
+        "pending" => "Refund pending",
+        "partial" => "Partially refunded",
+        "failed" => "Refund failed",
+        _ => match (status, s(order, "fulfillment")) {
+            ("paid", "fulfilled") => "Fulfilled",
+            ("paid", _) => "Paid · to ship",
+            ("pending", _) => "Awaiting payment",
+            ("refunded", _) => "Refunded",
+            _ => "Expired",
+        },
     };
     format!("<span class=\"badge {}\">{label}</span>", e(status))
 }
@@ -415,9 +420,12 @@ pub fn order_detail(nav: &Nav, flash: Option<&str>, o: &Json) -> String {
     }
     let csrf = e(nav.csrf);
     let id = n(o, "id");
-    let actions = match (s(o, "status"), s(o, "fulfillment")) {
-        ("paid", "unfulfilled") => format!(
-            "<form method=post action=/admin/orders/{id}/fulfil class=inline>\
+    let actions = if matches!(s(o, "refund_state"), "partial" | "pending") {
+        format!("<p>Confirmed refunds: {}</p>", money(n(o, "refunded_amount")))
+    } else {
+        match (s(o, "status"), s(o, "fulfillment")) {
+            ("paid", "unfulfilled") => format!(
+                "<form method=post action=/admin/orders/{id}/fulfil class=inline>\
              <input type=hidden name=csrf value={csrf}>\
              <label>Tracking number<span class=hint>Optional</span><input name=tracking maxlength=60></label>\
              <button class=primary>Mark as shipped</button></form>\
@@ -426,17 +434,18 @@ pub fn order_detail(nav: &Nav, flash: Option<&str>, o: &Json) -> String {
              <label class=check><input type=checkbox name=confirm value=1 required> \
              Return the full amount to the customer's card</label>\
              <button class=danger>Refund {} in full</button></form>",
-            money(n(o, "total"))
-        ),
-        ("paid", _) => format!(
-            "<form method=post action=/admin/orders/{id}/refund class=inline>\
+                money(n(o, "total"))
+            ),
+            ("paid", _) => format!(
+                "<form method=post action=/admin/orders/{id}/refund class=inline>\
              <input type=hidden name=csrf value={csrf}>\
              <label class=check><input type=checkbox name=confirm value=1 required> \
              Return the full amount to the customer's card</label>\
              <button class=danger>Refund {} in full</button></form>",
-            money(n(o, "total"))
-        ),
-        _ => String::new(),
+                money(n(o, "total"))
+            ),
+            _ => String::new(),
+        }
     };
     let customer = if s(o, "email").is_empty() {
         String::new()

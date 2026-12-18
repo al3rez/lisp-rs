@@ -15,14 +15,19 @@ use super::{
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value as Json, json};
 use std::{
-    fs,
-    os::unix::fs::PermissionsExt,
     path::Path,
     sync::{Arc, Mutex},
     time::Duration,
 };
 
+enum Change<'a> {
+    Read,
+    Expire,
+    Pay(&'a Json),
+}
+
 pub struct Mock {
+    file: super::files::Database,
     db: Mutex<Connection>,
     key: String,
     webhook: String,
@@ -31,26 +36,98 @@ pub struct Mock {
     client: reqwest::Client,
 }
 
+pub(super) fn validate(db: &Connection) -> Result<()> {
+    fail_if!(
+        db.prepare(
+            "SELECT 1 FROM orders o LEFT JOIN mock_sessions s ON s.id=o.session
+        WHERE o.session GLOB 'cs_test_mock_*' AND (s.id IS NULL OR
+        json_extract(s.body,'$.metadata.order') IS NOT o.token OR
+        json_extract(s.body,'$.id') IS NOT o.session OR
+        json_extract(s.body,'$.amount_total') IS NOT o.total OR
+        json_extract(s.body,'$.payment_intent') IS NOT s.intent OR
+        (o.status IN ('paid','refunded') AND (o.payment_intent IS NULL OR
+            s.intent IS NOT o.payment_intent OR json_extract(s.body,'$.status') IS NOT 'complete')) OR
+        (o.status='expired' AND json_extract(s.body,'$.status') IS NOT 'expired') OR
+        (o.status='refunded' AND NOT EXISTS (SELECT 1 FROM mock_refunds WHERE intent=o.payment_intent)))"
+        )?
+        .exists([])?,
+        "mock checkout history does not match orders"
+    );
+    Ok(())
+}
+
 impl Mock {
-    pub fn open(dir: &Path, port: u16, public: &str) -> Result<Arc<Self>> {
+    fn lock(&self) -> Result<std::sync::MutexGuard<'_, Connection>> {
+        let db = self.db.lock().map_err(|_| "mock lock poisoned")?;
+        self.file.check()?;
+        Ok(db)
+    }
+
+    pub fn open(dir: &Path, port: u16, public: &str, file: super::files::Database) -> Result<Arc<Self>> {
         fail_if!(port == 0, "mock payments need a fixed port");
-        let path = dir.join("mock-stripe.sqlite3");
-        let db = Connection::open(&path)?;
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
-        db.execute_batch(
-            "PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;
-             CREATE TABLE IF NOT EXISTS sessions(
-                id TEXT PRIMARY KEY, idem TEXT UNIQUE, intent TEXT UNIQUE, body TEXT NOT NULL);
-             CREATE TABLE IF NOT EXISTS refunds(
-                id TEXT PRIMARY KEY, idem TEXT UNIQUE, intent TEXT NOT NULL UNIQUE);",
-        )?;
+        let mut db = file.connect()?;
+        super::storage::enable_wal(&db)?;
+        let configured: Option<String> =
+            db.query_row("SELECT binding FROM mock_config WHERE id=1", [], |r| r.get(0)).optional()?;
+        let legacy = if configured.is_none() { super::files::legacy(dir)? } else { None };
+        let known = db
+            .prepare(
+                "SELECT 1 FROM orders WHERE session GLOB 'cs_test_mock_*'
+            UNION ALL SELECT 1 FROM mock_sessions UNION ALL SELECT 1 FROM mock_refunds",
+            )?
+            .exists([])?;
+        fail_if!(configured.is_none() && legacy.is_none() && known, "missing legacy mock processor data");
+        if configured.is_some() || legacy.is_some() {
+            fail_if!(
+                !dir.join("mock-stripe.key").is_file() || !dir.join("mock-webhook.secret").is_file(),
+                "restore mock credentials before reopening the store"
+            );
+        }
+        let key = crate::app::token(dir, "mock-stripe.key", "sk_test_mock_")?;
+        let webhook = crate::app::token(dir, "mock-webhook.secret", "whsec_mock_")?;
+        let binding = super::sha256(&format!("{key}\n{webhook}\n{public}"));
+        if let Some(saved) = configured {
+            fail_if!(!super::same(&saved, &binding), "mock origin or credentials changed");
+            validate(&db)?;
+        } else {
+            // Copy the legacy simulator once. A crash leaves both tables and the
+            // completion marker uncommitted. Never re-import over a restored snapshot.
+            let tx = db.transaction()?;
+            if let Some(old) = legacy {
+                for (select, insert) in [
+                    (
+                        "SELECT id,idem,intent,body FROM sessions",
+                        "INSERT INTO mock_sessions(id,idem,intent,body) VALUES(?,?,?,?)",
+                    ),
+                    ("SELECT id,idem,intent FROM refunds", "INSERT INTO mock_refunds(id,idem,intent) VALUES(?,?,?)"),
+                ] {
+                    let mut source = old.prepare(select)?;
+                    let mut dest = tx.prepare(insert)?;
+                    let mut rows = source.query([])?;
+                    while let Some(row) = rows.next()? {
+                        let values = (0..row.as_ref().column_count())
+                            .map(|i| row.get_ref(i))
+                            .collect::<rusqlite::Result<Vec<_>>>()?;
+                        dest.execute(rusqlite::params_from_iter(values))?;
+                    }
+                }
+            }
+            tx.execute("INSERT INTO mock_config VALUES(1,?)", [binding])?;
+            validate(&tx)?;
+            tx.commit()?;
+        }
         Ok(Arc::new(Self {
             db: Mutex::new(db),
-            key: crate::app::token(dir, "mock-stripe.key", "sk_test_mock_")?,
-            webhook: crate::app::token(dir, "mock-webhook.secret", "whsec_mock_")?,
+            file,
+            key,
+            webhook,
             hook_url: format!("http://127.0.0.1:{port}/webhooks/stripe"),
             public: public.into(),
-            client: reqwest::Client::builder().timeout(Duration::from_secs(10)).build()?,
+            client: reqwest::Client::builder()
+                .no_proxy()
+                .redirect(reqwest::redirect::Policy::none())
+                .timeout(Duration::from_secs(10))
+                .build()?,
         }))
     }
 
@@ -69,30 +146,42 @@ impl Mock {
 
     fn load(db: &Connection, id: &str) -> Result<Option<Json>> {
         let body: Option<String> =
-            db.query_row("SELECT body FROM sessions WHERE id=?", [id], |r| r.get(0)).optional()?;
+            db.query_row("SELECT body FROM mock_sessions WHERE id=?", [id], |r| r.get(0)).optional()?;
         Ok(body.map(|b| serde_json::from_str(&b)).transpose()?)
     }
 
     fn save(db: &Connection, s: &Json) -> Result<()> {
-        db.execute(
-            "UPDATE sessions SET body=?, intent=? WHERE id=?",
+        let changed = db.execute(
+            "UPDATE mock_sessions SET body=?, intent=? WHERE id=?",
             params![s.to_string(), s["payment_intent"].as_str(), s["id"].as_str()],
         )?;
+        fail_if!(changed != 1, "missing mock session");
         Ok(())
     }
 
-    /// Load a session, expiring it first if its deadline passed.
-    fn current(&self, id: &str, events: &mut Vec<(String, Json)>) -> Result<Option<Json>> {
-        let db = self.db.lock().map_err(|_| "mock lock poisoned")?;
-        let Some(mut s) = Self::load(&db, id)? else {
-            return Ok(None);
-        };
-        if s["status"] == "open" && now() > s["expires_at"].as_i64().unwrap_or(0) {
-            s["status"] = "expired".into();
-            Self::save(&db, &s)?;
-            events.push(("checkout.session.expired".into(), s.clone()));
+    // Load, verify deadline and commit a single terminal transition while
+    // holding one lock. Only its winner emits an event.
+    fn change(&self, id: &str, change: Change<'_>, events: &mut Vec<(String, Json)>) -> Result<Option<(Json, bool)>> {
+        let db = self.lock()?;
+        let Some(mut session) = Self::load(&db, id)? else { return Ok(None) };
+        if session["status"] != "open" {
+            return Ok(Some((session, false)));
         }
-        Ok(Some(s))
+        let expired = now() >= session["expires_at"].as_i64().unwrap_or(0);
+        let (event, won) = match change {
+            Change::Read if !expired => return Ok(Some((session, false))),
+            Change::Pay(paid) if !expired => {
+                session = paid.clone();
+                ("checkout.session.completed", true)
+            }
+            _ => {
+                session["status"] = "expired".into();
+                ("checkout.session.expired", matches!(change, Change::Expire) && !expired)
+            }
+        };
+        Self::save(&db, &session)?;
+        events.push((event.into(), session.clone()));
+        Ok(Some((session, won)))
     }
 
     fn emit(self: &Arc<Self>, events: Vec<(String, Json)>) {
@@ -148,10 +237,10 @@ impl Mock {
         let idem = r.header("idempotency-key").map(String::from);
         Ok(match (r.method.as_str(), rest) {
             ("POST", ["v1", "checkout", "sessions"]) => {
-                let db = self.db.lock().map_err(|_| "mock lock poisoned")?;
+                let db = self.lock()?;
                 if let Some(key) = &idem {
                     let existing: Option<String> =
-                        db.query_row("SELECT body FROM sessions WHERE idem=?", [key], |r| r.get(0)).optional()?;
+                        db.query_row("SELECT body FROM mock_sessions WHERE idem=?", [key], |r| r.get(0)).optional()?;
                     if let Some(body) = existing {
                         return Ok(Resp::json(200, serde_json::from_str(&body)?));
                     }
@@ -201,36 +290,51 @@ impl Mock {
                     "payment_intent": null, "customer_details": null,
                 });
                 db.execute(
-                    "INSERT INTO sessions(id, idem, body) VALUES(?,?,?)",
+                    "INSERT INTO mock_sessions(id, idem, body) VALUES(?,?,?)",
                     params![id, idem, session.to_string()],
                 )?;
                 Resp::json(200, session)
             }
-            ("GET", ["v1", "checkout", "sessions", id]) => match self.current(id, events)? {
-                Some(s) => Resp::json(200, s),
+            ("GET", ["v1", "checkout", "sessions", id]) => match self.change(id, Change::Read, events)? {
+                Some((s, _)) => Resp::json(200, s),
                 None => error(404, "No such checkout.session"),
             },
             ("POST", ["v1", "checkout", "sessions", id, "expire"]) => {
-                let Some(mut s) = self.current(id, events)? else {
+                let Some((s, won)) = self.change(id, Change::Expire, events)? else {
                     return Ok(error(404, "No such checkout.session"));
                 };
-                if s["status"] != "open" {
-                    return Ok(error(400, "Only Checkout Sessions with a status of open can be expired"));
+                if !won {
+                    return Ok(error(400, "Only open sessions can be expired"));
                 }
-                s["status"] = "expired".into();
-                Self::save(&*self.db.lock().map_err(|_| "mock lock poisoned")?, &s)?;
-                events.push(("checkout.session.expired".into(), s.clone()));
                 Resp::json(200, s)
+            }
+            ("GET", ["v1", "refunds"]) => {
+                let db = self.lock()?;
+                let intent = r.query("payment_intent");
+                let row: Option<(String, String)> = db
+                    .query_row(
+                        "SELECT r.id,s.body FROM mock_refunds r JOIN mock_sessions s USING(intent) WHERE r.intent=?",
+                        [intent],
+                        |row| row.try_into(),
+                    )
+                    .optional()?;
+                let mut data = vec![];
+                if let Some((id, body)) = row {
+                    let session: Json = serde_json::from_str(&body)?;
+                    data.push(json!({"id":id,"status":"succeeded","payment_intent":intent,
+                        "currency":"usd","amount":session["amount_total"]}));
+                }
+                Resp::json(200, json!({"data":data,"has_more":false}))
             }
             ("POST", ["v1", "refunds"]) => {
                 let intent = get("payment_intent");
-                let db = self.db.lock().map_err(|_| "mock lock poisoned")?;
+                let db = self.lock()?;
                 let existing: Option<String> =
-                    db.query_row("SELECT id FROM refunds WHERE intent=?", [&intent], |r| r.get(0)).optional()?;
+                    db.query_row("SELECT id FROM mock_refunds WHERE intent=?", [&intent], |r| r.get(0)).optional()?;
                 if let Some(id) = existing {
                     // Same key: replay. Different key: Stripe refuses a second full refund.
                     let same_key: bool =
-                        db.prepare("SELECT 1 FROM refunds WHERE id=? AND idem IS ?")?.exists(params![id, idem])?;
+                        db.prepare("SELECT 1 FROM mock_refunds WHERE id=? AND idem IS ?")?.exists(params![id, idem])?;
                     return Ok(if same_key {
                         Resp::json(
                             200,
@@ -240,12 +344,12 @@ impl Mock {
                         error(400, "Charge has already been refunded")
                     });
                 }
-                let paid = db.prepare("SELECT 1 FROM sessions WHERE intent=?")?.exists([&intent])?;
+                let paid = db.prepare("SELECT 1 FROM mock_sessions WHERE intent=?")?.exists([&intent])?;
                 if !paid {
                     return Ok(error(404, "No such payment_intent"));
                 }
                 let id = format!("re_mock_{}", &random_token()?[..24]);
-                db.execute("INSERT INTO refunds VALUES(?,?,?)", params![id, idem, intent])?;
+                db.execute("INSERT INTO mock_refunds VALUES(?,?,?)", params![id, idem, intent])?;
                 events.push((
                     "charge.refunded".into(),
                     json!({"object": "charge", "payment_intent": intent, "refunded": true}),
@@ -269,7 +373,7 @@ impl Mock {
         if !super::stripe::valid_id(id, "cs_test_mock_") {
             return Ok(Resp::not_found());
         }
-        let Some(s) = self.current(id, events)? else {
+        let Some((s, _)) = self.change(id, Change::Read, events)? else {
             return Ok(Resp::not_found());
         };
         if s["status"] != "open" {
@@ -318,15 +422,9 @@ impl Mock {
         paid["collected_information"] = json!({"shipping_details": {"name": name, "address": {
             "line1": line1, "city": city, "postal_code": postal, "country": country,
             "line2": null, "state": null}}});
-        {
-            let db = self.db.lock().map_err(|_| "mock lock poisoned")?;
-            // Re-check under the lock so a racing expiry cannot be overwritten.
-            match Self::load(&db, id)? {
-                Some(fresh) if fresh["status"] == "open" => Self::save(&db, &paid)?,
-                _ => return fail("This checkout is no longer open."),
-            }
+        if !matches!(self.change(id, Change::Pay(&paid), events)?, Some((_, true))) {
+            return fail("This checkout is no longer open.");
         }
-        events.push(("checkout.session.completed".into(), paid.clone()));
         let success = paid["success_url"].as_str().unwrap_or("").replace("{CHECKOUT_SESSION_ID}", id);
         if !success.starts_with(&format!("{}/", self.public)) {
             return Ok(Resp::text(400, "invalid return URL"));
@@ -404,4 +502,120 @@ fn checkout_page(s: &Json, form: &[(String, String)], message: Option<&str>, ope
         if shipping == 0 { "Free".into() } else { money(shipping) },
         money(total)
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::files;
+    use super::*;
+    use std::{fs, sync::Barrier, thread};
+    const SEED: &str = "../../examples/bazaar/theme.lisp";
+    const ORIGIN: &str = "http://127.0.0.1:19099";
+
+    #[test]
+    fn terminal_transitions_have_one_winner_and_survive_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let (file, db) = files::open(&root, SEED).unwrap();
+        let open = || Mock::open(&root, 19099, ORIGIN, file.clone()).unwrap();
+        let mock = open();
+        for (id, deadline) in [("paid", now() + 60), ("expired", now() + 60), ("deadline", now()), ("race", now() + 60)]
+        {
+            let session = json!({"id":id,"status":"open","expires_at":deadline});
+            db.execute("INSERT INTO mock_sessions(id,body) VALUES(?,?)", params![id, session.to_string()]).unwrap();
+            let intent = format!("pi_{id}");
+            let paid = json!({"id":id,"status":"complete","payment_intent":intent});
+            let barrier = Barrier::new(2);
+            let run = |pay: bool| {
+                let mut events = vec![];
+                let first = match id {
+                    "paid" | "deadline" => pay,
+                    "expired" => !pay,
+                    _ => false,
+                };
+                if !first {
+                    barrier.wait();
+                }
+                let change = if pay { Change::Pay(&paid) } else { Change::Expire };
+                mock.change(id, change, &mut events).unwrap();
+                if first {
+                    barrier.wait();
+                }
+                events
+            };
+            let events = thread::scope(|scope| {
+                let a = scope.spawn(|| run(true));
+                let mut events = run(false);
+                events.extend(a.join().unwrap());
+                events
+            });
+            assert_eq!(events.len(), 1);
+            let s = Mock::load(&db, id).unwrap().unwrap();
+            assert_eq!(events[0].1, s);
+            if id != "race" {
+                assert_eq!(s["status"], if id == "paid" { "complete" } else { "expired" });
+            }
+            if s["status"] == "complete" {
+                assert_eq!(s["payment_intent"], intent);
+                assert_eq!(events[0].0, "checkout.session.completed");
+            } else {
+                assert!(s["payment_intent"].is_null());
+                assert_eq!(events[0].0, "checkout.session.expired");
+            }
+        }
+        drop(mock);
+        drop(db);
+        let reopened = open();
+        let db = reopened.lock().unwrap();
+        assert_eq!(Mock::load(&db, "paid").unwrap().unwrap()["payment_intent"], "pi_paid");
+        assert_eq!(Mock::load(&db, "expired").unwrap().unwrap()["status"], "expired");
+    }
+
+    #[test]
+    fn legacy_processor_is_imported_once_and_lost_keys_are_not_regenerated() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = &dir.path().canonicalize().unwrap();
+        let (file, db) = files::open(root, SEED).unwrap();
+        let old = root.join("mock-stripe.sqlite3");
+        tempfile::NamedTempFile::new_in(root).unwrap().persist(&old).unwrap();
+        let legacy = Connection::open(&old).unwrap();
+        legacy
+            .execute_batch(
+                "CREATE TABLE sessions(id TEXT PRIMARY KEY,idem TEXT UNIQUE,intent TEXT UNIQUE,body TEXT NOT NULL);
+            CREATE TABLE refunds(id TEXT PRIMARY KEY,idem TEXT UNIQUE,intent TEXT NOT NULL UNIQUE);
+            INSERT INTO refunds VALUES('re_a','b','pi_a');",
+            )
+            .unwrap();
+        let session = json!({"id":"cs_test_mock_a","payment_intent":"pi_a","status":"complete",
+            "amount_total":100,"metadata":{"order":"token"}});
+        legacy.execute("INSERT INTO sessions VALUES('cs_test_mock_a','a','pi_a',?)", [session.to_string()]).unwrap();
+        drop(legacy);
+        db.execute_batch(
+            "INSERT INTO merchants VALUES(1,'a','x',0);
+            INSERT INTO stores(merchant,slug,name,theme,accent) VALUES(1,'a','a','','');
+            INSERT INTO orders(store,number,token,status,subtotal,shipping,total,created,expires,session,payment_intent)
+            VALUES(1,1,'token','refunded',100,0,100,0,1,'cs_test_mock_a','pi_a');",
+        )
+        .unwrap();
+        let open = || Mock::open(root, 19099, ORIGIN, file.clone());
+        assert!(open().is_err());
+        crate::app::token(root, "mock-stripe.key", "sk_test_mock_").unwrap();
+        crate::app::token(root, "mock-webhook.secret", "whsec_mock_").unwrap();
+        drop(open().unwrap());
+        fs::remove_file(old).unwrap();
+        drop(open().unwrap());
+        assert!(
+            db.prepare("SELECT 1 FROM mock_sessions JOIN mock_refunds USING(intent) WHERE intent='pi_a'")
+                .unwrap()
+                .exists([])
+                .unwrap()
+        );
+        assert!(Mock::open(root, 19099, "https://other.example", file.clone()).is_err());
+        let key = root.join("mock-stripe.key");
+        fs::remove_file(&key).unwrap();
+        assert!(open().is_err());
+        assert!(!key.exists());
+        crate::app::token(root, "mock-stripe.key", "sk_test_mock_").unwrap();
+        assert!(open().is_err());
+    }
 }

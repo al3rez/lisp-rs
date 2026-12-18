@@ -24,6 +24,7 @@ mod catalog;
 mod classic;
 mod db;
 mod design;
+mod files;
 mod merchant;
 mod mockpay;
 mod pages;
@@ -43,7 +44,6 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
     fs,
-    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -177,11 +177,12 @@ fn build(source: &str, version: i64) -> Result<Release> {
 // ------------------------------------------------------------------ core
 
 pub struct Core {
+    file: files::Database,
     db: Connection,
     dir: PathBuf,
     release: Release,
     programs: merchant::Cache,
-    failures: HashMap<String, (u32, i64)>,
+    attempts: accounts::Attempts,
 }
 
 fn to_value(json: &Json) -> Result<Value> {
@@ -190,23 +191,21 @@ fn to_value(json: &Json) -> Result<Value> {
 
 impl Core {
     fn open(seed: &str, dir: &Path) -> Result<Self> {
-        let file = dir.join("bazaar.sqlite3");
-        if !file.try_exists()? {
-            fail_if!(seed == "-", "missing database, restore the instance from a verified backup");
-            let source = super::read_source(seed)?;
-            build(&source, 1)?;
-            let mut db = Connection::open(&file)?;
-            fs::set_permissions(&file, fs::Permissions::from_mode(0o600))?;
-            db::create(&mut db, &source)?;
-        }
-        let mut db = storage::existing(&file, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+        let (file, mut db) = files::open(dir, seed)?;
         db::upgrade(&mut db)?;
         db::check(&db)?;
         classic::init(&db)?;
         storage::enable_wal(&db)?;
         let (version, source) = db::live_release(&db)?;
         let release = build(&source, version)?;
-        Ok(Self { db, dir: dir.into(), release, programs: merchant::Cache::default(), failures: HashMap::new() })
+        Ok(Self {
+            file,
+            db,
+            dir: dir.into(),
+            release,
+            programs: merchant::Cache::default(),
+            attempts: accounts::Attempts::default(),
+        })
     }
 
     // Cache only deterministic catalog HTML, at most 8 MiB per release.
@@ -302,6 +301,7 @@ impl Core {
             Probe => {
                 storage::check_volume(&self.dir)?;
                 db::check(&self.db)?;
+                mockpay::validate(&self.db)?;
                 // Prove a writer lock is obtainable, not just that reads work.
                 self.db.execute_batch("BEGIN IMMEDIATE; ROLLBACK;")?;
                 Ok(json!({"ready": true, "version": self.release.version}).to_string())
@@ -313,6 +313,7 @@ impl Core {
                     "stores": count("SELECT COUNT(*) FROM stores")?,
                     "products": count("SELECT COUNT(*) FROM products")?,
                     "paid_orders": count("SELECT COUNT(*) FROM orders WHERE status='paid'")?,
+                    "unresolved":db::unresolved(&self.db)?,
                     "pending_orders": count("SELECT COUNT(*) FROM orders WHERE status='pending'")?,
                 })
                 .to_string())
@@ -328,26 +329,13 @@ impl Core {
         let (_, digest) = storage::snapshot(&self.db, &output, |file| {
             let copy = storage::existing(file, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
             db::check(&copy).map_err(storage::local)?;
+            mockpay::validate(&copy).map_err(storage::local)?;
             let (version, source) = db::live_release(&copy).map_err(storage::local)?;
             build(&source, version).map_err(storage::local)?;
             Ok(version)
         })
         .map_err(|e| e.to_string())?;
         Ok(json!({"path": output, "sha256": digest}).to_string())
-    }
-
-    fn throttled(&mut self, email: &str) -> bool {
-        let now = db::now();
-        self.failures.retain(|_, (_, at)| now - *at < 900);
-        self.failures.get(email).is_some_and(|(n, _)| *n >= 8)
-    }
-
-    fn failed(&mut self, email: &str) {
-        let entry = self.failures.entry(email.into()).or_insert((0, db::now()));
-        entry.0 += 1;
-        if self.failures.len() > 10_000 {
-            self.failures.clear();
-        }
     }
 }
 
@@ -359,7 +347,16 @@ fn cart_key(cookie: &str, store: i64) -> String {
 
 impl Owner<Core> {
     async fn run<R: Send + 'static>(&self, f: impl FnOnce(&mut Core) -> R + Send + 'static) -> Option<R> {
-        self.submit(false, f).await.ok()
+        self.submit(false, move |c| {
+            if c.file.check().is_err() {
+                eprintln!("event=storage_identity_changed");
+                return None;
+            }
+            Some(f(c))
+        })
+        .await
+        .ok()
+        .flatten()
     }
 }
 
@@ -377,7 +374,10 @@ pub(super) struct Ctx {
     stripe: Option<stripe::Stripe>,
     mock: Option<Arc<mockpay::Mock>>,
     config: Config,
-    hashing: Semaphore,
+    auth: accounts::Admission,
+    hashing: Arc<Semaphore>,
+    // Bound lock memory independently of the number of payment intents.
+    refunds: [tokio::sync::Mutex<()>; 64],
 }
 
 struct Req {
@@ -463,9 +463,7 @@ impl Ctx {
         }
     }
     fn origin(&self) -> &str {
-        let p = &self.config.public;
-        let after = p.find("://").map_or(0, |i| i + 3);
-        p[after..].find('/').map_or(p.as_str(), |i| &p[..after + i])
+        &self.config.public
     }
 
     /// Run on the owner and map storage errors to a 500 page.
@@ -519,6 +517,9 @@ async fn route(r: Req, ctx: &Arc<Ctx>) -> Resp {
         (_, ["classic", ..]) => classic::route(r, ctx).await,
         (false, ["healthz"]) => Resp::text(200, "ok"),
         (false, ["favicon.ico"]) => Resp::text(204, ""),
+        (true, ["signup" | "login"]) if !ctx.auth.admit(std::time::Instant::now()) => {
+            Resp::text(429, "Too many requests. Please try again in a minute.")
+        }
         (false, ["signup"]) => Resp::html(200, pages::signup(None, &[])),
         (true, ["signup"]) => accounts::signup(r, ctx).await,
         (false, ["login"]) => Resp::html(200, pages::login(None, "")),
@@ -553,39 +554,64 @@ fn read_secret(dir: &Path, name: &str, prefix: &str) -> Result<Option<String>> {
     Ok(Some(value))
 }
 
+fn origin(raw: &str, provider: bool) -> crate::app::Result<String> {
+    let raw = raw.strip_suffix('/').unwrap_or(raw);
+    let url = reqwest::Url::parse(raw)?;
+    let value = url.origin().ascii_serialization();
+    // Reject credentials, paths, opaque origins and alternate spellings that
+    // parse to a different authority. Use only the canonical origin downstream.
+    let canonical = raw == value
+        || (url.scheme() == "https" && raw == format!("{value}:443"))
+        || (url.scheme() == "http" && raw == format!("{value}:80"));
+    let allowed = if provider {
+        value == "https://api.stripe.com"
+            || (url.scheme() == "http" && url.host_str() == Some("127.0.0.1") && url.port().is_some())
+    } else {
+        url.scheme() == "https"
+            || (url.scheme() == "http" && matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]")))
+    };
+    fail_if!(
+        !canonical || !allowed || url.port() == Some(0),
+        "expected an allowed origin without credentials, path, query or fragment"
+    );
+    Ok(value)
+}
+
 pub fn serve(seed: &str, dir: &Path, port: u16) -> std::result::Result<(), Box<dyn std::error::Error>> {
     let (dir, lock) = super::app::lock_instance(dir)?;
     let settings: Json = serde_json::from_str(
         &fs::read_to_string(dir.join("bazaar.json"))
             .map_err(|_| "missing bazaar.json, for example {\"public_url\": \"http://127.0.0.1:8080\"}")?,
     )?;
-    let public = settings["public_url"]
-        .as_str()
-        .map(|s| s.trim_end_matches('/').to_owned())
-        .filter(|s| {
-            (s.starts_with("https://") || s.starts_with("http://127.0.0.1") || s.starts_with("http://localhost"))
-                && s.bytes().all(|b| b.is_ascii_graphic())
-                && !s.contains('@')
-        })
-        .ok_or("public_url must be https://…, or http://127.0.0.1 for local testing")?;
+    let public = origin(settings["public_url"].as_str().ok_or("missing public_url")?, false)?;
     let key = read_secret(&dir, "stripe.key", "").map_err(|e| e.to_string())?;
     let webhook = read_secret(&dir, "stripe-webhook.secret", "whsec_").map_err(|e| e.to_string())?;
-    let api = settings["stripe_api"].as_str().unwrap_or("https://api.stripe.com");
-    if !(api == "https://api.stripe.com" || api.starts_with("http://127.0.0.1:")) {
-        return Err("stripe_api may only point at Stripe or a local test double".into());
-    }
+    let api = origin(
+        match settings.get("stripe_api") {
+            Some(v) => v.as_str().ok_or("invalid stripe_api")?,
+            None => "https://api.stripe.com",
+        },
+        true,
+    )?;
+    let core = Core::open(seed, &dir).map_err(|e| e.to_string())?;
     let mock = if settings["payments"] == "mock" {
-        Some(mockpay::Mock::open(&dir, port, &public).map_err(|e| e.to_string())?)
+        Some(mockpay::Mock::open(&dir, port, &public, core.file.clone()).map_err(|e| e.to_string())?)
     } else {
         None
     };
+    if mock.is_none() {
+        fail_if!(
+            core.db.prepare("SELECT 1 FROM mock_config")?.exists([])?,
+            "restore mock payment configuration to open this database"
+        );
+        mockpay::validate(&core.db).map_err(|e| e.to_string())?;
+    }
     let stripe = match &mock {
         Some(m) => Some(stripe::Stripe::new(&mockpay::Mock::api_base(port), m.key(), Some(m.webhook_secret()))),
-        None => key.map(|k| stripe::Stripe::new(api, k, webhook)),
+        None => key.map(|k| stripe::Stripe::new(&api, k, webhook)),
     }
     .transpose()
     .map_err(|e| e.to_string())?;
-    let core = Core::open(seed, &dir).map_err(|e| e.to_string())?;
     run_host(core, &dir.join("control.sock"), port, 0, 256, |owner| {
         Service::Bazaar(Arc::new(Ctx {
             owner,
@@ -597,7 +623,9 @@ pub fn serve(seed: &str, dir: &Path, port: u16) -> std::result::Result<(), Box<d
                 reconcile_every: settings["reconcile_seconds"].as_u64().unwrap_or(30).clamp(1, 3600),
                 pending_grace: settings["pending_grace_seconds"].as_i64().unwrap_or(120).clamp(0, 86400),
             },
-            hashing: Semaphore::new(2),
+            auth: accounts::Admission::default(),
+            hashing: Arc::new(Semaphore::new(2)),
+            refunds: std::array::from_fn(|_| tokio::sync::Mutex::new(())),
         }))
     })?;
     drop(lock);
@@ -633,5 +661,30 @@ mod tests {
         assert_eq!(clean(" hi\r\nthere ", 20, true).as_deref(), Some("hi\nthere"));
         assert_eq!(clean("bad\u{7}", 20, true), None);
         assert_eq!(clean("two\nlines", 20, false), None);
+    }
+
+    #[test]
+    fn origins_require_exact_authorities() {
+        for invalid in [
+            "http://localhost.example",
+            "http://127.0.0.10",
+            "https://127.0.0.1:0",
+            "https://x/?a",
+            "https://x/path",
+            "https://x#fragment",
+            "http://127.0.0.1:66@example.test",
+            "http://127.0.0.1:80/../",
+            "http://127.0.0.1:42?x",
+            "https://user@x",
+            "https://x\\a",
+        ] {
+            assert!(origin(invalid, false).is_err(), "{invalid}");
+            assert!(origin(invalid, true).is_err(), "{invalid}");
+        }
+        assert!(origin("https://api.stripe.com.invalid", true).is_err());
+        assert_eq!(origin("https://api.stripe.com/", true).unwrap(), "https://api.stripe.com");
+        assert_eq!(origin("https://example.org:443", false).unwrap(), "https://example.org");
+        assert!(origin("http://127.0.0.1:9000", true).is_ok());
+        assert!(origin("http://localhost:8080", false).is_ok());
     }
 }

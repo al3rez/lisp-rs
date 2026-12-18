@@ -7,7 +7,9 @@ fn flash(code: &str) -> Option<&'static str> {
         "saved" => "Saved.",
         "created" => "Product added. It's live in your store.",
         "shipped" => "Marked as shipped.",
-        "refunded" => "Refund issued. Stripe returns the money to the customer's card.",
+        "refunded" => "Full refund confirmed.",
+        "refund-pending" => "Refund awaiting confirmation.",
+        "refund-partial" => "Only part of this payment was refunded.",
         "refund-failed" => "Stripe couldn't issue that refund. Check the Stripe dashboard and try again.",
         "refund-confirm" => "Tick the confirmation box to issue a refund.",
         "welcome" => "Your store is open. Add a product to start selling.",
@@ -187,29 +189,37 @@ async fn refund(r: Req, token: Option<String>, order: i64, ctx: &Arc<Ctx>) -> Re
     if field(&r.form, "confirm") != "1" {
         return Resp::redirect(format!("/admin/orders/{order}?m=refund-confirm"));
     }
-    let found = on_owner!(ctx, "refund", move |c| {
+    let Some(stripe) = &ctx.stripe else { return Resp::redirect(format!("/admin/orders/{order}?m=refund-failed")) };
+    let found = on_owner!(ctx, "refund", move |c| -> super::Result<_> {
         let Some((session, _)) = c.admin(&token)? else { return Ok(None) };
         if !same(&csrf, &session.csrf) {
             return Ok(None);
         }
-        db::order(&c.db, session.store, order)
+        let Some(o) = db::order(&c.db, session.store, order)? else { return Ok(None) };
+        if !o["payment_intent"].as_str().is_some_and(|i| super::stripe::valid_id(i, "pi_"))
+            || !db::claim_refund(&c.db, order, db::now())?
+        {
+            return Ok(None);
+        }
+        Ok(Some(o))
     });
     let Some(o) = found.filter(|o| o["status"] == "paid") else {
         return Resp::redirect(format!("/admin/orders/{order}"));
     };
-    let (Some(stripe), Some(intent)) = (&ctx.stripe, o["payment_intent"].as_str()) else {
+    let Some(intent) = o["payment_intent"].as_str() else {
         return Resp::redirect(format!("/admin/orders/{order}?m=refund-failed"));
     };
-    let key = format!("bazaar-refund-{}", o["token"].as_str().unwrap_or(""));
-    match stripe.refund(intent, &key).await {
-        Ok(refund) if matches!(refund["status"].as_str(), Some("succeeded" | "pending")) => {
-            ctx.with("refund", move |c| {
-                db::mark_refunded(&c.db, order)?;
-                eprintln!("event=refund order={order}");
-                Ok(Resp::redirect(format!("/admin/orders/{order}?m=refunded")))
-            })
-            .await
-        }
-        Ok(_) | Err(_) => Resp::redirect(format!("/admin/orders/{order}?m=refund-failed")),
+    let key = format!("bazaar-refund-{}-{}", o["token"].as_str().unwrap_or(""), o["refund_revision"]);
+    // Even a failed connection may have sent the request. Resolve its outcome
+    // from the provider ledger before accepting a new refund.
+    if stripe.refund(intent, &key).await.is_err() {
+        eprintln!("event=refund_request_unconfirmed order={order}");
     }
+    let notice = match super::storefront::sync_refund(ctx, intent).await {
+        Ok("refunded") => "refunded",
+        Ok("failed") => "refund-failed",
+        Ok("partial") => "refund-partial",
+        _ => "refund-pending",
+    };
+    Resp::redirect(format!("/admin/orders/{order}?m={notice}"))
 }

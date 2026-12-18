@@ -286,6 +286,9 @@
 (defn order-status (o)
   (let ((s (map/get o "status")))
     (cond
+      (= (map/get o "refund_state") "pending") "<p class=notice>Your refund is awaiting confirmation.</p>"
+      (= (map/get o "refund_state") "partial") (str "<p class=notice>Partial refund: " (money (map/get o "refunded_amount")) "</p>")
+      (= (map/get o "refund_state") "failed") "<p class=notice>Your refund failed. Contact the store.</p>"
       (= s "paid") (if (= (map/get o "fulfillment") "fulfilled")
                      (str "<p class=ok>Shipped." (if (= "" (map/get o "tracking")) "" (str " Tracking: " (esc o "tracking"))) "</p>")
                      "<p class=ok>Payment received. We'll let you know when it ships.</p>")

@@ -24,6 +24,7 @@ impl Stripe {
         }
         Ok(Self {
             client: reqwest::Client::builder()
+                .no_proxy()
                 .timeout(Duration::from_secs(20))
                 .connect_timeout(Duration::from_secs(5))
                 .redirect(reqwest::redirect::Policy::none())
@@ -79,6 +80,11 @@ impl Stripe {
     pub async fn refund(&self, intent: &str, key: &str) -> Result<Json> {
         fail_if!(!valid_id(intent, "pi_"), "invalid payment intent");
         self.send(self.post("/v1/refunds", format!("payment_intent={intent}"), Some(key))).await
+    }
+
+    pub async fn refunds(&self, intent: &str) -> Result<Json> {
+        fail_if!(!valid_id(intent, "pi_"), "invalid payment intent");
+        self.send(self.client.get(format!("{}/v1/refunds?payment_intent={intent}&limit=100", self.base))).await
     }
 
     pub fn has_webhook(&self) -> bool {
@@ -153,6 +159,47 @@ pub fn customer(session: &Json) -> (String, String) {
     (email, ship_to.chars().take(400).collect())
 }
 
+// Webhook order is not guaranteed. Sum unique successful refunds in a
+// fresh provider response, never a delivery's cumulative amount.
+pub fn refund_totals(list: &Json, intent: &str, total: i64) -> Result<(&'static str, i64)> {
+    fail_if!(list["has_more"] != false, "incomplete refund history");
+    let rows = list["data"].as_array().ok_or("missing refunds")?;
+    fail_if!(rows.is_empty(), "no confirmed refund record");
+    let mut ids = std::collections::HashSet::new();
+    let mut pending = false;
+    let mut amount = 0i64;
+    for row in rows {
+        let id = row["id"].as_str().ok_or("missing refund id")?;
+        let cents = row["amount"].as_i64().ok_or("missing refund amount")?;
+        fail_if!(
+            !valid_id(id, "re_")
+                || !ids.insert(id)
+                || row["currency"] != "usd"
+                || row["payment_intent"] != intent
+                || cents <= 0
+                || cents > total,
+            "invalid refund"
+        );
+        match row["status"].as_str() {
+            Some("succeeded") => amount = amount.checked_add(cents).ok_or("refund overflow")?,
+            Some("pending" | "requires_action") => pending = true,
+            Some("failed" | "canceled") => (),
+            _ => return Err("unknown refund state".into()),
+        }
+    }
+    fail_if!(amount > total, "refund exceeds total");
+    let state = if amount == total {
+        "refunded"
+    } else if pending {
+        "pending"
+    } else if amount > 0 {
+        "partial"
+    } else {
+        "failed"
+    };
+    Ok((state, amount))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -176,5 +223,24 @@ mod tests {
         assert!(valid_id("cs_test_a1B2", "cs_"));
         assert!(!valid_id("cs_../v1/refunds", "cs_"));
         assert!(!valid_id("pi_123", "cs_"));
+    }
+
+    #[test]
+    fn refunds_require_complete_unique_records_in_the_order_currency() {
+        use serde_json::json;
+        let record = json!({"id":"re_a","status":"succeeded","amount":50,"currency":"usd","payment_intent":"pi_a"});
+        let mut list = json!({"data":[record,record],"has_more":false});
+        assert!(refund_totals(&list, "pi_a", 100).is_err());
+        list["data"][1]["id"] = "re_b".into();
+        assert_eq!(refund_totals(&list, "pi_a", 100).unwrap(), ("refunded", 100));
+        assert!(refund_totals(&list, "pi_b", 100).is_err());
+        assert!(refund_totals(&list, "pi_a", 99).is_err());
+        list["data"][1]["status"] = "requires_action".into();
+        assert_eq!(refund_totals(&list, "pi_a", 100).unwrap(), ("pending", 50));
+        list["has_more"] = true.into();
+        assert!(refund_totals(&list, "pi_a", 100).is_err());
+        list["has_more"] = false.into();
+        list["data"][1]["currency"] = "eur".into();
+        assert!(refund_totals(&list, "pi_a", 100).is_err());
     }
 }

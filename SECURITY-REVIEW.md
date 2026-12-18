@@ -2,8 +2,31 @@
 
 **Decision on 2026-12-19** — suitable for private evaluation with trusted
 operators. Public deployment, untrusted general-purpose Lisp execution and
-real-money commerce remain outside the verified scope. No independent
-security opinion has been issued.
+real-money commerce remain outside the verified scope. A separate local AI
+review assessed commit `79b6d01`. Its findings and the subsequent author-run
+regressions are recorded below. External certification and a fresh independent
+assessment of the amended candidate remain outstanding.
+
+## Bazaar review follow-up
+
+Run `cargo test --locked --bin lisp-rs --test commerce` with disposable
+fixtures. The tests use the built-in mock and a loopback Stripe double.
+
+| Original finding | Regression coverage |
+| --- | --- |
+| Payment competing with expiry | Synchronized completions in both orders, concurrent attempts, deadline recheck, one event and restart |
+| Stale session attachment or release | Delayed creation across a zero-grace pass, guarded updates, single stock return and restart with missing sessions |
+| Missing processor history on restore | Legacy import, key loss and rotation, verified fresh-directory restore, paid, pending and refunded orders, missing refund records |
+| Reconciliation starvation | Two stores, 53 orders, one inaccessible session, 49 open sessions, backoff and status reporting |
+| Login over-admission | Canceled hash waiter, reserved attempts, cache pressure and a process-wide admission limit |
+| Ambiguous configured destinations | Parser fixtures for credentials, alternate hosts, paths, fragments, ports and queries |
+| Cancellation on read | GET, HEAD, wrong store, missing origin, missing confirmation and successful POST |
+| Premature refund completion | Delayed, partial, failed, duplicate, stale and out-of-order updates, incomplete lists and currency mismatch |
+| SQLite ownership and readiness | Missing, replaced, hard-linked and symbolically linked files, orphaned sidecars, conflicting owners and failed probe |
+
+See [Bazaar recovery instructions](examples/bazaar/README.md#operate) for the
+schema change and the required credential backup. These tests leave the
+deployment and the pinned endurance run unchanged.
 
 ## What the reviewer receives
 

@@ -6,7 +6,7 @@ use serde_json::{Value as Json, json};
 
 pub use super::storage::DbResult as Result;
 
-pub const SCHEMA: i64 = 2;
+pub const SCHEMA: i64 = 3;
 pub const MAX_PRODUCTS: i64 = 200;
 pub const MAX_VARIANTS: usize = 12;
 pub const MAX_PRICE: i64 = 10_000_000;
@@ -133,6 +133,31 @@ pub fn upgrade(db: &mut Connection) -> Result<()> {
             PRAGMA user_version=2;
         ",
         )?;
+        super::storage::check(&tx, 2)?;
+        tx.commit()?;
+    }
+    if matches!(version, 1 | 2) {
+        let tx = db.transaction()?;
+        tx.execute_batch("
+            CREATE UNIQUE INDEX payment_intents ON orders(payment_intent) WHERE payment_intent IS NOT NULL AND payment_intent!='';
+            CREATE TABLE mock_config(id INTEGER PRIMARY KEY CHECK(id=1), binding TEXT NOT NULL);
+            CREATE TABLE mock_sessions(id TEXT PRIMARY KEY, idem TEXT UNIQUE, intent TEXT UNIQUE, body TEXT NOT NULL);
+            CREATE TABLE mock_refunds(id TEXT PRIMARY KEY, idem TEXT UNIQUE, intent TEXT NOT NULL UNIQUE);
+            ALTER TABLE orders ADD COLUMN refund_state TEXT NOT NULL DEFAULT '';
+            ALTER TABLE orders ADD COLUMN refunded_amount INTEGER NOT NULL DEFAULT 0;
+            ALTER TABLE orders ADD COLUMN refund_revision INTEGER NOT NULL DEFAULT 0;
+            ALTER TABLE orders ADD COLUMN refund_sync INTEGER NOT NULL DEFAULT 0;
+            ALTER TABLE orders ADD COLUMN retry_after INTEGER NOT NULL DEFAULT 0;
+            ALTER TABLE orders ADD COLUMN retry_count INTEGER NOT NULL DEFAULT 0;
+            CREATE INDEX orders_reconcile ON orders(id) WHERE status='pending' OR refund_sync=1;
+            -- Legacy test-provider refunds may have been partial or pending.
+            -- Mock refunds were always full and are checked against the imported ledger.
+            UPDATE orders SET refunded_amount=total, refund_state='refunded'
+                WHERE status='refunded' AND session GLOB 'cs_test_mock_*';
+            UPDATE orders SET status='paid', refund_state='pending', refund_sync=1
+                WHERE status='refunded' AND refund_state='';
+            PRAGMA user_version=3;
+        ")?;
         check(&tx)?;
         tx.commit()?;
     }
@@ -449,6 +474,7 @@ pub fn shipping_for(store: &Json, subtotal: i64) -> i64 {
 // ---------------------------------------------------------------- orders
 
 pub struct Pending {
+    pub expires: i64,
     pub order: i64,
     pub number: i64,
     pub token: String,
@@ -524,21 +550,26 @@ pub fn begin_checkout(
         )?;
     }
     tx.commit()?;
-    Ok(Ok(Pending { order, number, token: order_token.into(), lines, shipping }))
+    Ok(Ok(Pending { expires: created + CHECKOUT_SECONDS, order, number, token: order_token.into(), lines, shipping }))
 }
 
-pub fn attach_session(db: &Connection, order: i64, session: &str) -> Result<()> {
-    db.execute(
-        "UPDATE orders SET session=? WHERE id=? AND status='pending' AND session IS NULL",
-        params![session, order],
-    )?;
-    Ok(())
+pub fn attach_session(db: &Connection, order: i64, session: &str) -> Result<bool> {
+    Ok(db.execute(
+        "UPDATE orders SET session=? WHERE id=? AND status='pending' AND session IS NULL AND expires>?",
+        params![session, order, now()],
+    )? == 1)
 }
 
-/// Return reserved stock and close a pending order. Idempotent.
-pub fn expire(db: &mut Connection, order: i64) -> Result<bool> {
+/// Release exactly the reservation we observed. A missing provider response
+/// leaves stock reserved until the latest possible checkout expiration.
+pub fn expire(db: &mut Connection, order: i64, session: Option<&str>) -> Result<bool> {
     let tx = db.transaction()?;
-    if tx.execute("UPDATE orders SET status='expired' WHERE id=? AND status='pending'", [order])? != 1 {
+    if tx.execute(
+        "UPDATE orders SET status='expired' WHERE id=?1 AND status='pending'
+          AND session IS ?2 AND (?2 IS NOT NULL OR expires<=?3)",
+        params![order, session, now()],
+    )? != 1
+    {
         return Ok(false);
     }
     tx.execute(
@@ -578,7 +609,7 @@ pub fn mark_paid(db: &Connection, session: &str, p: &Paid) -> Result<std::result
     }
     let tx = db.unchecked_transaction()?;
     tx.execute(
-        "UPDATE orders SET status='paid',email=?,ship_to=?,payment_intent=?,paid_at=?
+        "UPDATE orders SET status='paid',email=?,ship_to=?,payment_intent=?,paid_at=?,retry_count=0,retry_after=0
          WHERE id=? AND status='pending'",
         params![p.email, p.ship_to, p.payment_intent, now(), id],
     )?;
@@ -597,10 +628,25 @@ macro_rules! transition {
     };
 }
 
-transition!(mark_refunded(order: i64),
-    "UPDATE orders SET status='refunded' WHERE id=? AND status='paid'", order);
-transition!(mark_refunded_by_intent(intent: &str),
-    "UPDATE orders SET status='refunded' WHERE payment_intent=? AND status='paid'", intent);
+// Claim before sending the request. On a lost response the next pass
+// reads back the provider's full list instead of repeating the mutation.
+transition!(claim_refund(order: i64, at: i64),
+    "UPDATE orders SET refund_state='pending',refund_sync=1,retry_after=?,refund_revision=refund_revision+1
+     WHERE id=? AND status='paid' AND refund_sync=0 AND refund_state IN ('','failed')", at + 30, order);
+
+read!(refund_version(db, intent: &str) -> Option<(i64, i64)>,
+    optional "UPDATE orders SET refund_sync=1,refund_revision=refund_revision+1
+        WHERE payment_intent=? AND status IN ('paid','refunded') RETURNING refund_revision,total", |r|r.try_into());
+
+pub fn record_refund(db: &Connection, intent: &str, revision: i64, state: &str, amount: i64) -> Result<bool> {
+    Ok(db.execute(
+        "UPDATE orders SET refund_state=?1,refunded_amount=?2,refund_sync=(?1='pending'),
+        status=CASE WHEN ?1='refunded' THEN 'refunded' ELSE 'paid' END,retry_count=0,retry_after=0
+        WHERE payment_intent=?3 AND refund_revision=?4 AND refund_sync=1
+        AND (?1!='refunded' OR total=?2)",
+        params![state, amount, intent, revision],
+    )? == 1)
+}
 transition!(fulfil(store: i64, order: i64, tracking: &str),
     "UPDATE orders SET fulfillment='fulfilled', tracking=? WHERE id=? AND store=? AND status='paid'",
     tracking, order, store);
@@ -609,7 +655,8 @@ transition!(first_event(id: &str), "INSERT OR IGNORE INTO events VALUES(?,?)", i
 projection!(orders, order_fields,
     id:i64, number:i64, token:String, status:String, fulfillment:String, tracking:String,
     subtotal:i64, shipping:i64, total:i64, email:String, ship_to:String,
-    session:Option<String>, payment_intent:Option<String>, created:i64, expires:i64, store:i64, savings:i64);
+    session:Option<String>, payment_intent:Option<String>, created:i64, expires:i64, store:i64, savings:i64,
+    refund_state:String, refunded_amount:i64, refund_revision:i64);
 
 fn order_json(db: &Connection, r: &rusqlite::Row) -> rusqlite::Result<Json> {
     let mut order = order_fields(r)?;
@@ -628,8 +675,8 @@ fn order_json(db: &Connection, r: &rusqlite::Row) -> rusqlite::Result<Json> {
     Ok(order)
 }
 
-read!(pending_session(db, token: &str) -> Option<String>,
-    optional "SELECT session FROM orders WHERE token=? AND status='pending' AND session IS NOT NULL", |r| r.get(0));
+read!(checkout_for_store(db, slug: &str, token: &str) -> Option<(String,Option<String>)>,
+    optional "SELECT o.status,o.session FROM orders o JOIN stores s ON s.id=o.store WHERE s.slug=? AND o.token=?",|r| r.try_into());
 
 read!(order_by_token(db, token: &str) -> Option<Json>,
     optional orders!("token=?"), |r| order_json(db, r));
@@ -641,16 +688,54 @@ read!(orders(db, store: i64, limit: i64) -> Vec<Json>,
     many orders!("store=? AND status!='expired'
                   ORDER BY id DESC LIMIT ?"), |r| order_json(db, r));
 
-read!(stale_pending(db, cutoff: i64) -> Vec<(i64, Option<String>, i64)>,
-    many "SELECT id, session, expires FROM orders WHERE status='pending' AND created<=? ORDER BY created LIMIT 50",
-    |r| r.try_into());
+// Keyset pagination advances even when old sessions stay open indefinitely.
+pub type Due = (i64, Option<String>, i64, Option<String>);
+read!(last_order(db) -> i64, one "SELECT COALESCE(MAX(id),0) FROM orders", |r| r.get(0));
+read!(due(db, after: i64, cutoff: i64, at: i64, through: i64) -> Vec<Due>,
+    many "SELECT id,session,expires,CASE WHEN refund_sync=1 THEN payment_intent END
+          FROM orders WHERE id>?1 AND id<=?4 AND retry_after<=?3
+          AND (status='pending' OR refund_sync=1)
+          AND (refund_sync=1 OR (created<=?2 AND (session IS NOT NULL OR expires<=?3)))
+          ORDER BY id LIMIT 50", |r| r.try_into());
+
+pub fn retry(db: &Connection, order: i64, failed: bool) -> Result<()> {
+    if failed {
+        db.execute(
+            "UPDATE orders SET retry_count=retry_count+1,retry_after=?+(1 << min(retry_count,9))
+                    WHERE id=? AND (status='pending' OR refund_sync=1)",
+            params![now(), order],
+        )?;
+    } else {
+        db.execute("UPDATE orders SET retry_count=0,retry_after=0 WHERE id=? AND retry_count>0", [order])?;
+    }
+    Ok(())
+}
+
+pub fn unresolved(db: &Connection) -> Result<Json> {
+    let (count, oldest): (i64, Option<i64>) = db.query_row(
+        "SELECT count(*),min(created) FROM orders
+        WHERE retry_count>0 AND (status='pending' OR refund_sync=1)",
+        [],
+        |r| r.try_into(),
+    )?;
+    let mut query = db.prepare(
+        "SELECT id,retry_count,retry_after FROM orders WHERE retry_count>0
+        AND (status='pending' OR refund_sync=1) ORDER BY created,id LIMIT 20",
+    )?;
+    let items = query
+        .query_map([], |r| {
+            Ok(json!({"order":r.get::<_,i64>(0)?,"failures":r.get::<_,i64>(1)?,"retry_at":r.get::<_,i64>(2)?}))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(json!({"count":count,"oldest_seconds":oldest.map(|n|now().saturating_sub(n)),"orders":items}))
+}
 
 record!(Summary { paid_orders: i64, revenue: i64, to_fulfil: i64, products: i64 });
 
 read!(summary(db, store: i64) -> Summary,
 one "SELECT
             (SELECT COUNT(*) FROM orders WHERE store=?1 AND status='paid'),
-            (SELECT COALESCE(SUM(total),0) FROM orders WHERE store=?1 AND status='paid'),
+            (SELECT COALESCE(SUM(total-refunded_amount),0) FROM orders WHERE store=?1 AND status='paid'),
             (SELECT COUNT(*) FROM orders WHERE store=?1 AND status='paid'
                 AND fulfillment='unfulfilled'),
             (SELECT COUNT(*) FROM products WHERE store=?1 AND status!='archived')",
@@ -659,3 +744,112 @@ Summary::read);
 read!(store_slugs(db) -> Vec<(String, String)>,
     many "SELECT slug, name FROM stores WHERE published=1 ORDER BY id DESC LIMIT 24",
     |r| r.try_into());
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pending(count: i64) -> Connection {
+        let mut db = Connection::open_in_memory().unwrap();
+        create(&mut db, "").unwrap();
+        upgrade(&mut db).unwrap();
+        db.execute_batch(
+            "
+            INSERT INTO merchants VALUES(1,'a','x',0),(2,'b','y',0);
+            INSERT INTO stores(merchant,slug,name,theme,accent) VALUES(1,'a','a','',''),(2,'b','b','','');
+            INSERT INTO products(store,handle,title,description,art,status,created) VALUES(1,'p','p','','','active',0);
+            INSERT INTO variants(product,position,name,price,stock) VALUES(1,1,'v',100,0);
+        ",
+        )
+        .unwrap();
+        for n in 1..=count {
+            db.execute(
+                "INSERT INTO orders(store,number,token,status,subtotal,shipping,total,created,expires)
+                VALUES(?, ?, ?, 'pending',100,0,100,0,?)",
+                params![if n <= 50 { 1 } else { 2 }, n, n.to_string(), now() + 1800],
+            )
+            .unwrap();
+        }
+        db
+    }
+
+    #[test]
+    fn upgrade_does_not_assume_legacy_test_refunds_were_complete() {
+        let mut db = Connection::open_in_memory().unwrap();
+        create(&mut db, "").unwrap();
+        db.execute_batch(
+            "INSERT INTO merchants VALUES(1,'a','x',0);
+          INSERT INTO stores(merchant,slug,name,theme,accent) VALUES(1,'a','a','','');
+          INSERT INTO orders(store,number,token,status,subtotal,shipping,total,created,expires,session,payment_intent)
+          VALUES(1,1,'a','refunded',100,0,100,0,1,'cs_test_a','pi_a');",
+        )
+        .unwrap();
+        upgrade(&mut db).unwrap();
+        assert_eq!(order(&db, 1, 1).unwrap().unwrap()["refund_state"], "pending");
+        assert_eq!(due(&db, 0, 0, now(), i64::MAX).unwrap()[0].3.as_deref(), Some("pi_a"));
+    }
+
+    #[test]
+    fn stale_expiry_and_late_attachment_never_release_stock_twice() {
+        let mut db = pending(2);
+        db.execute_batch("INSERT INTO order_items VALUES(1,1,'v',100,1,1),(2,1,'v',100,1,1)").unwrap();
+        assert!(due(&db, 0, now(), now(), i64::MAX).unwrap().is_empty());
+        assert!(!expire(&mut db, 1, None).unwrap());
+        assert!(attach_session(&db, 1, "cs_first").unwrap());
+        assert!(!attach_session(&db, 1, "cs_duplicate").unwrap());
+        db.execute("UPDATE orders SET expires=0", []).unwrap();
+        assert!(!expire(&mut db, 1, None).unwrap());
+        assert!(!expire(&mut db, 1, Some("cs_other")).unwrap());
+        assert!(!attach_session(&db, 2, "cs_late").unwrap());
+        assert!(expire(&mut db, 2, None).unwrap());
+        assert!(!attach_session(&db, 2, "cs_late").unwrap());
+        assert!(expire(&mut db, 1, Some("cs_first")).unwrap());
+        assert!(!expire(&mut db, 1, Some("cs_first")).unwrap());
+        assert_eq!(db.query_row("SELECT stock FROM variants", [], |r| r.get::<_, i64>(0)).unwrap(), 2);
+    }
+
+    #[test]
+    fn reconciliation_advances_past_open_stores_and_backs_off_errors() {
+        let db = pending(51);
+        db.execute("UPDATE orders SET session='cs_' || id", []).unwrap();
+        let at = now();
+        let first = due(&db, 0, at, at, i64::MAX).unwrap();
+        assert_eq!(first.len(), 50);
+        let through = last_order(&db).unwrap();
+        db.execute(
+            "INSERT INTO orders(store,number,token,status,subtotal,shipping,total,created,expires,session)
+            VALUES (2,52,'52','pending',100,0,100,0,0,'cs_52')",
+            [],
+        )
+        .unwrap();
+        let second = due(&db, first.last().unwrap().0, at, at, through).unwrap();
+        assert_eq!(second.len(), 1);
+        assert_eq!(second[0].0, 51);
+        for _ in 0..20 {
+            retry(&db, 1, true).unwrap();
+        }
+        let report = unresolved(&db).unwrap();
+        assert_eq!(report["count"], 1);
+        assert_eq!(report["orders"][0]["failures"], 20);
+        let until = report["orders"][0]["retry_at"].as_i64().unwrap();
+        assert!(until >= at + 512 && until <= now() + 512);
+        assert_eq!(due(&db, 0, at, until - 1, i64::MAX).unwrap()[0].0, 2);
+        assert_eq!(due(&db, 0, at, until, i64::MAX).unwrap()[0].0, 1);
+        retry(&db, 1, false).unwrap();
+        assert_eq!(unresolved(&db).unwrap()["count"], 0);
+    }
+
+    #[test]
+    fn stale_refund_response_cannot_replace_newer_amounts() {
+        let db = pending(1);
+        db.execute("UPDATE orders SET status='paid',payment_intent='pi_a'", []).unwrap();
+        assert!(claim_refund(&db, 1, now()).unwrap());
+        assert!(!claim_refund(&db, 1, now()).unwrap());
+        let (old, _) = refund_version(&db, "pi_a").unwrap().unwrap();
+        let (new, total) = refund_version(&db, "pi_a").unwrap().unwrap();
+        assert!(!record_refund(&db, "pi_a", new, "refunded", total - 1).unwrap());
+        assert!(record_refund(&db, "pi_a", new, "partial", 40).unwrap());
+        assert!(!record_refund(&db, "pi_a", old, "failed", 0).unwrap());
+        assert_eq!(summary(&db, 1).unwrap().revenue, 60);
+    }
+}

@@ -22,14 +22,14 @@ fn parent(path: &Path) -> &Path {
     path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."))
 }
 
-fn stage(dir: &Path) -> io::Result<tempfile::TempDir> {
+pub(super) fn stage(dir: &Path) -> io::Result<tempfile::TempDir> {
     tempfile::Builder::new()
         .prefix(".image-")
         .permissions(fs::Permissions::from_mode(0o700))
         .tempdir_in(dir.canonicalize()?)
 }
 
-fn install(staged: &Path, dest: &Path) -> io::Result<()> {
+pub(super) fn install(staged: &Path, dest: &Path) -> io::Result<()> {
     fs::set_permissions(staged, fs::Permissions::from_mode(0o600))?;
     File::open(staged)?.sync_all()?;
     fs::hard_link(staged, dest)?;

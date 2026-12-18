@@ -133,21 +133,47 @@ the updated [theme.lisp](theme.lisp) once after upgrading the binary.
 | a `stripe.key` file (`sk_test_…` or `rk_test_…`, mode 600) | Real Stripe Checkout in test mode. Add `stripe-webhook.secret` (`whsec_…`) to also accept webhooks at `/webhooks/stripe`. |
 | neither | The store works, but checkout is off. |
 
-Live keys are refused. The mock and real Stripe share one client, webhook
-verifier, reconciler and refund path. Payment state changes only from a
-session read back from Stripe or from a webhook whose signature verifies,
-and only if the captured total matches the order exactly. Stock is reserved
-when checkout starts. It is returned only when Stripe confirms the session
-expired, so a late payment cannot oversell. A background reconciler closes
-abandoned checkouts and finds payments whose redirect never arrived.
+Live keys are refused. Use an HTTPS origin for `public_url`. HTTP is allowed
+only on loopback. The test API defaults to `https://api.stripe.com` and
+accepts an explicit `http://127.0.0.1:PORT` for a local double. Both settings
+must be canonical origins without user information, paths, queries or fragments.
+
+Bazaar reserves stock for checkout and redirects only after storing the
+provider session on the pending order. A lost create response holds stock
+until the same 31-minute deadline sent to the provider. An attached session
+must be confirmed expired to release stock. Opening a cancellation link
+displays a confirmation form. Only a same-origin confirmation POST requests
+expiry. A payment needs the correct captured amount and currency.
+
+Refund notifications trigger a fresh lookup by payment intent. Only successful
+USD records that add up to the order total count as a full refund. Pending,
+partial and failed outcomes stay distinct. Give restricted test keys access
+to list refunds. If the provider cannot confirm an outcome, inspect the test
+dashboard and the unresolved queue before taking any further action.
+Incomplete histories (including lists over 100 entries) require investigation.
 
 ## Operate
 
-Before upgrading, snapshot the running database and save its binary.
-The first start upgrades schema 1 to 2 in one transaction, adding designs and
-order savings. Old receipts keep their totals. An older binary requires the
-pre-upgrade database. Restore into a fresh private directory and reconcile
-any newer orders before switching traffic.
+Login and signup share a limit of 60 submissions per minute per process.
+There are two concurrent password hashing slots and eight failed or in-flight
+attempts per email per 15 minutes. Use a trusted ingress with per-client
+limits as well. The application does not trust forwarded addresses.
+
+The reconciler advances in pages of 50 with up to four operations in flight.
+Failures back off from one to 512 seconds, subject to the configured polling
+interval. `status` includes an `unresolved` count, the age of the oldest failed
+order and up to 20 order IDs with failure counts and next retry times.
+A pending order can be healthy while a customer is still checking out.
+
+**Upgrade to schema 3.** Stop the old service. Preserve a private copy of
+the complete old instance, including any SQLite sidecars, the old binary and
+both databases for legacy mock stores. Protect credentials separately.
+Start with the existing configuration. The upgrade preserves designs and
+prices, queues legacy Stripe test refunds for verification, and imports
+`mock-stripe.sqlite3` once in a transaction. Keep the old file with the
+pre-upgrade backup. Future writes go to `bazaar.sqlite3` only. A downgrade
+requires the complete pre-upgrade backup. Republish the updated theme for
+existing stores to show pending and partial refunds.
 
 ```sh
 bin="$HOME/.local/share/lisp-rs/lisp-rs-bazaar"; dir="$HOME/.local/share/lisp-rs/bazaar"
@@ -160,9 +186,28 @@ bin="$HOME/.local/share/lisp-rs/lisp-rs-bazaar"; dir="$HOME/.local/share/lisp-rs
 
 A publication compiles the theme in strict mode and runs its `check`. It is
 refused if it removes a theme, colour or artwork that a store or product
-still uses. To restore, stop the service and copy a verified snapshot to
-`bazaar.sqlite3` in a new instance directory with the same `bazaar.json`.
-Startup checks integrity before serving.
+still uses. The readiness probe and snapshots check mock order references.
+The instance rejects linked or replaced database files. If the database
+disappears, `bazaar.initialized` prevents accidental reinitialization.
+
+### Restore a schema 3 snapshot
+
+1. Keep the snapshot and its SHA-256 in separate trusted locations. Save
+   `bazaar.json` with the backup. Provision the original credentials from a
+   separate protected store. The snapshot contains orders, mock sessions
+   and refunds, including synthetic customer details.
+2. Stop and fence the old writer. Verify the snapshot digest against the
+   saved value. Copy it as `bazaar.sqlite3` (mode 0600) into a **fresh**
+   directory owned by the service user (mode 0700). Do not copy old sidecars.
+3. Restore `bazaar.json` and the appropriate mode 0600 credentials. Mock
+   stores require the same public origin, `mock-stripe.key` and
+   `mock-webhook.secret`. A missing or changed credential blocks startup.
+   For Stripe test stores restore `stripe.key` and the configured webhook
+   secret. Never start a restored store with a seed theme.
+4. Run `"$bin" bazaar - "$dir" "$port"` with traffic isolated. Verify
+   `probe`, `status`, inventory and representative receipts. Reconcile any
+   activity since the snapshot against the authoritative records before
+   switching traffic. A mock snapshot cannot recover later simulator events.
 
 ## Tailscale deployment on this Mac
 

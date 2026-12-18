@@ -27,6 +27,8 @@ struct Fake {
     sessions: HashMap<String, Value>,
     idempotent: HashMap<String, String>,
     refunds: Vec<String>,
+    refund_rows: Option<Value>,
+    delay_create: bool,
     next: u32,
     port: u16,
 }
@@ -81,6 +83,9 @@ fn stripe_double() -> Shared {
                 let form: Vec<(String, String)> =
                     form_urlencoded::parse(&body).into_owned().collect();
                 let (status, reply) = stripe_route(&shared, &method, &path, &headers, &form);
+                if path == "/v1/checkout/sessions" && shared.lock().unwrap().delay_create {
+                    thread::sleep(Duration::from_millis(1400));
+                }
                 let text = reply.to_string();
                 let _ = write!(
                     stream,
@@ -102,6 +107,21 @@ fn stripe_route(
 ) -> (u16, Value) {
     let mut s = shared.lock().unwrap();
     let get = |k: &str| form.iter().find(|(a, _)| a == k).map(|(_, v)| v.clone());
+    if let Some(query) = path.strip_prefix("/v1/refunds?") {
+        assert_eq!(method, "GET");
+        let intent = form_urlencoded::parse(query.as_bytes())
+            .find(|(k, _)| k == "payment_intent")
+            .unwrap()
+            .1
+            .into_owned();
+        let rows=s.refund_rows.clone().unwrap_or_else(||{
+            if s.refunds.contains(&intent) {
+                let session=s.sessions.values().find(|v|v["payment_intent"]==intent).unwrap();
+                json!([{"id":"re_1","currency":"usd","status":"succeeded","payment_intent":intent,"amount":session["amount_total"]}])
+            }else{json!([])}
+        });
+        return (200, json!({"has_more":false,"data":rows}));
+    }
     match (method, path.split('/').collect::<Vec<_>>().as_slice()) {
         ("POST", ["", "v1", "checkout", "sessions"]) => {
             let key = headers
@@ -653,13 +673,33 @@ fn merchant_builds_a_store_and_customers_buy_from_it() {
         "/s/kiln/cart/add",
         &[("variant", &large), ("quantity", "2")],
     );
+    // Hold the create response across a full reconciliation pass at zero grace.
+    fake.lock().unwrap().delay_create = true;
     let cancel_session = session_of(&browser.post("/s/kiln/checkout", &[]));
+    fake.lock().unwrap().delay_create = false;
     let cancel_url = fake.lock().unwrap().sessions[&cancel_session]["cancel_url"]
         .as_str()
         .unwrap()
         .to_owned();
     let path = &cancel_url[cancel_url.find("/s/").unwrap()..];
-    assert_eq!(browser.get(path).location(), "/s/kiln/cart?m=cancelled");
+    assert!(browser.get(path).body.contains("Cancel checkout?"));
+    assert_eq!(browser.send("HEAD", path, "", None).status, 200);
+    assert_eq!(
+        browser
+            .post(&path.replace("/kiln/", "/other/"), &[("confirm", "1")])
+            .status,
+        404
+    );
+    assert_eq!(browser.post(path, &[]).status, 400);
+    assert_eq!(browser.send("POST", path, "confirm=1", None).status, 403);
+    assert_eq!(
+        fake.lock().unwrap().sessions[&cancel_session]["status"],
+        "open"
+    );
+    assert_eq!(
+        browser.post(path, &[("confirm", "1")]).location(),
+        "/s/kiln/cart?m=cancelled"
+    );
     assert_eq!(
         fake.lock().unwrap().sessions[&cancel_session]["status"],
         "expired"
@@ -891,8 +931,99 @@ fn merchant_builds_a_store_and_customers_buy_from_it() {
             .contains("This order was refunded")
     );
     assert!(shopper.get(&order_path).body.contains("Payment received"));
+
+    // The provider's current amounts win over delayed or duplicate webhook bodies.
+    let db = rusqlite::Connection::open(dir.join("bazaar.sqlite3")).unwrap();
+    let session = fake.lock().unwrap().sessions[&quiet_session].clone();
+    let total = session["amount_total"].as_i64().unwrap();
+    let intent = &session["payment_intent"];
+    for (i, (status, amount, state, credited)) in [
+        ("pending", total, "pending", 0),
+        ("failed", total, "failed", 0),
+        ("succeeded", 100, "partial", 100),
+        ("succeeded", total, "refunded", total),
+        ("succeeded", total, "refunded", total),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        fake.lock().unwrap().refund_rows = Some(
+            json!([{"id":"re_test","currency":"usd","status":status,"payment_intent":intent,"amount":amount}]),
+        );
+        let kind = if i == 4 {
+            "refund.failed"
+        } else {
+            "charge.refunded"
+        };
+        let event = json!({"id":format!("evt_refund_{i}"),"type":kind,"data":{"object":{"payment_intent":intent,"amount_refunded":total}}});
+        for _ in 0..2 {
+            assert_eq!(signed_webhook(&base, &event, WEBHOOK).status, 200);
+        }
+        let saved: (String, i64, String) = db
+            .query_row(
+                "SELECT refund_state,refunded_amount,status FROM orders WHERE session=?",
+                [&quiet_session],
+                |r| r.try_into(),
+            )
+            .unwrap();
+        assert_eq!(
+            saved,
+            (
+                state.into(),
+                credited,
+                if credited == total {
+                    "refunded"
+                } else {
+                    "paid"
+                }
+                .into()
+            )
+        );
+    }
+    drop(db);
     drop(app);
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn recovery_reconciles_a_second_store_past_fifty_unfinished_orders() {
+    let fake = stripe_double();
+    let (dir, port) = setup("backlog", &fake);
+    drop(start(&dir, THEME, port));
+    let db = rusqlite::Connection::open(dir.join("bazaar.sqlite3")).unwrap();
+    db.execute_batch("
+        INSERT INTO merchants VALUES(1,'a','x',0),(2,'b','y',0);
+        INSERT INTO stores(merchant,slug,name,theme,accent) VALUES(1,'a','a','market','clay'),(2,'b','b','market','clay');
+        WITH RECURSIVE ids(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM ids WHERE n<53)
+        INSERT INTO orders(store,number,token,status,subtotal,shipping,total,created,expires,session)
+        SELECT CASE WHEN n<=50 THEN 1 ELSE 2 END,n,n,'pending',100,0,100,0,
+          CASE WHEN n=53 THEN 0 ELSE unixepoch()+1800 END,
+          CASE WHEN n<=51 THEN 'cs_test_' || n END FROM ids;
+    ").unwrap();
+    // The first session is unreachable. The next 49 remain open.
+    for n in 2..=51 {
+        let id = format!("cs_test_{n}");
+        let session = json!({"id":id,"status":"open","amount_total":100,"currency":"usd"});
+        fake.lock().unwrap().sessions.insert(id, session);
+    }
+    pay(&fake, "cs_test_51", None);
+    let app = start(&dir, "-", port);
+    let status = |id: i64| {
+        db.query_row("SELECT status FROM orders WHERE id=?", [id], |r| {
+            r.get::<_, String>(0)
+        })
+        .unwrap()
+    };
+    wait_for(|| status(51) == "paid" && status(53) == "expired");
+    assert_eq!(status(1), "pending");
+    assert_eq!(status(52), "pending");
+    let report: Value =
+        serde_json::from_str(control(&dir, "LISP/1 STATUS").strip_prefix("ok ").unwrap()).unwrap();
+    assert_eq!(report["unresolved"]["count"], 1);
+    assert_eq!(report["unresolved"]["orders"][0]["order"], 1);
+    drop(app);
+    drop(db);
+    fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
@@ -983,6 +1114,10 @@ fn mock_payments_run_the_whole_flow_without_stripe() {
         serde_json::from_str(&fs::read_to_string(dir.join("bazaar.json")).unwrap()).unwrap();
     let mut settings = settings;
     settings["payments"] = "mock".into();
+    settings
+        .as_object_mut()
+        .unwrap()
+        .remove("pending_grace_seconds");
     settings.as_object_mut().unwrap().remove("stripe_api");
     fs::write(dir.join("bazaar.json"), settings.to_string()).unwrap();
     let app = start(&dir, THEME, port);
@@ -1010,7 +1145,7 @@ fn mock_payments_run_the_whole_flow_without_stripe() {
             ("vid", ""),
             ("vname", ""),
             ("vprice", "40"),
-            ("vstock", "1"),
+            ("vstock", "4"),
         ],
     );
     let mut shopper = Browser::new(&base);
@@ -1121,6 +1256,77 @@ fn mock_payments_run_the_whole_flow_without_stripe() {
         .status,
         401
     );
+    let checkout = || {
+        let mut buyer = Browser::new(&base);
+        buyer.post(
+            "/s/mock/cart/add",
+            &[("variant", &variant), ("quantity", "1")],
+        );
+        let url = buyer.post("/s/mock/checkout", &[]).location().to_owned();
+        (buyer, url[base.len()..].to_owned())
+    };
+    let (mut second, second_path) = checkout();
+    let paid = second.post(&second_path, &good).location()[base.len()..].to_owned();
+    assert!(second.get(&paid).body.contains("Payment received"));
+    let (mut third, pending) = checkout();
+    let snapshot = control(&dir, "LISP/1 SNAPSHOT paid");
+    let data: Value = serde_json::from_str(snapshot.strip_prefix("ok ").unwrap()).unwrap();
+    let backup = Path::new(data["path"].as_str().unwrap());
+    use sha2::Digest;
+    assert_eq!(
+        hex::encode(sha2::Sha256::digest(fs::read(backup).unwrap())),
+        data["sha256"]
+    );
+    drop(db);
+    drop(app);
+
+    let restored = tempfile::tempdir_in("/tmp").unwrap();
+    let root = restored.path();
+    fs::set_permissions(root, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::copy(backup, root.join("bazaar.sqlite3")).unwrap();
+    for file in ["bazaar.json", "mock-stripe.key", "mock-webhook.secret"] {
+        fs::copy(dir.join(file), root.join(file)).unwrap();
+    }
+    let app = start(root, "-", port);
+    assert!(control(root, "LISP/1 PROBE").contains("ready"));
+    assert!(
+        shopper
+            .get(&order_path)
+            .body
+            .contains("This order was refunded")
+    );
+    assert!(second.get(&paid).body.contains("Payment received"));
+    assert_eq!(second.post(&second_path, &good).status, 410);
+    let db = rusqlite::Connection::open(root.join("bazaar.sqlite3")).unwrap();
+    let id: i64 = db
+        .query_row("SELECT id FROM orders WHERE status='paid'", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    m.post(
+        &format!("/admin/orders/{id}/refund"),
+        &[("csrf", &csrf), ("confirm", "1")],
+    );
+    wait_for(|| second.get(&paid).body.contains("This order was refunded"));
+    let receipt = third.post(&pending, &good).location()[base.len()..].to_owned();
+    assert!(third.get(&receipt).body.contains("Payment received"));
+    let counts: (i64, i64, i64) = db
+        .query_row(
+            "SELECT stock, (SELECT COUNT(*) FROM mock_sessions),
+            (SELECT COUNT(*) FROM mock_refunds) FROM variants",
+            [],
+            |r| r.try_into(),
+        )
+        .unwrap();
+    assert_eq!(counts, (1, 3, 2));
+    db.execute("DELETE FROM mock_refunds", []).unwrap();
+    assert!(control(root, "LISP/1 PROBE").starts_with("err"));
+    assert!(control(root, "LISP/1 SNAPSHOT incomplete").starts_with("err"));
+    drop(db);
+    fs::rename(root.join("bazaar.sqlite3"), root.join("old.sqlite3")).unwrap();
+    fs::copy(backup, root.join("bazaar.sqlite3")).unwrap();
+    assert!(control(root, "LISP/1 PROBE").starts_with("err"));
+    assert_eq!(third.get(&pending).status, 500);
     drop(app);
     let _ = fs::remove_dir_all(&dir);
 }

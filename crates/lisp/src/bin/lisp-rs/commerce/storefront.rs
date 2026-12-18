@@ -47,8 +47,10 @@ pub(super) async fn storefront(r: Req, ctx: &Arc<Ctx>) -> Resp {
             let total = field(&r.form, "total").parse().ok();
             return checkout(slug.into(), cookie, total, ctx).await;
         }
-        (false, [action @ ("order" | "cancelled"), token]) => {
-            return order_page(slug.into(), token.to_string(), *action == "cancelled", ctx).await;
+        (false, ["order", token]) => return order_page(slug.into(), token.to_string(), false, false, ctx).await,
+        (_, ["cancelled", token]) => {
+            reject_if!(post && field(&r.form, "confirm") != "1", 400, "confirm cancellation");
+            return order_page(slug.into(), token.to_string(), true, post, ctx).await;
         }
         _ => {}
     }
@@ -220,7 +222,7 @@ async fn checkout(slug: String, cookie: Option<String>, expected_total: Option<i
         set("client_reference_id", &pending.order.to_string());
         set("metadata[order]", token);
         set("metadata[store]", &slug);
-        set("expires_at", &(db::now() + 30 * 60 + 5).to_string());
+        set("expires_at", &pending.expires.to_string());
         set("payment_intent_data[description]", &format!("{name} order #{}", pending.number));
         let rate = "shipping_options[0][shipping_rate_data]";
         let label = if pending.shipping == 0 { "Free shipping" } else { "Standard shipping" };
@@ -252,20 +254,29 @@ async fn checkout(slug: String, cookie: Option<String>, expected_total: Option<i
         {
             let id = session["id"].as_str().unwrap_or("").to_owned();
             let url = session["url"].as_str().unwrap_or("").to_owned();
-            ctx.with("attach", move |c| {
-                db::attach_session(&c.db, order, &id)?;
+            let session_id = id.clone();
+            if let Some(Ok(true)) = ctx.owner.run(move |c| db::attach_session(&c.db, order, &session_id)).await {
                 eprintln!("event=checkout order={order}");
-                Ok(Resp::redirect(url))
-            })
-            .await
+                return Resp::redirect(url);
+            }
+            // The URL must never leave the server unless this order owns it.
+            if stripe.expire(&id).await.is_err() {
+                eprintln!("event=unattached_session order={order}");
+            }
+            Resp::text(503, "Checkout unavailable. Please review your cart.")
         }
         other => {
             if let Err(e) = &other {
                 eprintln!("event=checkout_failed order={order} error={e}");
             }
-            // No session URL reached the customer, so the reservation can go back.
+            if let Ok(session) = other
+                && let Some(id) = session["id"].as_str()
+            {
+                let _ = stripe.expire(id).await;
+            }
+            // A timeout can hide an accepted request. Its fixed deadline also
+            // bounds the lifetime of a session lost during process shutdown.
             ctx.with("checkout-release", move |c| {
-                db::expire(&mut c.db, order)?;
                 let data = cart_view(c, &store, Some(&cookie), Some("We couldn't start checkout. Please try again."))?;
                 c.render(502, "cart", &store, data, Some(&cookie))
             })
@@ -299,11 +310,11 @@ fn apply(c: &mut Core, session: &Json) -> Result<()> {
             match db::mark_paid(&c.db, id, &paid)? {
                 Ok(true) => eprintln!("event=paid order={order}"),
                 Ok(false) => {}
-                Err(problem) => eprintln!("event=payment_mismatch {problem}"),
+                Err(problem) => return Err(problem.into()),
             }
         }
         (Some("expired"), _) => {
-            if db::expire(&mut c.db, order)? {
+            if db::expire(&mut c.db, order, Some(id))? {
                 eprintln!("event=expired order={order}");
             }
         }
@@ -319,32 +330,55 @@ async fn sync(ctx: &Arc<Ctx>, session: String, expire_open: bool) -> Result<()> 
     };
     let mut s = stripe.session(&session).await?;
     if expire_open && s["status"] == "open" {
+        fail_if!(s["id"] != session, "provider session mismatch");
         s = match stripe.expire(&session).await {
             Ok(s) => s,
             // It may have completed in between; read it again.
             Err(_) => stripe.session(&session).await?,
         };
     }
+    fail_if!(s["id"] != session, "provider session mismatch");
     ctx.owner.run(move |c| apply(c, &s)).await.ok_or("owner unavailable")??;
     Ok(())
 }
 
-async fn order_page(slug: String, token: String, cancel: bool, ctx: &Arc<Ctx>) -> Resp {
-    let valid = token.len() == 64 && token.bytes().all(|b| b.is_ascii_hexdigit());
-    if valid {
-        let key = token.clone();
-        let session = ctx.owner.run(move |c| db::pending_session(&c.db, &key)).await;
-        if let Some(Ok(Some(session))) = session
-            && let Err(e) = sync(ctx, session, cancel).await
-        {
-            eprintln!("event=sync_failed error={e}");
+async fn order_page(slug: String, token: String, cancel: bool, confirmed: bool, ctx: &Arc<Ctx>) -> Resp {
+    reject_if!(!(token.len() == 64 && token.bytes().all(|b| b.is_ascii_hexdigit())), 404, "Not found");
+    let lookup = || {
+        let (store, key) = (slug.clone(), token.clone());
+        ctx.owner.run(move |c| db::checkout_for_store(&c.db, &store, &key))
+    };
+    let Some((status, session)) = (match lookup().await {
+        Some(Ok(value)) => value,
+        _ => return Resp::busy(),
+    }) else {
+        return Resp::not_found();
+    };
+    if cancel && !confirmed {
+        let body = if status == "pending" {
+            format!(
+                "<h1>Cancel checkout?</h1><p>Your cart will be saved.</p><form method=post action='/s/{slug}/cancelled/{token}'><button name=confirm value=1>Cancel checkout</button></form><a href='/s/{slug}/cart'>Back to cart</a>"
+            )
+        } else {
+            format!("<a href='/s/{slug}/order/{token}'>View order</a>")
+        };
+        return Resp::html(200, super::pages::public("Checkout", &body));
+    }
+    if status == "pending"
+        && let Some(session) = session
+        && let Err(e) = sync(ctx, session, cancel).await
+    {
+        eprintln!("event=sync_failed error={e}");
+        if cancel {
+            return Resp::busy();
         }
     }
     if cancel {
-        return Resp::redirect(format!("/s/{slug}/cart?m=cancelled"));
-    }
-    if !valid {
-        return Resp::not_found();
+        return match lookup().await {
+            Some(Ok(Some((status, _)))) if status == "expired" => Resp::redirect(format!("/s/{slug}/cart?m=cancelled")),
+            Some(Ok(Some(_))) => Resp::redirect(format!("/s/{slug}/order/{token}")),
+            _ => Resp::busy(),
+        };
     }
     ctx.with("order", move |c| {
         let Some(store) = db::store_by_slug(&c.db, &slug)? else {
@@ -356,6 +390,30 @@ async fn order_page(slug: String, token: String, cancel: bool, ctx: &Arc<Ctx>) -
         }
     })
     .await
+}
+
+pub(super) async fn sync_refund(ctx: &Arc<Ctx>, intent: &str) -> Result<&'static str> {
+    let stripe = ctx.stripe.as_ref().ok_or("payments disabled")?;
+    // Serialize reads for the same payment, including webhook and admin races.
+    let slot = Sha256::digest(intent.as_bytes())[0] as usize % ctx.refunds.len();
+    let _guard = ctx.refunds[slot].lock().await;
+    let key = intent.to_owned();
+    let (revision, total) = ctx
+        .owner
+        .run(move |c| db::refund_version(&c.db, &key))
+        .await
+        .ok_or("owner unavailable")??
+        .ok_or("refund before payment")?;
+    let list = stripe.refunds(intent).await?;
+    let (state, amount) = stripe::refund_totals(&list, intent, total)?;
+    let key = intent.to_owned();
+    let saved = ctx
+        .owner
+        .run(move |c| db::record_refund(&c.db, &key, revision, state, amount))
+        .await
+        .ok_or("owner unavailable")??;
+    fail_if!(!saved, "refund changed during refresh");
+    Ok(state)
 }
 
 pub(super) async fn webhook(r: Req, ctx: &Arc<Ctx>) -> Resp {
@@ -372,6 +430,24 @@ pub(super) async fn webhook(r: Req, ctx: &Arc<Ctx>) -> Resp {
     };
     let id = event["id"].as_str().unwrap_or("").to_owned();
     reject_if!(!stripe::valid_id(&id, "evt_"), 400, "invalid event");
+    if matches!(
+        event["type"].as_str(),
+        Some("charge.refunded" | "refund.created" | "refund.updated" | "refund.failed" | "charge.refund.updated")
+    ) {
+        let Some(intent) = event["data"]["object"]["payment_intent"].as_str().filter(|id| stripe::valid_id(id, "pi_"))
+        else {
+            return Resp::text(400, "missing payment intent");
+        };
+        let key = id.clone();
+        match ctx.owner.run(move |c| c.db.prepare_cached("SELECT 1 FROM events WHERE id=?")?.exists([key])).await {
+            Some(Ok(true)) => return Resp::text(200, "ok"),
+            Some(Ok(false)) => (),
+            _ => return Resp::busy(),
+        }
+        if sync_refund(ctx, intent).await.is_err() {
+            return Resp::busy();
+        }
+    }
     ctx.with("webhook", move |c| {
         let ok = Resp::text(200, "ok");
         if c.db.prepare_cached("SELECT 1 FROM events WHERE id=?")?.exists([&id])? {
@@ -382,11 +458,6 @@ pub(super) async fn webhook(r: Req, ctx: &Arc<Ctx>) -> Resp {
             "checkout.session.completed" | "checkout.session.async_payment_succeeded" | "checkout.session.expired" => {
                 apply(c, object)?
             }
-            "charge.refunded" => {
-                if let Some(intent) = object["payment_intent"].as_str() {
-                    db::mark_refunded_by_intent(&c.db, intent)?;
-                }
-            }
             _ => {}
         }
         db::first_event(&c.db, &id)?;
@@ -395,31 +466,53 @@ pub(super) async fn webhook(r: Req, ctx: &Arc<Ctx>) -> Resp {
     .await
 }
 
-/// Close abandoned checkouts and catch payments whose redirect never arrived.
+async fn reconcile_one(ctx: Arc<Ctx>, (order, session, expires, refund): db::Due) {
+    let result = if let Some(intent) = refund {
+        sync_refund(&ctx, &intent).await.map(|_| ())
+    } else if let Some(session) = session {
+        sync(&ctx, session, db::now() >= expires).await
+    } else {
+        ctx.owner
+            .run(move |c| db::expire(&mut c.db, order, None).map(|_| ()))
+            .await
+            .unwrap_or_else(|| Err("owner unavailable".into()))
+    };
+    let failed = result.is_err();
+    if failed {
+        eprintln!("event=reconcile_failed order={order}")
+    }
+    ctx.owner.run(move |c| db::retry(&c.db, order, failed)).await;
+}
+
+/// Keep four requests in flight at most. Move the cursor past every
+/// attempted row, even if the provider stays unavailable for that order.
 pub(super) async fn reconcile(ctx: Arc<Ctx>) {
+    // Freeze each sweep's upper bound so continuous arrivals cannot
+    // prevent a return to earlier orders.
+    let (mut cursor, mut end) = (0, 0);
     loop {
         tokio::time::sleep(Duration::from_secs(ctx.config.reconcile_every)).await;
         let grace = ctx.config.pending_grace;
-        let Some(Ok(stale)) = ctx.owner.run(move |c| db::stale_pending(&c.db, db::now() - grace)).await else {
+        let Some(Ok((page, through))) = ctx
+            .owner
+            .run(move |c| {
+                let at = db::now();
+                let through = if cursor == 0 { db::last_order(&c.db)? } else { end };
+                db::due(&c.db, cursor, at - grace, at, through).map(|page| (page, through))
+            })
+            .await
+        else {
             continue;
         };
-        for (order, session, expires) in stale {
-            match session {
-                None => {
-                    ctx.owner
-                        .run(move |c| {
-                            if db::expire(&mut c.db, order).unwrap_or(false) {
-                                eprintln!("event=expired order={order} reason=no_session");
-                            }
-                        })
-                        .await;
-                }
-                Some(session) => {
-                    if let Err(e) = sync(&ctx, session, db::now() > expires).await {
-                        eprintln!("event=reconcile_failed order={order} error={e}");
-                    }
-                }
+        end = through;
+        cursor = page.last().filter(|row| page.len() == 50 && row.0 < end).map_or(0, |row| row.0);
+        let mut jobs = tokio::task::JoinSet::new();
+        for row in page {
+            if jobs.len() >= 4 {
+                jobs.join_next().await;
             }
+            jobs.spawn(reconcile_one(ctx.clone(), row));
         }
+        while jobs.join_next().await.is_some() {}
     }
 }

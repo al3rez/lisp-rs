@@ -139,10 +139,13 @@ def lifecycle(tmp):
         assert not stage.exists()
         assert request(p, ctl("ROLLBACK 2 1")) == ["reloaded", 3]
         check(p, 3, 410)
+    marker = root / ".owner-0"
+    marker.write_text("stale")
     stage.touch(mode=0o600)
     stage.write_text("partial")
     with session(root) as p:
         check(p, 3, 410)
+        assert marker.read_text() == "stale"
         assert not stage.exists()
         root.rename(tmp / "detached")
         directory(root)
@@ -288,6 +291,7 @@ def owner(root, source):
                         break
                     except (ConnectionRefusedError, FileNotFoundError):
                         time.sleep(0.01)
+            assert client(endpoint, "LISP/1 PROBE")[0] == "ready"
             assert endpoint.stat().st_mode & 0o777 == 0o600
             yield endpoint
         finally:

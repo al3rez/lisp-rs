@@ -169,7 +169,12 @@ impl Disk {
             return Err("new images need an empty directory".into());
         }
         // Establish the effective owner without relying on the caller's environment.
-        let test = PathBuf::from(format!(".owner-{}", std::process::id()));
+        // An interrupted start can leave a marker even when the supervisor
+        // reuses the same PID. Skip existing entries and create exclusively.
+        let test = (0..64)
+            .map(|n| PathBuf::from(format!(".owner-{n}")))
+            .find(|path| fs::symlink_metadata(path).is_err())
+            .ok_or("owner marker slots exhausted")?;
         let uid = create(&test)?.metadata()?.uid();
         fs::remove_file(&test)?;
         if uid != meta.uid() {

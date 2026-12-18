@@ -29,13 +29,13 @@ header nav a:hover,.saga a:hover { box-shadow:inset 0 -3rem #f90 }
 .search { background:#fc6; padding:4rem 4rem 3rem; border:1rem solid #8d98ab; border-top:0; height:92rem; font:10.67rem/13rem var(--sans); margin-bottom:18.5rem }
 .search select { display:block; width:126rem; height:17rem; font:11rem var(--sans); border:0; border-radius:3rem; background:white; appearance:none; text-indent:9rem; padding:0 }
 .lookup form { position:relative }
-.store .search::after { content:""; position:absolute; top:4rem; left:116rem; width:14rem; height:17rem; pointer-events:none; background:url(/classic/art.png) -125rem -221rem/1008rem 725rem no-repeat }
+.left .search::after { content:""; position:absolute; top:4rem; left:116rem; width:14rem; height:17rem; pointer-events:none; background:url(/classic/art.png) -125rem -221rem/1008rem 725rem no-repeat }
 .search input { border:2rem inset #eee; width:111rem; height:21rem; font:12rem var(--sans) }
 .search button { display:inline-block; width:23rem; height:23rem; --x:-127rem; --y:-239rem; padding:0; border:0; cursor:pointer; margin-left:3rem; vertical-align:middle }
 .search div { display:flex; align-items:center; margin:1rem 0 15rem }
 .browse h2 { --y:-327.5rem }
 .browse ul { border:1rem solid #8d98ab; border-top:0; font:bold 13.333rem/16rem var(--sans); padding:7rem 4rem 0 21rem; color:#039 }
-.browse li { padding-bottom:6.65rem }
+.browse li { padding-bottom:6.65rem; break-inside:avoid }
 .browse li::marker { font-size:13rem }
 .feature { padding:8rem 3rem 0 8rem; letter-spacing:-.02rem }
 .auction,.library,.news { font:13.333rem/16rem var(--sans) }
@@ -117,7 +117,7 @@ em { color:#c00; font-style:normal; font-weight:bold }
 .booktabs,.bookbar { display:flex; justify-content:center; align-items:stretch; text-align:center; text-transform:uppercase; position:absolute; width:100%; font:bold 9.5rem/11rem "Arial Narrow",Arial,sans-serif }
 .booktabs { height:24rem; bottom:28rem; color:#454545 }
 .booktabs a { display:grid; align-items:center; padding:4rem 8rem 0; border:1rem solid #333; border-bottom:none; border-radius:10rem 10rem 0 0; background:#efefce }
-.booktabs a:nth-child(2),.booktabs a:hover { background:#363; color:#fc6 }
+.booktabs a:hover { background:#363; color:#fc6 }
 .bookbar { height:28rem; bottom:0; background:#363; color:#fff; letter-spacing:.45rem }
 .bookbar a { display:grid; align-items:center; padding:0 13rem; border-left:1rem solid #476e25 }
 .bookbar a:hover,.tools a:hover { text-decoration:underline }
@@ -148,6 +148,21 @@ em { color:#c00; font-style:normal; font-weight:bold }
 #reviews { clear:both; border-top:1rem solid #888; padding-top:8rem; margin-bottom:34rem }
 .detail h2 { color:#c60; font:bold 19rem/23rem "Times New Roman",serif; margin:13rem 0 17rem }
 .detail ul { padding-left:40rem; margin-bottom:17rem; line-height:20rem }
+/* The scan shows Welcome selected. Paint the changed tabs over that artwork. */
+@media (min-width:809px) {
+ .tabs a[aria-current],.bottom a:first-child:not([aria-current]) {
+   display:grid; align-items:center; text-align:center; text-indent:0; text-decoration:none;
+   text-transform:uppercase; font:bold 8.7rem/9rem Arial,sans-serif; border:1rem solid #555;
+   border-bottom:none; border-radius:10rem 10rem 0 0; background:#efefce; color:#444;
+ }
+ .tabs .bottom a:first-child[aria-current] { text-indent:-9999em; background:transparent; border:0 }
+ .tabs .top a[aria-current] { margin-top:1rem }
+ .tabs .top a:nth-child(2)[aria-current] { font-size:8rem }
+}
+.cover:has(img) { background:white; border:none; padding:0; justify-content:center }
+.cover img { width:100%; height:100%; object-fit:contain }
+.info .cover:has(img) { width:165rem; height:142rem; margin-right:12rem }
+.store .detail { margin-top:12rem }
 /* Small viewports retain the same links in reading order. */
 @media (max-width:808px) {
  :root,.product { font-size:1px }
@@ -169,7 +184,7 @@ em { color:#c00; font-style:normal; font-weight:bold }
  .lookup { grid-row:1; display:flex; background:#fc6; align-items:center }
  .lookup h2 { width:70px; --y:-197rem; background-color:#069; margin:0 }
  .search { display:flex; align-items:center; height:auto; border:0; margin:0; flex:1; min-width:0; font-size:0; line-height:0 }
- .store .search::after { display:none }
+ .left .search::after { display:none }
  .search select { appearance:auto; width:32%; height:30px; font-size:13px }
  .search div { flex:1; min-width:0; margin:0 0 0 3px }
  .search input { width:calc(100% - 30px); height:30px; font-size:16px }
@@ -206,4 +221,9 @@ em { color:#c00; font-style:normal; font-weight:bold }
  .result { grid-template-columns:96px minmax(0,1fr) }
  .inside table { font-size:12px }
  .inside td button { display:block }
+}
+
+.tabs a[aria-current],.booktabs a[aria-current] { background-color:var(--blue); color:#fc6 }
+@media (max-width:520px) {
+ .info .cover:has(img) { width:118rem; height:112rem }
 }

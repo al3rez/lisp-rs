@@ -51,3 +51,21 @@ details, bidding, ratings, wish lists, checkout, receipt history and narrow
 layouts. Screenshots go to `target/classic`. The integration test covers
 live publication and rollback, restart, cross-origin rejection, duplicate
 confirmation, server-side totals, receipt isolation and merchant order counts.
+
+## Catalog photos
+
+Run `python3 scripts/classic-photos.py` from the repository root to stage
+330-pixel thumbnails under `target/classic/photos/`. The importer calls
+[Wikimedia Commons imageinfo](https://www.mediawiki.org/wiki/API:Imageinfo)
+with reviewed file titles and verifies the CC0 label and JPEG format.
+Compare with the product before copying a photo into this directory and
+registering its SKU in `classic.rs`. The server embeds the selected images.
+Shopper browsers make no calls to the photo provider.
+
+- [Canon S10](https://commons.wikimedia.org/wiki/File:Canon_S10.jpg) by 1e-Skip, CC0.
+- [Sony Discman](https://commons.wikimedia.org/wiki/File:Jaren_80_%E2%80%93_2009-046-272_(9624488774).jpg) by Studio Alijn, CC0. The catalog describes a representative portable player.
+
+For books, [Open Library Covers](https://openlibrary.org/dev/docs/api/covers)
+accepts an ISBN. For music, [Cover Art Archive](https://musicbrainz.org/doc/Cover_Art_Archive/API)
+accepts a MusicBrainz release or release-group ID. These are separate lookup
+options. Neither is called by the store or the Commons importer.

@@ -46,6 +46,36 @@ async function exercise(browser) {
     if (link.includes('/classic/search')) assert.match(await response.text(), /class=result/, link)
   }
   console.log(links.length + ' distinct homepage destinations passed')
+  async function checkTab(dept) {
+    const selected = page.locator('.tabs [aria-current=page], .booktabs [aria-current=page]')
+    assert.equal(await selected.count(), 1, dept)
+    assert.equal(await selected.getAttribute('href'), '/classic/search?dept=' + dept)
+    assert.equal(await selected.evaluate(el => getComputedStyle(el).backgroundColor), 'rgb(0, 102, 153)')
+    assert(await selected.evaluate(el => el.scrollWidth <= el.clientWidth + 1), dept + ' tab clipped')
+  }
+  for (const width of [1008, 390]) {
+    await page.setViewportSize({ width, height: 800 })
+    await open('')
+    const departments = await page.locator('.tabs a[href*="dept="]').evaluateAll(
+      all => all.map(a => new URL(a.href).searchParams.get('dept')))
+    assert.equal(departments.length, 11)
+    for (const dept of departments) {
+      await page.locator('.tabs a[href$="=' + dept + '"]').click()
+      await checkTab(dept)
+      if (dept === 'Electronics') {
+        await page.waitForLoadState('load')
+        assert.equal(await page.locator('article img').evaluateAll(
+          all => all.filter(img => img.naturalWidth > 0).length), 2)
+        await capture('electronics-' + width)
+      }
+      await page.locator('article h3 a').first().click()
+      await checkTab(dept)
+      await page.goBack()
+      await checkTab(dept)
+    }
+  }
+  console.log('All 11 department tabs passed on desktop and mobile, including product pages and Back')
+  await page.setViewportSize({ width: 1008, height: 725 })
   await open('/item/poster')
   await button('Raise mock bid by $1')
   await page.getByText('$13.50').waitFor()

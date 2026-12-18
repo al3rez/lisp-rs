@@ -8,6 +8,22 @@
   (if (= xs '()) out (join f (rest xs) (str out (f (first xs))))))
 (defn each (xs f) (join f xs ""))
 
+(defn tab (active key label)
+  (str "<a href='" (if (= key "Welcome") "/classic" (str "/classic/search?dept=" key))
+       "'" (if (= key active) " aria-current='page'" "") ">" label "</a>"))
+
+(defn masthead (active)
+  (str "<header><a class=badge href=/classic/help>Bazaar · 2000 replica<br>Mock shopping only</a>"
+       "<nav aria-label=Stores class=tabs><div class=top>"
+       (tab active "Auctions" "Auctions") (tab active "Art" "Art &amp; Collectibles")
+       (tab active "zShops" "zShops") (tab active "Tools" "Tools &amp; Hardware")
+       (tab active "Garden" "Lawn &amp; Patio")
+       "</div><div class=bottom>"
+       (tab active "Welcome" "Welcome") (tab active "Books" "Books") (tab active "Music" "Music")
+       (tab active "Video" "DVD &amp; Video") (tab active "Electronics" "Electronics")
+       (tab active "Software" "Software") (tab active "Toys" "Toys &amp; Video Games")
+       "</div></nav>" header))
+
 (defn search-box (q dept)
   (str "<section class=lookup><h2 class=art>Search</h2><form class=search action=/classic/search>"
        "<select name=dept aria-label=Department>"
@@ -26,8 +42,12 @@
            "<b>Already a customer?</b><br><a href=/classic/account>Sign in</a> to see what's<br><a href='/classic/search?dept=New'><strong>New for You</strong></a>.")
        "</div>" news "</aside></div>"))
 
+(defn item-path (item)
+  (str "/classic/item/" (text item "id")
+       (if (map/get item "from") (str "?dept=" (text item "from")) "")))
+
 (defn link (item)
-  (str "<a href=/classic/item/" (text item "id") ">" (text item "title") "</a>"))
+  (str "<a href='" (item-path item) "'>" (text item "title") "</a>"))
 
 (defn action (item verb label)
   (str "<form method=post action=/classic/" verb "><input type=hidden name=id value='" (text item "id")
@@ -48,8 +68,12 @@
       (str "<b>Our Price:</b> <em>" (text item "amount") "</em>")))
 
 (defn cover (item)
-  (str "<a href=/classic/item/" (text item "id") " class='cover cover-" (text item "id") "' aria-label='"
-       (text item "title") "'><span>" (text item "maker") "</span>" (text item "title") "</a>"))
+  (str "<a href='" (item-path item) "' class='cover cover-" (text item "id") "' aria-label='"
+       (text item "title") "'>"
+       (if (map/get item "photo")
+           (str "<img alt='' src='/classic/" (text item "id") ".jpg'>")
+           (str "<span>" (text item "maker") "</span>" (text item "title")))
+       "</a>"))
 
 (defn result (item)
   (str "<article class=result>" (cover item)
@@ -76,12 +100,12 @@
 
 (defn related-link (item) (str "<li>" (link item) "&#59; " (text item "maker") "</li>"))
 
-(defn product (item related)
+(defn product (item related dept)
   (let ((book (= (map/get item "id") "hearts")))
-    (str bookhead "<div class=detail><aside><b>Product Information</b><nav><b>at a glance</b>"
+    (str (if (= dept "Books") bookhead (masthead dept)) "<div class=detail><aside><b>Product Information</b><nav><b>at a glance</b>"
          "<a href=#reviews>reviews</a><a href=#about>about this item</a><a href=#related>if you like this item…</a>"
          "<a href=/classic/wish>my wish list</a><a href=/classic/cart>shopping cart</a></nav>"
-         "<b>Keyword Search</b>" (search-box "" (if book "Books" ""))
+         "<b>Keyword Search</b>" (search-box "" dept)
          "Full search: <a href='/classic/search?dept=Books'>Books</a>, <a href='/classic/search?dept=Music'>Music</a>, <a href='/classic/search?dept=Video'>Video</a>, <a href='/classic/search?dept=Toys'>Toys</a>, or <a href='/classic/search?dept=Electronics'>Electronics</a></aside>"
          "<main><h1>" (text item "title") "</h1>by <a href='#about'>" (text item "maker") "</a>"
          "<div class=info><div class=buy><div>" (buy item)
@@ -152,14 +176,14 @@
 
 (defn layout (view data)
   (choose
-    (= view "home") (str header (home data))
-    (= view "item") (product (map/get data "item") (map/get data "related"))
-    true (str header "<div class=inside><aside class=left>"
+    (= view "home") (str (masthead "Welcome") (home data))
+    (= view "item") (product (map/get data "item") (map/get data "related") (map/get data "active"))
+    true (str (masthead (map/get data "active")) "<div class=inside><aside class=left>"
               (if (= view "search") (search-box (map/get data "q") (map/get data "dept")) (search-box "" ""))
               browse "</aside><main>" (content view data) "</main></div>")))
 
 (defn render (view data)
-  (str "<!doctype html><html lang=en class='" (if (= view "item") "product" "store") "'><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'>"
-       "<title>" (if (= view "item") (text (map/get data "item") "title") (if (= view "home") "Welcome" view)) " | Bazaar · April 2000 replica</title><link rel=stylesheet href=/classic/style.css><body>"
+  (str "<!doctype html><html lang=en class='" (if (= view "item") (if (= (map/get data "active") "Books") "product" "store") "store") "'><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'>"
+       "<title>" (if (= view "item") (text (map/get data "item") "title") (if (= view "home") "Welcome" view)) " | Bazaar · April 2000 replica</title><link rel=stylesheet href=/classic/style.css?v=2><body>"
        (layout view data)
        "<footer><a href=/classic>Welcome</a> | <a href=/classic/cart>Shopping Cart</a> | <a href=/classic/wish>Wish List</a> | <a href=/classic/help>Help</a> | <a href=/>Bazaar</a><br>Historical replica · Simulated shopping only · Unaffiliated with Amazon</footer></body></html>"))

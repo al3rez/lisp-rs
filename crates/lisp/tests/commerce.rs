@@ -1472,6 +1472,25 @@ fn classic_shopping_survives_a_live_release_and_restart() {
     assert!(home.body.contains("Friday, April 7, 2000"));
     assert!(home.body.contains("Always Two There Are"));
     assert!(shopper.cookies.is_empty());
+    for path in [
+        "/classic/search?dept=Electronics&q=camera",
+        "/classic/item/camera",
+        "/classic/item/camera?dept=Music",
+    ] {
+        let page = shopper.get(path);
+        assert_eq!(page.body.matches("aria-current=").count(), 1);
+        assert!(page.body.contains("dept=Electronics' aria-current='page'"));
+        assert!(page.body.contains("/classic/camera.jpg"));
+    }
+    assert_eq!(shopper.get("/classic/missing.jpg").status, 404);
+    let toys = shopper.get("/classic/search?dept=Toys");
+    assert!(toys.body.contains("/classic/item/force?dept=Toys"));
+    assert!(
+        shopper
+            .get("/classic/item/force?dept=Toys")
+            .body
+            .contains("dept=Toys' aria-current='page'")
+    );
     let results = shopper.get("/classic/search?dept=Books&q=Star+Wars");
     assert!(results.body.contains("/classic/item/novel"));
     assert!(!results.body.contains("/classic/item/force"));

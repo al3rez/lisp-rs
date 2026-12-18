@@ -55,9 +55,32 @@ fn product(id: &str) -> Option<&'static Json> {
 fn price(item: &Json) -> i64 {
     item["price"].as_i64().expect("catalog price")
 }
+// Some browse filters belong to a wider department in the two-row masthead.
+fn department(tag: &str) -> &str {
+    match tag {
+        "Games" | "Plush" => "Toys",
+        "Nonfiction" | "Rare" => "Books",
+        "Rock" | "Used" => "Music",
+        "DVD" | "VHS" | "Documentary" => "Video",
+        "Dollar" | "Comics" => "Auctions",
+        "Books" | "Music" | "Video" | "Electronics" | "Software" | "Toys" | "Auctions" | "Art"
+        | "zShops" | "Tools" | "Garden" => tag,
+        _ => "",
+    }
+}
+
+fn photo(id: &str) -> Option<&'static [u8]> {
+    match id {
+        "camera" => Some(include_bytes!(asset!("camera.jpg"))),
+        "disc" => Some(include_bytes!(asset!("disc.jpg"))),
+        _ => None,
+    }
+}
+
 fn listing(item: &Json, session: &Json) -> Json {
     let id = item["id"].as_str().unwrap();
     let mut row = item.clone();
+    row["photo"] = photo(id).is_some().into();
     let bid = session["bids"][id].as_i64().unwrap_or(price(item));
     row["amount"] = money(price(item)).into();
     row["auction"] = tagged(item, "Auctions").into();
@@ -196,8 +219,17 @@ fn page(core: &mut Core, req: &Req, path: &[&str], session: &Json) -> Result<Res
                         }
                     }
                 })
-                .map(|i| listing(i, session))
+                .map(|i| {
+                    let mut row = listing(i, session);
+                    if path[0] == "search" && !department(dept).is_empty() && i["tags"][0] != dept {
+                        row["from"] = dept.into();
+                    }
+                    row
+                })
                 .collect();
+            if path[0] == "search" {
+                data["active"] = department(dept).into();
+            }
             data["q"] = q.into();
             data["dept"] = dept.into();
             data["count"] = rows.len().into();
@@ -207,6 +239,14 @@ fn page(core: &mut Core, req: &Req, path: &[&str], session: &Json) -> Result<Res
         ["item", id] => {
             let Some(item) = product(id) else {
                 return Ok(Resp::not_found());
+            };
+            // A product may be listed in several departments. Only accept
+            // a referring category that actually contains this product.
+            let dept = req.query("dept");
+            data["active"] = if tagged(item, dept) && !department(dept).is_empty() {
+                department(dept).into()
+            } else {
+                item["tags"][0].clone()
             };
             data["item"] = listing(item, session);
             let related: Vec<_> = ITEMS
@@ -275,6 +315,19 @@ fn page(core: &mut Core, req: &Req, path: &[&str], session: &Json) -> Result<Res
 
 pub(super) async fn route(req: Req, ctx: &Arc<Ctx>) -> Resp {
     if req.method != "POST" {
+        if let Some(bytes) = req
+            .path
+            .strip_prefix("/classic/")
+            .and_then(|name| name.strip_suffix(".jpg"))
+            .and_then(photo)
+        {
+            return Resp {
+                mime: "image/jpeg",
+                body: Bytes::from_static(bytes),
+                cache: true,
+                ..Resp::html(200, String::new())
+            };
+        }
         match req.path.as_str() {
             "/classic/style.css" => return Resp::css(include_str!(asset!("classic.css")).into()),
             "/classic/art.png" | "/classic/books.png" => {

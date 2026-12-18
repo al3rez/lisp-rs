@@ -10,22 +10,13 @@ const {createInterface} = require('node:readline');
 process.chdir(path.resolve(__dirname,'..'));
 const bin = path.resolve(process.env.CARGO_TARGET_DIR || 'target','release','lisp-rs');
 const pack = (...args) => execFileSync('python3',['examples/editor/pack.py', ...args]);
-const dir = fs.mkdtempSync('/tmp/lisp-editor-');
-const file = path.join(dir,'app.lisp');
-fs.writeFileSync(file,pack());
-const app = spawn(bin,['app',file,dir],{stdio:['ignore','pipe','inherit']});
-
-async function test() {
-  const [url] = await Promise.race([
-    once(createInterface({input: app.stdout}), 'line'),
-    once(app,'exit').then(() => {throw Error('App stopped before startup');})
-  ]);
+async function exercise(url,token,publish,native=false) {
   const browser = await chromium.launch({
     ...(process.env.CHROME_PATH && {executablePath:process.env.CHROME_PATH}),
     headless: true
   });
   try {
-    const context = await browser.newContext();
+    const context = await browser.newContext({ignoreHTTPSErrors:native});
     const editor = await context.newPage();
     const errors = [];
     editor.on('pageerror', error => errors.push(error.message));
@@ -40,7 +31,6 @@ async function test() {
     await field('key').fill('wrong');
     await field('save').click();
     await msg('Check the store access key and try again.');
-    const token = fs.readFileSync(path.join(dir,'write.token'),'utf8');
     await field('key').fill(token);
     await field('save').click();
     await msg('Product saved.');
@@ -51,7 +41,7 @@ async function test() {
     assert.match(await page.textContent('main'),/Linen <bag> & tea.*\$14\.05/);
     await editor.getByRole('button',{name:'Edit Linen <bag> & tea'}).click();
     await field('price').fill('11.25');
-    execFileSync(bin,['publish',dir,'1','-'],{input:pack('--feature')});
+    publish();
     await field('save').click();
     await msg('$11.25');
     await page.reload();
@@ -62,11 +52,28 @@ async function test() {
       if(process.env.SCREEN_DIR) await editor.screenshot({path:path.join(process.env.SCREEN_DIR,width+'.png')});
     }
     await editor.getByRole('button',{name:'Edit Linen <bag> & tea'}).click();
+    // Lose the acknowledgement after a real commit. Require a successful
+    // readback before allowing a retry, even if the first refresh fails.
+    await field('price').fill('11.20');
+    await editor.route('**/edit',async route=>{
+      assert.equal((await route.fetch()).status(),200);
+      await route.fulfill({status:503,body:'commit unconfirmed'});
+    },{times:1});
+    await field('save').click();
+    await msg('Save unconfirmed. Refresh the catalog before trying again.');
+    assert.ok(await field('save').isDisabled());
+    await editor.route('**/products',route=>route.fulfill({status:503}),{times:1});
+    await field('refresh').click();
+    await msg('Could not load the catalog. Refresh to retry.');
+    assert.ok(await field('remove').isDisabled());
+    await field('refresh').click();
+    await msg('$11.20');
+    await editor.getByRole('button',{name:'Edit Linen <bag> & tea'}).click();
     // A second merchant saves a new price while the first form is open.
     const other = await context.request.post(url+'/edit', {
       headers: {Authorization:'Bearer '+token},
       data: {
-        expected: {sku:'TEA', title:'Linen <bag> & tea', cents:1125},
+        expected: {sku:'TEA', title:'Linen <bag> & tea', cents:1120},
         next: {sku:'TEA', title:'Linen <bag> & tea', cents:1099}
       }
     });
@@ -84,14 +91,69 @@ async function test() {
     await msg('Product deleted.');
     await msg('Add your first product using the form.');
     assert.deepEqual(errors,[]);
-    console.log('Browser editor passed: authorization, add, live publish, edit, storefront, narrow and wide layouts, stale edit rejection, cancel and delete.');
+    console.log('Browser editor passed: authorization, add, live publish, edit, storefront, narrow and wide layouts, unconfirmed save, stale edit rejection, cancel and delete.');
   } finally { await browser.close(); }
 }
-test().catch(err=>{console.error(err);process.exitCode=1;}).finally(async()=>{
-  if(app.exitCode===null && app.signalCode===null) {
-    const stopped=once(app,'exit');
-    app.kill('SIGTERM');
-    await stopped;
+
+async function cargo() {
+  const dir = fs.mkdtempSync('/tmp/lisp-editor-');
+  const file = path.join(dir,'app.lisp');
+  fs.writeFileSync(file,pack());
+  const app = spawn(bin,['app',file,dir],{stdio:['ignore','pipe','inherit']});
+  try {
+    const [url] = await Promise.race([
+      once(createInterface({input: app.stdout}), 'line'),
+      once(app,'exit').then(() => {throw Error('App stopped before startup');})
+    ]);
+    const token=fs.readFileSync(path.join(dir,'write.token'),'utf8');
+    await exercise(url,token,()=>execFileSync(bin,['publish',dir,'1','-'],{input:pack('--feature')}));
+  } finally {
+    if(app.exitCode===null && app.signalCode===null) {
+      const stopped=once(app,'exit');
+      app.kill('SIGTERM');
+      await stopped;
+    }
+    fs.rmSync(dir,{recursive:true,force:true});
   }
-  fs.rmSync(dir,{recursive:true,force:true});
-});
+}
+
+// Keep the Docker network disabled. Forward only this test browser's
+// loopback TLS connections into the disposable container.
+async function native(id) {
+  assert.match(id,/^[a-f0-9]{64}$/);
+  const exec=(...args)=>execFileSync('docker',['exec',id,...args],{encoding:'utf8'});
+  const dir='/pressure/image';
+  const token=exec('cat',dir+'/write.token');
+  const sessions=new Map();
+  const relay=require('node:net').createServer(socket=>{
+    const peer=spawn('docker',['exec','-i',id,'bash','-ec',
+      'exec 3<>/dev/tcp/127.0.0.1/8443; cat <&3 & reader=$!; cat >&3; kill "$reader" 2>/dev/null || true']);
+    sessions.set(peer,socket);
+    peer.on('close',()=>{
+      sessions.delete(peer);
+      socket.destroy();
+    });
+    socket.on('error',()=>socket.destroy());
+    socket.on('close',()=>peer.stdin.end());
+    peer.stdin.on('error',()=>socket.destroy());
+    socket.pipe(peer.stdin);
+    peer.stdout.pipe(socket);
+  });
+  relay.listen(0,'127.0.0.1');
+  await once(relay,'listening');
+  try {
+    await exercise('https://localhost:'+relay.address().port,token,()=>{
+      const reply=exec('sh','-ec','/worker send '+dir+'/owner.sock </publish.json');
+      assert.deepEqual(JSON.parse(reply),['reloaded',2]);
+    },true);
+  } finally {
+    relay.close();
+    for (const [peer,socket] of sessions) {
+      socket.destroy();
+      peer.kill('SIGKILL');
+    }
+  }
+}
+
+(process.argv[2]==='--native'?native(process.argv[3]):cargo())
+  .catch(err=>{console.error(err);process.exitCode=1;});

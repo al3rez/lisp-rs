@@ -59,7 +59,8 @@ impl Session {
                     .disk
                     .as_ref()
                     .ok_or("snapshots require a durable directory")?;
-                Ok(format!("[\"snapshot\",\"{}\"]", disk.snapshot(name)?))
+                let (path, digest) = disk.snapshot(name)?;
+                Ok(format!("[\"snapshot\",\"{path}\",\"{digest}\"]"))
             }
             Publish(expected, source) => self.publish(expected, source),
             Rollback(expected, target) => {
@@ -118,6 +119,7 @@ impl Session {
 }
 
 pub fn serve(seed: &str, directory: Option<&str>) -> Fallible<()> {
+    let initial = std::env::current_dir()?;
     let mut disk = directory
         .map(|dir| Disk::open(dir, seed != "-"))
         .transpose()?;
@@ -126,7 +128,7 @@ pub fn serve(seed: &str, directory: Option<&str>) -> Fallible<()> {
             .ok_or("reopening requires a directory")?
             .load()?
     } else {
-        let source = crate::source(seed)?;
+        let source = crate::console::read(std::fs::File::open(initial.join(seed))?, SOURCE_LIMIT)?;
         let mut image = app::build(&source, 1, None, Interrupt::default())?;
         let history = VecDeque::new();
         if let Some(disk) = &mut disk {

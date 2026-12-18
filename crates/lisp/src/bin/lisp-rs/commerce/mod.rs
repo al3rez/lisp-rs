@@ -26,6 +26,8 @@ mod classic;
 mod db;
 mod design;
 mod files;
+#[path = "../../../../../../lisp-rattle/src/forms.rt"]
+mod forms;
 mod merchant;
 mod mockpay;
 mod page_data;
@@ -62,6 +64,9 @@ const MAX_WEBHOOK: usize = 256 * 1024;
 
 // ------------------------------------------------------------------ helpers
 
+use forms::clean;
+#[cfg(test)]
+use forms::slugify;
 pub use pages::field;
 
 use super::{random_token, storage};
@@ -72,32 +77,6 @@ fn sha256(text: &str) -> String {
 
 fn same(a: &str, b: &str) -> bool {
     bool::from(a.as_bytes().ct_eq(b.as_bytes()))
-}
-
-fn slugify(title: &str) -> String {
-    let mut out = String::new();
-    for c in title.chars().flat_map(char::to_lowercase) {
-        if c.is_ascii_alphanumeric() {
-            out.push(c);
-        } else if !out.ends_with('-') && !out.is_empty() {
-            out.push('-');
-        }
-        if out.len() >= 60 {
-            break;
-        }
-    }
-    out.trim_matches('-').to_string()
-}
-
-/// Trimmed text with no control characters other than newlines.
-fn clean(text: &str, max: usize, multiline: bool) -> Option<String> {
-    let t = text.trim();
-    if t.chars().count() > max
-        || t.chars().any(|c| c.is_control() && !(multiline && (c == '\n' || c == '\r' || c == '\t')))
-    {
-        return None;
-    }
-    Some(t.replace("\r\n", "\n"))
 }
 
 // ------------------------------------------------------------------ release

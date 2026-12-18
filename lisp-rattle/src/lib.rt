@@ -9,6 +9,7 @@ mod bytecode;
 pub mod catalog;
 mod compiler;
 mod data;
+pub mod forms;
 mod image;
 mod json;
 pub mod merchant;

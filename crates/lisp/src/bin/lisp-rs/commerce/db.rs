@@ -8,8 +8,10 @@ pub use super::storage::DbResult as Result;
 
 pub const SCHEMA: i64 = 3;
 pub const MAX_PRODUCTS: i64 = 200;
-pub use super::pages::{MAX_VARIANTS, Summary};
-pub const MAX_PRICE: i64 = 10_000_000;
+use super::{
+    forms::{ProductInput, Settings},
+    pages::Summary,
+};
 pub const CHECKOUT_SECONDS: i64 = 31 * 60;
 
 pub fn now() -> i64 {
@@ -264,16 +266,6 @@ projection!(stores, store_fields,
 read!(store_by_slug(db, slug: &str) -> Option<Json>, optional stores!("slug=?"), store_fields);
 read!(store_by_id(db, id: i64) -> Json, one stores!("id=?"), store_fields);
 
-pub struct Settings {
-    pub name: String,
-    pub headline: String,
-    pub theme: String,
-    pub accent: String,
-    pub shipping: i64,
-    pub free_over: i64,
-    pub published: bool,
-}
-
 pub fn save_settings(db: &Connection, store: i64, s: &Settings) -> Result<()> {
     db.execute(
         "UPDATE stores SET name=?,headline=?,theme=?,accent=?,shipping=?,free_over=?,published=?
@@ -322,16 +314,6 @@ read!(product(db, store: i64, id: i64) -> Option<Json>,
 
 read!(product_by_handle(db, store: i64, handle: &str) -> Option<Json>,
     optional products!("store=? AND handle=? AND status='active'"), |r| product_row(db, r));
-
-pub struct ProductInput {
-    pub title: String,
-    pub handle: String,
-    pub description: String,
-    pub art: String,
-    pub status: String,
-    /// (existing variant id, name, price, stock)
-    pub variants: Vec<(Option<i64>, String, i64, Option<i64>)>,
-}
 
 /// Insert or update a product and replace its variant list in one transaction.
 pub fn save_product(

@@ -2,7 +2,7 @@
 use super::Result;
 pub use super::catalog::{banner, catalog};
 pub use super::payments::{Quote, price};
-pub use lisp_rs::merchant::{Program, STARTER};
+pub use lisp_rs::merchant::{Program, STARTER, slug_ok};
 use rusqlite::OptionalExtension;
 
 // The same owner serializes every request and publication. Evicting a

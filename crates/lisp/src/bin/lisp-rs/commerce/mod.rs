@@ -464,8 +464,10 @@ pub(super) async fn handle(req: Request<Incoming>, ctx: Arc<Ctx>) -> Resp {
     let fields = |bytes: &[u8]| form_urlencoded::parse(bytes).into_owned().collect();
     let query = fields(parts.uri.query().unwrap_or_default().as_bytes());
     let form = if method == "POST"
-        && header(&headers, "content-type").is_some_and(|t| t.starts_with("application/x-www-form-urlencoded"))
-    {
+        && headers.get_all("content-type").iter().count() == 1
+        && header(&headers, "content-type").is_some_and(|t| {
+            t.split(';').next().unwrap_or_default().trim().eq_ignore_ascii_case("application/x-www-form-urlencoded")
+        }) {
         fields(&body)
     } else {
         vec![]

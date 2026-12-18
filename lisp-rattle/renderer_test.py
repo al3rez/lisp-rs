@@ -287,9 +287,20 @@ with subprocess.Popen([{str(worker)!r}, "renderer"], stdin=subprocess.PIPE, stdo
         request("/s/kiln/cart", buyer, "q1=3")
         request("/s/kiln/cart", buyer, "q1=2")
         assert control("status")["renderer"]["cart_checks"] == 3
-        assert b"$34.00" in request("/s/kiln/cart", buyer)[0]
+        cart_page = request("/s/kiln/cart", buyer)[0]
+        assert b"$34.00" in cart_page
+        review = re.search(rb'name=review value="([a-f0-9]{64})"', cart_page)[1].decode()
         before = control("status")["renderer"]
         assert before["merchant_views"] == 2 and before["merchant_checks"] == 1
+        for mime, body, code in [
+            ("application/json", '{"total":1}', 415),
+            ("application/x-www-form-urlencoded-fake", "total=1", 415),
+            ("text/plain", "review=invalid", 415),
+            ("Application/X-Www-Form-Urlencoded; charset=UTF-8", "total=bad", 422),
+            ("application/x-www-form-urlencoded", "totla=1", 422),
+        ]:
+            request("/s/kiln/checkout", buyer, body, code, {"Content-Type": mime})
+        request("/s/kiln/checkout?review=invalid", buyer, "total=3400", 422)
         # Keep totals intact while altering one price, stock count or variant.
         for action in ("unit", "reserved", "variant"):
             fault.write_text(action)
@@ -300,13 +311,24 @@ with subprocess.Popen([{str(worker)!r}, "renderer"], stdin=subprocess.PIPE, stdo
                 assert db.execute("SELECT count(*) FROM orders").fetchone() == (0,)
                 assert db.execute("SELECT next_order FROM stores").fetchone() == (1001,)
                 assert db.execute("SELECT stock FROM variants").fetchone() == (5,)
-        request("/s/kiln/checkout", buyer, "total=3400")
-        assert control("status")["renderer"]["merchant_checks"] == 2
-        assert control("status")["renderer"]["checkout_checks"] == 1
+        # The same price now describes a different product. The old summary
+        # must not authorize it. Checkout from the refreshed form succeeds.
+        with closing(sqlite3.connect(directory / "bazaar.sqlite3")) as db, db:
+            db.execute("UPDATE products SET title='New cup' WHERE id=1")
+        stale = request("/s/kiln/checkout", buyer, "total=3400&review=" + review, 409)[0]
+        assert b"Your cart changed." in stale
+        refreshed = re.search(rb'name=review value="([a-f0-9]{64})"', stale)[1].decode()
+        assert refreshed != review
+        with closing(sqlite3.connect(directory / "bazaar.sqlite3")) as db:
+            assert db.execute("SELECT COUNT(*) FROM orders").fetchone() == (0,)
+            assert db.execute("SELECT stock FROM variants").fetchone() == (5,)
+        request("/s/kiln/checkout", buyer, "total=3400&review=" + refreshed, headers={"Content-Type": "Application/X-Www-Form-Urlencoded; charset=utf-8"})
+        assert control("status")["renderer"]["merchant_checks"] == 4
+        assert control("status")["renderer"]["checkout_checks"] == 2
         fault.write_text("probe-stock")
         failed = subprocess.run([host, "probe", directory], capture_output=True, timeout=12)
         assert failed.returncode != 0 and not fault.exists() and control("status")["renderer"]["pid"] is None
-        assert control("probe")["ready"] and control("status")["renderer"]["checkout_checks"] == 1
+        assert control("probe")["ready"] and control("status")["renderer"]["checkout_checks"] == 2
         print("Checkout rejected wrong price, variant and stock counts without opening an order")
         editor = "bz_session=" + session_key
         page = request("/admin/design", editor)[0].decode()

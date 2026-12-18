@@ -1482,6 +1482,25 @@ fn checkout_rechecks_the_reviewed_items_when_the_total_is_unchanged() {
     assert_eq!(count("SELECT COUNT(*) FROM orders"), 0);
     assert_eq!(count("SELECT SUM(stock) FROM variants"), 2);
     assert_eq!(count("SELECT next_order FROM stores"), 1001);
+    let product = "/admin/products/2";
+    let old = revision(&merchant.get(product));
+    let save = |client: &mut Browser, revision: &str, stock: &str| {
+        client.post(
+            product,
+            &[
+                ("csrf", &csrf),
+                ("revision", revision),
+                ("title", "New frame"),
+                ("handle", "frame"),
+                ("art", "grid"),
+                ("status", "active"),
+                ("vid", "2"),
+                ("vname", ""),
+                ("vprice", "40"),
+                ("vstock", stock),
+            ],
+        )
+    };
     let go = buyer.post(checkout, &[("total", "4500"), ("review", &updated)]);
     assert_eq!(go.status, 303);
     assert!(
@@ -1492,7 +1511,53 @@ fn checkout_rechecks_the_reviewed_items_when_the_total_is_unchanged() {
     );
     assert_eq!(count("SELECT variant FROM order_items"), 2);
     assert_eq!(count("SELECT stock FROM variants WHERE id=1"), 1);
-    assert_eq!(count("SELECT stock FROM variants WHERE id=2"), 0);
+    let stock = || count("SELECT stock FROM variants WHERE id=2");
+    assert_eq!(stock(), 0);
+    // Saving an old form must not put a reserved unit back on sale.
+    let conflict = save(&mut merchant, &old, "1");
+    assert_eq!(conflict.status, 409);
+    assert!(conflict.body.contains("Product or stock changed"));
+    let during = revision(&conflict);
+    assert_ne!(old, during);
+    assert_eq!(stock(), 0);
+    let token: String = db
+        .query_row("SELECT token FROM orders", [], |r| r.get(0))
+        .unwrap();
+    let cancel = format!("/s/display/cancelled/{token}");
+    assert_eq!(buyer.post(&cancel, &[("confirm", "1")]).status, 303);
+    assert_eq!(stock(), 1);
+    // The form generated during the hold must not undo the restored unit.
+    assert_eq!(save(&mut merchant, &during, "0").status, 409);
+    assert_eq!(stock(), 1);
+    let retry = buyer.post(checkout, &[("total", "4500"), ("review", &updated)]);
+    let paid = buyer.post(
+        retry.location().strip_prefix(&app.base).unwrap(),
+        &[
+            ("email", "buyer@example.org"),
+            ("name", "Buyer"),
+            ("line1", "1 Main St"),
+            ("city", "Springfield"),
+            ("postal", "12345"),
+            ("country", "US"),
+            ("card", "4242 4242 4242 4242"),
+        ],
+    );
+    assert!(
+        buyer
+            .get(paid.location().strip_prefix(&app.base).unwrap())
+            .body
+            .contains("Payment received")
+    );
+    assert_eq!(save(&mut merchant, &old, "1").status, 409);
+    assert_eq!(save(&mut merchant, "", "1").status, 409);
+    assert_eq!(stock(), 0);
+    let fresh = revision(&merchant.get(product));
+    let invalid = save(&mut merchant, &fresh, "-1");
+    assert_eq!(invalid.status, 422);
+    assert_eq!(revision(&invalid), fresh);
+    assert_eq!(save(&mut merchant, &fresh, "0").status, 303);
+    assert_eq!(save(&mut merchant, &fresh, "1").status, 409);
+    assert_eq!(stock(), 0);
     drop(db);
     drop(app);
     fs::remove_dir_all(dir).unwrap();

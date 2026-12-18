@@ -30,8 +30,7 @@ impl Review {
                 {
                     review.basket = Some(value.clone());
                 }
-                "review" | "total" => return Err("invalid confirmation"),
-                _ => {}
+                _ => return Err("invalid confirmation"),
             }
         }
         if review.basket.is_some() && review.total.is_none() {
@@ -41,8 +40,8 @@ impl Review {
     }
 }
 
-// Only inventory facts and the expected amount cross the worker boundary.
-// Customer-facing titles, the order token and the review digest stay local.
+// The checkout command carries the store and design, inventory facts and
+// expected amount. It omits item titles, order tokens and customer data.
 pub struct Plan {
     pub quote: payments::Quote,
     pub outcome: Result<Vec<i64>, Refusal>,

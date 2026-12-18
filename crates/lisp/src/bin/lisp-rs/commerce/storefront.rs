@@ -48,6 +48,13 @@ pub(super) async fn storefront(r: Req, ctx: &Arc<Ctx>) -> Resp {
     };
     match (post, rest) {
         (true, ["checkout"]) => {
+            // A nonempty submission must never fall back to legacy checkout.
+            reject_if!(!r.body.is_empty() && r.form.is_empty(), 415, "Expected a checkout form.");
+            reject_if!(
+                r.query.iter().any(|(k, _)| matches!(k.as_str(), "total" | "review")),
+                422,
+                "Use the checkout form."
+            );
             let Ok(review) = super::checkout::Review::parse(&r.form) else {
                 return Resp::text(422, "Invalid checkout confirmation.");
             };

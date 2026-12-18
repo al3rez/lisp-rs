@@ -40,16 +40,25 @@ pub(super) async fn admin(r: Req, ctx: &Arc<Ctx>) -> Resp {
             (false, ["design.css"]) => c.release.design_css.reply(&r.uri, &r.headers),
             (false, ["products"]) => Resp::html(200, pages::product_list(&nav, m, &db::products(&c.db, id, false)?)),
             (_, ["products", target]) => {
+                // Check the exact product and inventory the merchant saw in
+                // the same SQLite transaction that replaces its variants.
+                let tx = c.db.transaction()?;
                 let product = if *target == "new" {
                     None
                 } else {
-                    let Some(product) = db::product(&c.db, id, target.parse().unwrap_or(0))? else {
+                    let Some(product) = db::product(&tx, id, target.parse().unwrap_or(0))? else {
                         return Ok(Resp::not_found());
                     };
                     Some(product)
                 };
                 let existing = product.as_ref().and_then(|p| p["id"].as_i64());
+                let revision = product
+                    .as_ref()
+                    .map(|p| serde_json::to_string(&(id, p)))
+                    .transpose()?
+                    .map(|text| super::sha256(&text));
                 let mut form = pages::ProductForm {
+                    revision: revision.as_deref(),
                     id: existing,
                     product: product.as_ref(),
                     arts: &c.release.program.arts,
@@ -57,10 +66,20 @@ pub(super) async fn admin(r: Req, ctx: &Arc<Ctx>) -> Resp {
                     error: existing.and(m),
                 };
                 if post {
+                    if let Some(expected) = revision.as_deref() {
+                        let mut sent = r.form.iter().filter(|(key, _)| key == "revision");
+                        if sent.next().map(|(_, value)| value.as_str()) != Some(expected) || sent.next().is_some() {
+                            form.error = Some("Product or stock changed. Review the latest values before saving.");
+                            return Ok(Resp::html(409, pages::product_form(&nav, &form)));
+                        }
+                    }
                     let outcome = match product_input(&r.form, &c.release.program.arts) {
-                        Ok(input) => db::save_product(&mut c.db, id, existing, &input)?,
+                        Ok(input) => db::save_product(&tx, id, existing, &input)?,
                         Err(message) => Err(message),
                     };
+                    if outcome.is_ok() {
+                        tx.commit()?;
+                    }
                     match outcome {
                         Ok(pid) if existing.is_some() => Resp::redirect(format!("/admin/products/{pid}?m=saved")),
                         Ok(_) => Resp::redirect("/admin/products?m=created"),

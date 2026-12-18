@@ -314,6 +314,7 @@ pub fn product_list(nav: &Nav, flash: Option<&str>, products: &[Json]) -> String
 }
 
 pub struct ProductForm<'a> {
+    pub revision: Option<&'a str>,
     pub id: Option<i64>,
     pub product: Option<&'a Json>,
     pub form: Option<&'a [(String, String)]>,
@@ -396,6 +397,8 @@ pub fn product_form(nav: &Nav, f: &ProductForm) -> String {
         );
     }
     let action = f.id.map_or("/admin/products/new".to_string(), |id| format!("/admin/products/{id}"));
+    let revision =
+        f.revision.map(|r| format!("<input type=hidden name=revision value=\"{}\">", e(r))).unwrap_or_default();
     let title = if f.id.is_some() { "Edit product" } else { "Add product" };
     let view = match (f.id, f.product) {
         (Some(_), Some(p)) if s(p, "status") == "active" => {
@@ -408,7 +411,7 @@ pub fn product_form(nav: &Nav, f: &ProductForm) -> String {
         title,
         None,
         &format!(
-            "{view}{}<form method=post action={action} class=stack>\
+            "{view}{}<form method=post action={action} class=stack>{revision}\
              <input type=hidden name=csrf value={}>\
              <label>Title<input name=title required maxlength=80 value=\"{}\"></label>\
              <label>URL handle<span class=hint>Leave blank to make one from the title</span>\

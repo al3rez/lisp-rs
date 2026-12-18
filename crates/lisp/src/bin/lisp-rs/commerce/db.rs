@@ -344,12 +344,11 @@ read!(product_by_handle(db, store: i64, handle: &str) -> Option<Json>,
 
 /// Insert or update a product and replace its variant list in one transaction.
 pub fn save_product(
-    db: &mut Connection,
+    tx: &Transaction,
     store: i64,
     id: Option<i64>,
     p: &ProductInput,
 ) -> Result<std::result::Result<i64, String>> {
-    let tx = db.transaction()?;
     if tx
         .prepare("SELECT 1 FROM products WHERE store=? AND handle=? AND id IS NOT ?")?
         .exists(params![store, p.handle, id])?
@@ -381,8 +380,7 @@ pub fn save_product(
             tx.last_insert_rowid()
         }
     };
-    replace_variants(&tx, id, &p.variants)?;
-    tx.commit()?;
+    replace_variants(tx, id, &p.variants)?;
     Ok(Ok(id))
 }
 

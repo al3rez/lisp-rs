@@ -90,6 +90,58 @@ async function noOverflow(page, label) {
     await m.click('button.primary');
     await m.waitForURL(/m=saved/);
 
+    // Only exercise publishing against a fresh, isolated local fixture.
+    if (process.env.BAZAAR_TEST_DESIGN === '1') {
+      assert.equal(new URL(base).hostname, '127.0.0.1');
+      const visitor = await browser.newPage();
+      watch(visitor, 'design-visitor');
+      await m.click('nav a[href="/admin/design"]');
+      const name = m.getByLabel('Store name', {exact:true});
+      const headline = m.getByLabel('Headline', {exact:true});
+      assert.equal(await name.inputValue(), store.name);
+      await m.click('a:has-text("Preview a summer sale")');
+      assert.match(await m.textContent('.hero'), /Summer sale/);
+      assert.match(await m.textContent('.workbench'), /15% off/);
+      await name.fill('Fieldwork Studio');
+      await headline.fill('Porcelain & stoneware');
+      await m.selectOption('select[name=theme]', 'atelier');
+      await m.selectOption('select[name=accent]', 'moss');
+      await m.fill('textarea[name=source]', `(defcomponent banner (headline)
+  (element p (element strong "Summer sale") " · 15% off orders over $100"))
+(defcomponent caption (title price available)
+  (if available (element small "Ready to ship") nil))
+(defcollection featured (title price available) (and available (<= price 2000)))
+(defpromotion summer-sale
+  (when (>= subtotal 10000) (discount 15) (free-shipping)))`);
+      await m.fill('input[name=sample]','100');
+      await m.click('button:has-text("Test changes")');
+      assert.match(await m.textContent('main'), /Featured/);
+      assert.match(await m.textContent('.hero'), /Summer sale/);
+      assert.match(await m.textContent('.workbench'), /15% off/);
+      await visitor.goto(base + '/s/fieldwork');
+      assert.doesNotMatch(await visitor.textContent('body'), /Summer sale/);
+      await m.setViewportSize({width:390,height:844});
+      await noOverflow(m,'phone editor');
+      await shot(m,'12-design-phone');
+      await m.setViewportSize({width:1280,height:860});
+      await shot(m,'13-design-desktop');
+      await m.click('button:has-text("Publish")');
+      await m.waitForURL(/m=published/);
+      await visitor.reload();
+      assert.match(await visitor.textContent('main'), /Summer sale/);
+      assert.equal(await visitor.textContent('.brand'),'Fieldwork Studio');
+      assert.equal(await visitor.locator('.rows').first().locator('a').count(),1);
+      await m.click('summary:has-text("Version history")');
+      await m.click('a:has-text("Load v0")');
+      assert.equal(await headline.inputValue(),store.headline);
+      await m.click('button:has-text("Publish")');
+      await m.waitForURL(/m=published/);
+      await visitor.reload();
+      assert.equal(await visitor.textContent('.brand'),store.name);
+      assert.doesNotMatch(await visitor.textContent('body'), /Summer sale/);
+      await visitor.close();
+    }
+
     // ---- shopper, desktop then phone
     for (const [label, viewport] of [['desktop', {width: 1280, height: 860}], ['phone', {width: 390, height: 844}]]) {
       const sctx = await browser.newContext({viewport, isMobile: label === 'phone', hasTouch: label === 'phone'});

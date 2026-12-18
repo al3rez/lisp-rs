@@ -1098,3 +1098,276 @@ fn mock_payments_run_the_whole_flow_without_stripe() {
     drop(app);
     let _ = fs::remove_dir_all(&dir);
 }
+
+fn revision(page: &Page) -> String {
+    let (_, tail) = page
+        .body
+        .split_once("name=revision value=\"")
+        .expect("design version");
+    tail[..64].to_owned()
+}
+
+#[test]
+fn store_designs_preview_publish_price_and_restore_in_isolation() {
+    let (dir, port) = setup("design", &stripe_double());
+    for key in ["stripe.key", "stripe-webhook.secret"] {
+        fs::remove_file(dir.join(key)).unwrap();
+    }
+    fs::write(
+        dir.join("bazaar.json"),
+        json!({"public_url":format!("http://127.0.0.1:{port}"),"payments":"mock"}).to_string(),
+    )
+    .unwrap();
+    let app = start(&dir, THEME, port);
+    let mut m = Browser::new(&app.base);
+    let mut other = Browser::new(&app.base);
+    let mut shopper = Browser::new(&app.base);
+    assert_eq!(shopper.get("/admin/design").location(), "/login");
+    for (merchant, slug) in [(&mut m, "linen"), (&mut other, "silk")] {
+        merchant.post(
+            "/signup",
+            &[
+                ("slug", slug),
+                ("name", slug),
+                ("email", &format!("{slug}@example.org")),
+                ("password", "example password 1234"),
+            ],
+        );
+    }
+    let csrf = m.get("/admin").csrf();
+    let created = m.post(
+        "/admin/products/new",
+        &[
+            ("csrf", &csrf),
+            ("title", "Scarf <L>"),
+            ("art", "grid"),
+            ("status", "active"),
+            ("vid", ""),
+            ("vname", ""),
+            ("vprice", "19.99"),
+            ("vstock", "2"),
+        ],
+    );
+    assert_eq!(created.status, 303);
+    let page = shopper.get("/s/linen/p/scarf-l");
+    let variant: String = page
+        .body
+        .split_once("name=variant value=")
+        .unwrap()
+        .1
+        .chars()
+        .take_while(char::is_ascii_digit)
+        .collect();
+    shopper.post(
+        "/s/linen/cart/add",
+        &[("variant", &variant), ("quantity", "2")],
+    );
+    assert!(shopper.get("/s/linen/cart").body.contains("$44.98"));
+    let edit = m.get("/admin/design");
+    assert_eq!(edit.status, 200, "{}", edit.body);
+    let rev = revision(&edit);
+    let code = r#"
+      (defcomponent banner (headline)
+        (element p (element strong "Summer <sale>") headline))
+      (defcomponent caption (title price available)
+        (if available (element mark title) nil))
+      (defcollection featured (title price available) (and available (<= price 2000)))
+      (defpromotion summer-sale (when (and (>= subtotal 3998) (>= quantity 2)) (discount 15) (free-shipping)))"#;
+    let post = |m: &mut Browser, rev: &str, action: &str, code: &str| {
+        m.post(
+            "/admin/design",
+            &[
+                ("csrf", &csrf),
+                ("revision", rev),
+                ("name", "New Linen"),
+                ("headline", "Linen & light"),
+                ("theme", "atelier"),
+                ("accent", "moss"),
+                ("action", action),
+                ("source", code),
+                ("sample", "39.98"),
+                ("units", "2"),
+            ],
+        )
+    };
+    assert_eq!(
+        other
+            .post("/admin/design", &[("csrf", &csrf), ("revision", &rev)])
+            .status,
+        403
+    );
+    for bad in [
+        "(defcomponent banner (headline) (element script headline))",
+        "(defcomponent banner (headline) (if true headline (set! x 1)))",
+        "(defcomponent banner (headline) (fs/read \"files\"))",
+        "(defcomponent banner (headline) (banner headline))",
+        "(defpromotion sale (when true (discount 100)))",
+        "(defcollection featured (title price available) (>= title 1))",
+        "(defmacro banner () true)",
+        "(ns core)",
+        "(defcomponent banner (headline) \"ok\") (defcomponent banner (headline) nil)",
+        "(defcomponent banner (headline) (if true \"ok\"",
+    ] {
+        let rejected = post(&mut m, &rev, "publish", bad);
+        assert_eq!(rejected.status, 422, "{bad}");
+        assert_eq!(revision(&rejected), rev);
+    }
+    let preview = post(&mut m, &rev, "preview", code);
+    assert_eq!(preview.status, 200, "{}", preview.body);
+    assert!(
+        preview.body.contains("15% off · $0.00 shipping"),
+        "{}",
+        preview.body
+    );
+    assert!(
+        preview
+            .body
+            .contains("<strong>Summer &lt;sale&gt;</strong>")
+    );
+    assert!(!shopper.get("/s/linen").body.contains("Summer"));
+    assert_eq!(post(&mut m, &rev, "publish", code).status, 303);
+    assert_eq!(post(&mut m, &rev, "publish", "").status, 409);
+    assert_eq!(other.get("/admin/design?restore=1").status, 404);
+    assert!(!shopper.get("/s/silk").body.contains("Summer"));
+    let live = shopper.get("/s/linen").body;
+    for expected in [
+        "New Linen",
+        "theme-atelier accent-moss",
+        "<strong>Summer &lt;sale&gt;</strong>Linen &amp; light",
+        "<mark>Scarf &lt;L&gt;</mark>",
+        "<h2>Featured</h2>",
+    ] {
+        assert!(live.contains(expected), "{live}");
+    }
+    assert!(!live.contains("csrf"));
+    assert_eq!(
+        shopper
+            .post("/s/linen/checkout", &[("total", "4498")])
+            .status,
+        409
+    );
+    let cart = shopper.get("/s/linen/cart").body;
+    assert!(
+        cart.contains("Promotion saved $5.98") && cart.contains("$34.00"),
+        "{cart}"
+    );
+    let go = shopper.post("/s/linen/checkout", &[("total", "3400")]);
+    let pay = go.location().strip_prefix(&app.base).unwrap();
+    assert!(shopper.get(pay).body.contains("Pay $34.00"));
+    drop(app);
+    let app = start(&dir, "-", port);
+    assert!(shopper.get("/s/linen").body.contains("Summer"));
+    let original = m.get("/admin/design?restore=0");
+    assert!(original.body.contains("value=\"linen\""));
+    let restored = m.post(
+        "/admin/design",
+        &[
+            ("csrf", &csrf),
+            ("revision", &revision(&original)),
+            ("name", "linen"),
+            ("headline", "Small-batch goods, made with care."),
+            ("theme", "market"),
+            ("accent", "ink"),
+            (
+                "source",
+                include_str!("../src/bin/lisp-rs/commerce/starter.lisp"),
+            ),
+            ("action", "publish"),
+        ],
+    );
+    assert_eq!(restored.status, 303);
+    assert!(!shopper.get("/s/linen").body.contains("Summer"));
+    assert!(m.get("/admin/design").body.contains("Design · v2"));
+    // Changing the rule can't reprice the already reserved checkout.
+    let done = shopper.post(
+        pay,
+        &[
+            ("email", "buyer@example.org"),
+            ("name", "Buyer"),
+            ("line1", "1 Main St"),
+            ("city", "Springfield"),
+            ("postal", "12345"),
+            ("country", "US"),
+            ("card", "4242 4242 4242 4242"),
+        ],
+    );
+    let receipt = shopper.get(done.location().strip_prefix(&app.base).unwrap());
+    assert!(
+        receipt.body.contains("Payment received")
+            && receipt.body.contains("$34.00")
+            && receipt.body.contains("Promotion saved $5.98"),
+        "{}",
+        receipt.body
+    );
+    assert!(
+        m.get("/admin/orders/1")
+            .body
+            .contains("Promotion saved $5.98")
+    );
+    drop(app);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn full_catalog_features_before_pagination_and_keeps_products_reachable() {
+    let (dir, port) = setup("catalog-pages", &stripe_double());
+    let app = start(&dir, THEME, port);
+    let mut merchant = Browser::new(&app.base);
+    merchant.post(
+        "/signup",
+        &[
+            ("name", "Full"),
+            ("slug", "full"),
+            ("email", "catalog@example.com"),
+            ("password", "example password 123"),
+        ],
+    );
+    let csrf = merchant.get("/admin").csrf();
+    let edit = merchant.get("/admin/design");
+    let design=merchant.post("/admin/design",&[("csrf",&csrf),("revision",&revision(&edit)),
+        ("name","Full"),("headline","All items"),("theme","atelier"),("accent","ink"),
+        ("source","(defcollection featured (title price available) (< price 2)) (defcomponent caption (title price available) (element p title))"),
+        ("action","publish")]);
+    assert_eq!(design.status, 303);
+    drop(app);
+    let db = rusqlite::Connection::open(dir.join("bazaar.sqlite3")).unwrap();
+    // Stress the character escaping and the per-product variant limit.
+    db.execute_batch("BEGIN").unwrap();
+    for i in 1..=200 {
+        db.execute(
+            "INSERT INTO products(id,store,handle,title,description,art,status,created)
+          VALUES(?,1,?,?,?,'grid','active',?)",
+            rusqlite::params![i, format!("item-{i}"), "&".repeat(80), "<".repeat(1000), i],
+        )
+        .unwrap();
+        for position in 0..12 {
+            db.execute(
+                "INSERT INTO variants(product,position,name,price) VALUES(?,?,?,?)",
+                rusqlite::params![i, position, format!("option {position}"), i],
+            )
+            .unwrap();
+        }
+    }
+    db.execute_batch("COMMIT").unwrap();
+    drop(db);
+    let app = start(&dir, "-", port);
+    let mut shopper = Browser::new(&app.base);
+    let mut catalog = String::new();
+    for n in 1..=13 {
+        let page = shopper.get(&format!("/s/full?page={n}"));
+        assert_eq!(page.status, 200, "page {n}");
+        if n == 1 {
+            assert!(page.body.contains("<h2>Featured</h2>"));
+            assert!(page.body.contains("/p/item-1\""));
+        }
+        assert_eq!(page.body.contains("Next →"), n < 13);
+        assert_eq!(page.body.contains("← Previous"), n > 1);
+        catalog += &page.body;
+    }
+    for i in 1..=200 {
+        assert_eq!(catalog.matches(&format!("/p/item-{i}\"")).count(), 1);
+    }
+    assert_eq!(merchant.get("/admin/design").status, 200);
+    drop(app);
+    fs::remove_dir_all(dir).unwrap();
+}

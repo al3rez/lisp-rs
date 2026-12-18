@@ -196,3 +196,14 @@ built on the live image. It has merchant accounts, products with options and
 stock, carts, hosted checkout (Stripe test mode or a built-in simulator),
 orders, fulfilment and refunds. Storefront themes are a Lisp release published
 to the running server. Start it with `lisp-rs bazaar THEME DIR PORT`.
+Open **Design** to edit a storefront in place, preview a [sample sale](examples/bazaar/summer.lisp)
+and publish or restore store-specific Lisp without restarting.
+
+The prelude includes `defcomponent`, `element`, `html/render`, `empty?`,
+`second`, integer comparisons, `seq/map`, `seq/filter`, `seq/reduce` and
+`seq/reverse`. Components compose as data and render in one escaping pass.
+
+```lisp
+(defcomponent label (name) (element strong name))
+(html/render (label "Clay & Stone"))  ; "<strong>Clay &amp; Stone</strong>"
+```

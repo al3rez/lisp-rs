@@ -115,12 +115,13 @@ pub fn admin(nav: &Nav, title: &str, flash: Option<&str>, body: &str) -> String 
         &format!("{title} · {}", s(nav.store, "name")),
         &format!(
             "<div class=shell><aside><a class=logo href=/admin>Bazaar</a>\
-             <p class=store-name>{name}</p><nav>{}{}{}{}</nav>\
+             <p class=store-name>{name}</p><nav>{}{}{}{}{}</nav>\
              <a class=view href=/s/{slug}>View store ↗</a>\
              <form method=post action=/logout><input type=hidden name=csrf value={csrf}>\
              <button class=link>Log out</button></form></aside>\
              <main><h1>{}</h1>{flash}{body}</main></div>",
             link("/admin", "Home", "home"),
+            link("/admin/design", "Design", "design"),
             link("/admin/products", "Products", "products"),
             link("/admin/orders", "Orders", "orders"),
             link("/admin/settings", "Settings", "settings"),
@@ -518,10 +519,15 @@ pub fn order_detail(nav: &Nav, flash: Option<&str>, o: &Json) -> String {
         &format!(
             "<p>{}</p>{tracking}<table><thead><tr><th>Item</th><th>Qty</th><th class=num>Total</th></tr></thead>\
              <tbody>{items}</tbody></table>\
-             <dl class=totals><dt>Subtotal</dt><dd>{}</dd><dt>Shipping</dt><dd>{}</dd>\
+             {}<dl class=totals><dt>Subtotal</dt><dd>{}</dd><dt>Shipping</dt><dd>{}</dd>\
              <dt>Total</dt><dd><strong>{}</strong></dd></dl>{customer}{actions}\
              <p><a href=/admin/orders>← All orders</a></p>",
             status_badge(o),
+            if n(o, "savings") > 0 {
+                format!("<p>Promotion saved {}</p>", money(n(o, "savings")))
+            } else {
+                String::new()
+            },
             money(n(o, "subtotal")),
             money(n(o, "shipping")),
             money(n(o, "total"))

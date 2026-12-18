@@ -154,10 +154,8 @@ fn make_object(xs: &[Value]) -> Output {
     Ok(Value::object(map))
 }
 
-fn escape(xs: &[Value]) -> Output {
-    let [v] = args(xs)?;
-    let mut out = String::new();
-    for c in text(v)?.chars() {
+fn escape_into(out: &mut String, input: &str) -> Result<(), String> {
+    for c in input.chars() {
         match c {
             '&' => out.push_str("&amp;"),
             '<' => out.push_str("&lt;"),
@@ -170,7 +168,58 @@ fn escape(xs: &[Value]) -> Output {
             return Err("HTML output too large".into());
         }
     }
-    Ok(Value::string(&out))
+    Ok(())
+}
+
+// Deliberately no attributes, raw HTML, URLs or scriptable elements.
+fn render_node(out: &mut String, node: &Value, depth: usize) -> Result<(), String> {
+    if depth > 48 {
+        return Err("HTML nesting limit exceeded".into());
+    }
+    match &node.kind {
+        Kind::Nil => (),
+        Kind::Str(text) => escape_into(out, text)?,
+        Kind::Int(n) => out.push_str(&n.to_string()),
+        Kind::List(nodes) => {
+            let Some((tag, children)) = nodes.split_first() else {
+                return Err("missing HTML tag".into());
+            };
+            let tag = tag.as_symbol().ok_or("expected a tag symbol")?;
+            if !matches!(
+                tag,
+                "fragment"
+                    | "section"
+                    | "div"
+                    | "span"
+                    | "p"
+                    | "h1"
+                    | "h2"
+                    | "h3"
+                    | "strong"
+                    | "em"
+                    | "small"
+                    | "ul"
+                    | "li"
+                    | "mark"
+            ) {
+                return Err(format!("unsupported HTML tag {tag}"));
+            }
+            if tag != "fragment" {
+                out.push_str(&format!("<{tag}>"));
+            }
+            for child in children {
+                render_node(out, child, depth + 1)?;
+            }
+            if tag != "fragment" {
+                out.push_str(&format!("</{tag}>"));
+            }
+        }
+        _ => return Err("expected text, number, nil or an HTML element".into()),
+    }
+    if out.len() > MAX_WEIGHT {
+        return Err("HTML output too large".into());
+    }
+    Ok(())
 }
 
 pub const BUILTINS: &[(&str, Native)] = &[
@@ -218,5 +267,14 @@ pub const BUILTINS: &[(&str, Native)] = &[
     ("json/encode", |xs| {
         Ok(Value::string(&args::<1>(xs)?[0].to_json()?))
     }),
-    ("html/escape", escape),
+    ("html/escape", |xs| {
+        let mut out = String::new();
+        escape_into(&mut out, text(&args::<1>(xs)?[0])?)?;
+        Ok(Value::string(&out))
+    }),
+    ("html/render", |xs| {
+        let mut out = String::new();
+        render_node(&mut out, &args::<1>(xs)?[0], 0)?;
+        Ok(Value::string(&out))
+    }),
 ];

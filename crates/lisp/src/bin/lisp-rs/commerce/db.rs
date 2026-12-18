@@ -6,7 +6,7 @@ use serde_json::{Value as Json, json};
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
-pub const SCHEMA: i64 = 1;
+pub const SCHEMA: i64 = 2;
 pub const MAX_PRODUCTS: i64 = 200;
 pub const MAX_VARIANTS: usize = 12;
 pub const MAX_PRICE: i64 = 10_000_000;
@@ -114,6 +114,30 @@ pub fn create(db: &mut Connection, theme: &str) -> Result<()> {
     tx.execute("INSERT INTO releases VALUES(1,?,?)", params![theme, now()])?;
     tx.execute("INSERT INTO live VALUES(1,1)", [])?;
     tx.commit()?;
+    Ok(())
+}
+
+/// Additive migration. Old receipts keep their original unit prices.
+pub fn upgrade(db: &mut Connection) -> Result<()> {
+    let version: i64 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
+    if version == 1 {
+        let tx = db.transaction()?;
+        tx.execute_batch(
+            "
+            CREATE TABLE designs(
+                store INTEGER NOT NULL REFERENCES stores(id),
+                version INTEGER NOT NULL,
+                name TEXT NOT NULL, headline TEXT NOT NULL,
+                theme TEXT NOT NULL, accent TEXT NOT NULL,
+                source TEXT NOT NULL, created INTEGER NOT NULL,
+                PRIMARY KEY(store,version));
+            ALTER TABLE orders ADD COLUMN savings INTEGER NOT NULL DEFAULT 0 CHECK(savings>=0);
+            PRAGMA user_version=2;
+        ",
+        )?;
+        check(&tx)?;
+        tx.commit()?;
+    }
     Ok(())
 }
 
@@ -598,21 +622,27 @@ pub fn begin_checkout(
     cart: &str,
     store: &Json,
     order_token: &str,
+    expected_total: Option<i64>,
+    program: Option<&mut super::merchant::Program>,
 ) -> Result<std::result::Result<Pending, String>> {
     let store_id = store["id"].as_i64().unwrap_or(0);
-    let lines = cart_lines(db, cart, store_id)?;
+    let mut lines = cart_lines(db, cart, store_id)?;
     if lines.is_empty() {
         return Ok(Err("Your cart is empty.".into()));
     }
-    let subtotal = lines.iter().try_fold(0i64, |acc, l| {
-        l.price
-            .checked_mul(l.quantity)
-            .and_then(|x| acc.checked_add(x))
-    });
-    let Some(subtotal) = subtotal.filter(|s| *s <= 99_999_999) else {
+    let super::merchant::Quote {
+        subtotal,
+        shipping,
+        savings,
+    } = super::merchant::price(program, store, &mut lines)?;
+    if subtotal + shipping > 99_999_999 {
         return Ok(Err("This order is too large to check out online.".into()));
-    };
-    let shipping = shipping_for(store, subtotal);
+    }
+    if expected_total.is_some_and(|total| total != subtotal + shipping) {
+        return Ok(Err(
+            "Your total changed. Review the new price before checking out.".into(),
+        ));
+    }
     let tx = db.transaction()?;
     let number: i64 = tx.query_row(
         "UPDATE stores SET next_order=next_order+1 WHERE id=? RETURNING next_order-1",
@@ -621,8 +651,8 @@ pub fn begin_checkout(
     )?;
     let created = now();
     tx.execute(
-        "INSERT INTO orders(store,number,token,status,subtotal,shipping,total,created,expires,cart)
-         VALUES(?,?,?,'pending',?,?,?,?,?,?)",
+        "INSERT INTO orders(store,number,token,status,subtotal,shipping,total,created,expires,cart,savings)
+         VALUES(?,?,?,'pending',?,?,?,?,?,?,?)",
         params![
             store_id,
             number,
@@ -632,7 +662,8 @@ pub fn begin_checkout(
             subtotal + shipping,
             created,
             created + CHECKOUT_SECONDS,
-            cart
+            cart,
+            savings
         ],
     )?;
     let order = tx.last_insert_rowid();
@@ -810,12 +841,13 @@ fn order_json(db: &Connection, r: &rusqlite::Row) -> rusqlite::Result<Json> {
         "created": r.get::<_, i64>(13)?,
         "expires": r.get::<_, i64>(14)?,
         "store": r.get::<_, i64>(15)?,
+        "savings":r.get::<_, i64>(16)?,
         "items": items,
     }))
 }
 
 const ORDER_COLUMNS: &str = "id,number,token,status,fulfillment,tracking,subtotal,shipping,total,
-    email,ship_to,session,payment_intent,created,expires,store";
+    email,ship_to,session,payment_intent,created,expires,store,savings";
 
 pub fn order_by_token(db: &Connection, token: &str) -> Result<Option<Json>> {
     Ok(db

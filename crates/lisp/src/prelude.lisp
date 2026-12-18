@@ -8,3 +8,24 @@
 (defn read (name)
   (let ((value (map/get files name)))
     (if value value (error "file not mounted"))))
+
+(ns core)
+(defn > (a b) (< b a))
+(defn >= (a b) (not (< a b)))
+(defn <= (a b) (not (< b a)))
+(defn empty? (xs) (= (count xs) 0))
+(defn second (xs) (first (rest xs)))
+
+; Build data first. Only html/render may turn nodes into markup.
+(defmacro element (tag & children) `(list ',tag ,@children))
+(defmacro defcomponent (name params & children)
+  `(defn ,name ,params (element fragment ,@children)))
+
+(ns seq)
+(defn reduce (f acc xs)
+  (if (empty? xs) acc (reduce f (f acc (first xs)) (rest xs))))
+(defn reverse (xs) (reduce (fn (out x) (cons x out)) '() xs))
+(defn map (f xs)
+  (reverse (reduce (fn (out x) (cons (f x) out)) '() xs)))
+(defn filter (pred xs)
+  (reverse (reduce (fn (out x) (if (pred x) (cons x out) out)) '() xs)))

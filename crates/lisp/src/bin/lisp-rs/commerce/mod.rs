@@ -5,9 +5,14 @@
 //! Stripe calls themselves so a slow network never blocks other stores.
 //! Payment state only changes from data read back from Stripe or from a
 //! webhook whose signature verifies.
+mod accounts;
+mod admin;
 mod db;
+mod design;
+mod merchant;
 mod mockpay;
 mod pages;
+mod storefront;
 mod stripe;
 
 use http_body_util::{BodyExt, Full, Limited};
@@ -186,6 +191,7 @@ pub struct Core {
     db: Connection,
     dir: PathBuf,
     release: Release,
+    programs: merchant::Cache,
     source: String,
     failures: HashMap<String, (u32, i64)>,
 }
@@ -207,12 +213,13 @@ impl Core {
             fs::set_permissions(&file, fs::Permissions::from_mode(0o600))?;
             db::create(&mut db, &source)?;
         }
-        let db = Connection::open_with_flags(
+        let mut db = Connection::open_with_flags(
             &file,
             OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
         )?;
         db.busy_timeout(Duration::from_millis(500))?;
         db.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA foreign_keys=ON;")?;
+        db::upgrade(&mut db)?;
         db::check(&db)?;
         let mode: String = db.query_row("PRAGMA journal_mode=WAL", [], |r| r.get(0))?;
         if mode != "wal" {
@@ -226,6 +233,7 @@ impl Core {
             dir: dir.into(),
             release,
             source,
+            programs: merchant::Cache::default(),
             failures: HashMap::new(),
         })
     }
@@ -234,7 +242,7 @@ impl Core {
         &mut self,
         view: &str,
         store: &Json,
-        data: Json,
+        mut data: Json,
         cart: Option<&str>,
     ) -> Result<String> {
         let mut store = store.clone();
@@ -251,12 +259,29 @@ impl Core {
         };
         store["cart_count"] = count.into();
         store["release"] = self.release.version.into();
+        if view == "home"
+            && self
+                .release
+                .image
+                .lookup("user/design-api")
+                .and_then(Value::as_int)
+                == Some(1)
+        {
+            let program = self
+                .programs
+                .get(&self.db, store["id"].as_i64().ok_or("missing store")?)?;
+            merchant::Program::catalog(program, &store, &mut data)?;
+        }
+        self.render_page(view, &store, &data)
+    }
+
+    fn render_page(&mut self, view: &str, store: &Json, data: &Json) -> Result<String> {
         let html = self
             .release
             .image
             .call_restricted(
                 "user/render",
-                &[Value::string(view), to_value(&store)?, to_value(&data)?],
+                &[Value::string(view), to_value(store)?, to_value(data)?],
                 &[],
             )
             .map_err(|e| e.to_string())?;
@@ -297,6 +322,18 @@ impl Core {
             );
         }
         let candidate = build(source, expected + 1)?;
+        if candidate
+            .image
+            .lookup("user/design-api")
+            .and_then(Value::as_int)
+            != Some(1)
+            && self
+                .db
+                .prepare("SELECT 1 FROM designs LIMIT 1")?
+                .exists([])?
+        {
+            return Err("release must support active store designs".into());
+        }
         // Never strand a store on a theme, colour or artwork the release drops.
         for (column, table, list) in [
             ("theme", "stores", &candidate.themes),
@@ -748,997 +785,27 @@ async fn route(r: Req, ctx: &Arc<Ctx>) -> Resp {
         (false, ["favicon.ico"]) => Resp::text(204, ""),
         (false, ["assets", "admin.css"]) => Resp::css(ADMIN_CSS.into()),
         (false, ["signup"]) => Resp::html(200, pages::signup(None, &[])),
-        (true, ["signup"]) => signup(r, ctx).await,
+        (true, ["signup"]) => accounts::signup(r, ctx).await,
         (false, ["login"]) => Resp::html(200, pages::login(None, "")),
-        (true, ["login"]) => login(r, ctx).await,
-        (true, ["logout"]) => logout(r, ctx).await,
-        (true, ["webhooks", "stripe"]) => webhook(r, ctx).await,
+        (true, ["login"]) => accounts::login(r, ctx).await,
+        (true, ["logout"]) => accounts::logout(r, ctx).await,
+        (true, ["webhooks", "stripe"]) => storefront::webhook(r, ctx).await,
         (_, ["mock-stripe", "pay", id]) => match &ctx.mock {
             Some(mock) => mock.page(&r, id),
             None => Resp::not_found(),
         },
         (_, ["admin", rest @ ..]) => {
             let rest = rest.iter().map(|s| s.to_string()).collect();
-            admin(r, rest, ctx).await
+            admin::admin(r, rest, ctx).await
         }
         (_, ["s", slug, rest @ ..]) => {
             let (slug, rest) = (
                 slug.to_string(),
                 rest.iter().map(|s| s.to_string()).collect(),
             );
-            storefront(r, slug, rest, ctx).await
+            storefront::storefront(r, slug, rest, ctx).await
         }
         _ => Resp::not_found(),
-    }
-}
-
-// ------------------------------------------------------------------ accounts
-
-fn hash_password(password: &str) -> Result<String> {
-    use argon2::{Argon2, PasswordHasher, password_hash::SaltString};
-    let mut salt = [0u8; 16];
-    File::open("/dev/urandom")?.read_exact(&mut salt)?;
-    let salt = SaltString::encode_b64(&salt).map_err(|e| e.to_string())?;
-    Ok(Argon2::default()
-        .hash_password(password.as_bytes(), &salt)
-        .map_err(|e| e.to_string())?
-        .to_string())
-}
-
-fn verify_password(password: &str, hash: &str) -> bool {
-    use argon2::{Argon2, PasswordHash, PasswordVerifier};
-    PasswordHash::new(hash).is_ok_and(|h| {
-        Argon2::default()
-            .verify_password(password.as_bytes(), &h)
-            .is_ok()
-    })
-}
-
-/// A valid hash to compare against for unknown accounts, so response time
-/// does not reveal which emails are registered.
-const DUMMY_HASH: &str = "$argon2id$v=19$m=19456,t=2,p=1$c29tZXNhbHRzb21lc2FsdA$6S9Vb8Bq3JbQOhNeTQK1d8b6h1u6l5BUN9hEMOtw0YQ";
-
-async fn hashed<T: Send + 'static>(ctx: &Ctx, f: impl FnOnce() -> T + Send + 'static) -> Option<T> {
-    let _permit = ctx.hashing.acquire().await.ok()?;
-    tokio::task::spawn_blocking(f).await.ok()
-}
-
-async fn start_session(ctx: &Arc<Ctx>, merchant: i64) -> Resp {
-    let (Ok(token), Ok(csrf)) = (random_token(), random_token()) else {
-        return Resp::busy();
-    };
-    let hashed = sha256(&token);
-    let cookie = ctx.set_cookie("bz_session", &token, 14 * 86400);
-    ctx.with("session", move |c| {
-        db::start_session(&c.db, merchant, &hashed, &csrf)?;
-        Ok(Resp::redirect("/admin").cookie(cookie))
-    })
-    .await
-}
-
-async fn signup(r: Req, ctx: &Arc<Ctx>) -> Resp {
-    let f = &r.form;
-    let email = field(f, "email").trim().to_lowercase();
-    let password = field(f, "password").to_owned();
-    let slug = field(f, "slug").trim().to_lowercase();
-    let name = clean(field(f, "name"), 60, false).unwrap_or_default();
-    let error = if email.len() > 254
-        || email.chars().any(char::is_whitespace)
-        || !email
-            .split_once('@')
-            .is_some_and(|(a, b)| !a.is_empty() && b.contains('.'))
-    {
-        Some("Enter a valid email address.")
-    } else if password.chars().count() < 10 || password.len() > 200 {
-        Some("Use a password of at least 10 characters.")
-    } else if name.is_empty() {
-        Some("Give your store a name.")
-    } else if !slug_ok(&slug, 30) || slug.len() < 3 {
-        Some("Store addresses use 3 to 30 lowercase letters, numbers and dashes.")
-    } else {
-        None
-    };
-    if let Some(error) = error {
-        return Resp::html(422, pages::signup(Some(error), f));
-    }
-    let Some(Ok(hash)) = hashed(ctx, move || hash_password(&password)).await else {
-        return Resp::busy();
-    };
-    let form = r.form.clone();
-    let outcome = ctx
-        .owner
-        .run(move |c| {
-            let theme = c.release.themes[0].clone();
-            db::sign_up(
-                &mut c.db,
-                &db::NewStore {
-                    email: &email,
-                    password: &hash,
-                    name: &name,
-                    slug: &slug,
-                    theme: &theme,
-                },
-            )
-        })
-        .await;
-    match outcome {
-        Some(Ok(Ok(merchant))) => {
-            eprintln!("event=signup merchant={merchant}");
-            start_session(ctx, merchant).await
-        }
-        Some(Ok(Err(message))) => Resp::html(409, pages::signup(Some(&message), &form)),
-        Some(Err(e)) => Resp::failed("signup", &e),
-        None => Resp::busy(),
-    }
-}
-
-async fn login(r: Req, ctx: &Arc<Ctx>) -> Resp {
-    let email = field(&r.form, "email").trim().to_lowercase();
-    let password = field(&r.form, "password").to_owned();
-    if email.len() > 254 || password.len() > 200 {
-        return Resp::html(
-            422,
-            pages::login(Some("Email or password is incorrect."), ""),
-        );
-    }
-    let key = email.clone();
-    let Some(found) = ctx
-        .owner
-        .run(move |c| {
-            if c.throttled(&key) {
-                return Ok(Err(()));
-            }
-            db::password_hash(&c.db, &key).map(Ok)
-        })
-        .await
-    else {
-        return Resp::busy();
-    };
-    let found = match found {
-        Ok(Ok(found)) => found,
-        Ok(Err(())) => {
-            return Resp::html(
-                429,
-                pages::login(Some("Too many attempts. Try again in 15 minutes."), &email),
-            );
-        }
-        Err(e) => return Resp::failed("login", &e),
-    };
-    let (merchant, hash) = found.unwrap_or((0, DUMMY_HASH.into()));
-    let Some(ok) = hashed(ctx, move || verify_password(&password, &hash)).await else {
-        return Resp::busy();
-    };
-    if ok && merchant > 0 {
-        return start_session(ctx, merchant).await;
-    }
-    let key = email.clone();
-    ctx.owner.run(move |c| c.failed(&key)).await;
-    Resp::html(
-        401,
-        pages::login(Some("Email or password is incorrect."), &email),
-    )
-}
-
-async fn logout(r: Req, ctx: &Arc<Ctx>) -> Resp {
-    let token = ctx.get_cookie(&r, "bz_session");
-    let csrf = field(&r.form, "csrf").to_owned();
-    let clear = ctx.set_cookie("bz_session", "", 0);
-    ctx.with("logout", move |c| {
-        if let Some((s, _)) = c.admin(&token)?
-            && same(&csrf, &s.csrf)
-            && let Some(t) = &token
-        {
-            c.db.execute("DELETE FROM sessions WHERE token=?", [sha256(t)])?;
-        }
-        Ok(Resp::redirect("/login").cookie(clear))
-    })
-    .await
-}
-
-// ------------------------------------------------------------------ admin
-
-fn flash(code: &str) -> Option<&'static str> {
-    Some(match code {
-        "saved" => "Saved.",
-        "created" => "Product added. It's live in your store.",
-        "shipped" => "Marked as shipped.",
-        "refunded" => "Refund issued. Stripe returns the money to the customer's card.",
-        "refund-failed" => {
-            "Stripe couldn't issue that refund. Check the Stripe dashboard and try again."
-        }
-        "refund-confirm" => "Tick the confirmation box to issue a refund.",
-        "welcome" => "Your store is open. Add a product to start selling.",
-        _ => return None,
-    })
-}
-
-fn product_input(
-    form: &[(String, String)],
-    arts: &[String],
-) -> std::result::Result<db::ProductInput, String> {
-    let title = clean(field(form, "title"), 80, false)
-        .filter(|t| !t.is_empty())
-        .ok_or("Give the product a title of up to 80 characters.")?;
-    let description = clean(field(form, "description"), 1000, true)
-        .ok_or("Keep the description under 1,000 characters.")?;
-    let handle = match field(form, "handle").trim() {
-        "" => slugify(&title),
-        h => h.to_lowercase(),
-    };
-    if !slug_ok(&handle, 60) {
-        return Err("URL handles use lowercase letters, numbers and dashes.".into());
-    }
-    let art = field(form, "art");
-    if !arts.iter().any(|a| a == art) {
-        return Err("Choose an artwork.".into());
-    }
-    let status = field(form, "status");
-    if !matches!(status, "active" | "draft" | "archived") {
-        return Err("Choose a status.".into());
-    }
-    let (ids, names, prices, stocks) = (
-        fields(form, "vid"),
-        fields(form, "vname"),
-        fields(form, "vprice"),
-        fields(form, "vstock"),
-    );
-    if names.len() > db::MAX_VARIANTS || prices.len() != names.len() {
-        return Err("Too many options.".into());
-    }
-    let mut variants = Vec::new();
-    for i in 0..names.len() {
-        let name = clean(names[i], 40, false).ok_or("Option names are up to 40 characters.")?;
-        let price = prices[i].trim();
-        let stock = stocks.get(i).copied().unwrap_or("").trim();
-        if name.is_empty() && price.is_empty() {
-            continue;
-        }
-        let cents = pages::parse_dollars(price)
-            .filter(|c| (1..=db::MAX_PRICE).contains(c))
-            .ok_or_else(|| {
-                format!(
-                    "Enter a price between $0.01 and $100,000 for “{}”.",
-                    if name.is_empty() { "Default" } else { &name }
-                )
-            })?;
-        let stock = if stock.is_empty() {
-            None
-        } else {
-            Some(
-                stock
-                    .parse::<i64>()
-                    .ok()
-                    .filter(|s| (0..=1_000_000).contains(s))
-                    .ok_or("Stock must be a whole number, or blank to sell without limit.")?,
-            )
-        };
-        let id = ids.get(i).and_then(|v| v.parse::<i64>().ok());
-        variants.push((id, name, cents, stock));
-    }
-    if variants.is_empty() {
-        return Err("Add a price.".into());
-    }
-    if variants.len() > 1 {
-        if variants.iter().any(|v| v.1.is_empty()) {
-            return Err("Give each option a name, such as a size or colour.".into());
-        }
-        let mut seen: Vec<&str> = variants.iter().map(|v| v.1.as_str()).collect();
-        seen.sort_unstable();
-        seen.dedup();
-        if seen.len() != variants.len() {
-            return Err("Option names must be different.".into());
-        }
-    }
-    Ok(db::ProductInput {
-        title,
-        handle,
-        description,
-        art: art.into(),
-        status: status.into(),
-        variants,
-    })
-}
-
-async fn admin(r: Req, rest: Vec<String>, ctx: &Arc<Ctx>) -> Resp {
-    let token = ctx.get_cookie(&r, "bz_session");
-    let post = r.method == "POST";
-    // Refunds call Stripe outside the owner, so handle them separately.
-    if let (true, [orders, id, action]) = (post, rest.as_slice())
-        && orders == "orders"
-        && action == "refund"
-    {
-        let order = id.parse().unwrap_or(0);
-        return refund(r, token, order, ctx).await;
-    }
-    let payments = ctx.payments();
-    ctx.with("admin", move |c| {
-        let Some((session, store)) = c.admin(&token)? else {
-            return Ok(Resp::redirect("/login"));
-        };
-        if post && !same(field(&r.form, "csrf"), &session.csrf) {
-            return Ok(Resp::text(403, "This form expired. Go back, refresh and try again."));
-        }
-        let nav = Nav {
-            store: &store,
-            csrf: &session.csrf,
-            section: rest.first().map_or("home", |s| s.as_str()),
-        };
-        let id = store["id"].as_i64().unwrap_or(0);
-        let m = flash(r.query("m"));
-        let rest: Vec<&str> = rest.iter().map(String::as_str).collect();
-        Ok(match (post, rest.as_slice()) {
-            (false, [] | [""]) => {
-                let summary = db::summary(&c.db, id)?;
-                let orders = db::orders(&c.db, id, 8)?;
-                Resp::html(
-                    200,
-                    pages::dashboard(
-                        &nav,
-                        m,
-                        &pages::Home {
-                            summary: &summary,
-                            orders: &orders,
-                            release: c.release.version,
-                            payments,
-                        },
-                    ),
-                )
-            }
-            (false, ["products"]) => {
-                Resp::html(200, pages::product_list(&nav, m, &db::products(&c.db, id, false)?))
-            }
-            (false, ["products", "new"]) => Resp::html(
-                200,
-                pages::product_form(
-                    &nav,
-                    &pages::ProductForm {
-                        id: None,
-                        product: None,
-                        form: None,
-                        arts: &c.release.arts,
-                        error: None,
-                    },
-                ),
-            ),
-            (false, ["products", pid]) => match db::product(&c.db, id, pid.parse().unwrap_or(0))? {
-                Some(p) => Resp::html(
-                    200,
-                    pages::product_form(
-                        &nav,
-                        &pages::ProductForm {
-                            id: p["id"].as_i64(),
-                            product: Some(&p),
-                            form: None,
-                            arts: &c.release.arts,
-                            error: m,
-                        },
-                    ),
-                ),
-                None => Resp::not_found(),
-            },
-            (true, ["products", target]) => {
-                let existing = if *target == "new" {
-                    None
-                } else {
-                    match target.parse::<i64>().ok().and_then(|p| db::product(&c.db, id, p).ok().flatten()) {
-                        Some(p) => p["id"].as_i64(),
-                        None => return Ok(Resp::not_found()),
-                    }
-                };
-                let outcome = match product_input(&r.form, &c.release.arts) {
-                    Ok(input) => db::save_product(&mut c.db, id, existing, &input)?,
-                    Err(message) => Err(message),
-                };
-                match outcome {
-                    Ok(pid) => Resp::redirect(if existing.is_some() {
-                        format!("/admin/products/{pid}?m=saved")
-                    } else {
-                        "/admin/products?m=created".into()
-                    }),
-                    Err(error) => Resp::html(
-                        422,
-                        pages::product_form(
-                            &nav,
-                            &pages::ProductForm {
-                                id: existing,
-                                product: None,
-                                form: Some(&r.form),
-                                arts: &c.release.arts,
-                                error: Some(&error),
-                            },
-                        ),
-                    ),
-                }
-            }
-            (false, ["orders"]) => Resp::html(200, pages::order_list(&nav, &db::orders(&c.db, id, 200)?)),
-            (false, ["orders", oid]) => match db::order(&c.db, id, oid.parse().unwrap_or(0))? {
-                Some(o) => Resp::html(200, pages::order_detail(&nav, m, &o)),
-                None => Resp::not_found(),
-            },
-            (true, ["orders", oid, "fulfil"]) => {
-                let oid: i64 = oid.parse().unwrap_or(0);
-                let tracking = clean(field(&r.form, "tracking"), 60, false).unwrap_or_default();
-                db::fulfil(&c.db, id, oid, &tracking)?;
-                Resp::redirect(format!("/admin/orders/{oid}?m=shipped"))
-            }
-            (false, ["settings"]) => Resp::html(
-                200,
-                pages::settings(
-                    &nav,
-                    &pages::SettingsForm {
-                        themes: &c.release.themes,
-                        accents: &c.release.accents,
-                        error: None,
-                        flash: m,
-                    },
-                ),
-            ),
-            (true, ["settings"]) => {
-                let f = &r.form;
-                let shipping = pages::parse_dollars(field(f, "shipping")).filter(|v| *v <= 100_000);
-                let free_over = pages::parse_dollars(field(f, "free_over")).filter(|v| *v <= 10_000_000);
-                let settings = match (
-                    clean(field(f, "name"), 60, false).filter(|n| !n.is_empty()),
-                    clean(field(f, "headline"), 120, false),
-                    shipping,
-                    free_over,
-                ) {
-                    (Some(name), Some(headline), Some(shipping), Some(free_over))
-                        if c.release.themes.iter().any(|t| t == field(f, "theme"))
-                            && c.release.accents.iter().any(|a| a == field(f, "accent")) =>
-                    {
-                        Some(db::Settings {
-                            name,
-                            headline,
-                            theme: field(f, "theme").into(),
-                            accent: field(f, "accent").into(),
-                            shipping,
-                            free_over,
-                            published: field(f, "published") == "1",
-                        })
-                    }
-                    _ => None,
-                };
-                match settings {
-                    Some(s) => {
-                        db::save_settings(&c.db, id, &s)?;
-                        Resp::redirect("/admin/settings?m=saved")
-                    }
-                    None => Resp::html(
-                        422,
-                        pages::settings(
-                            &nav,
-                            &pages::SettingsForm {
-                                themes: &c.release.themes,
-                                accents: &c.release.accents,
-                                error: Some(
-                                    "Check the fields: a name is required, shipping is up to $1,000 \
-                                     and the free shipping threshold is up to $100,000.",
-                                ),
-                                flash: None,
-                            },
-                        ),
-                    ),
-                }
-            }
-            _ => Resp::not_found(),
-        })
-    })
-    .await
-}
-
-async fn refund(r: Req, token: Option<String>, order: i64, ctx: &Arc<Ctx>) -> Resp {
-    let csrf = field(&r.form, "csrf").to_owned();
-    if field(&r.form, "confirm") != "1" {
-        return Resp::redirect(format!("/admin/orders/{order}?m=refund-confirm"));
-    }
-    let found = ctx
-        .owner
-        .run(move |c| -> Result<Option<Json>> {
-            let Some((session, store)) = c.admin(&token)? else {
-                return Ok(None);
-            };
-            if !same(&csrf, &session.csrf) {
-                return Ok(None);
-            }
-            db::order(&c.db, store["id"].as_i64().unwrap_or(0), order)
-        })
-        .await;
-    let o = match found {
-        Some(Ok(Some(o))) if o["status"] == "paid" => o,
-        Some(Ok(_)) => return Resp::redirect(format!("/admin/orders/{order}")),
-        Some(Err(e)) => return Resp::failed("refund", &e),
-        None => return Resp::busy(),
-    };
-    let (Some(stripe), Some(intent)) = (&ctx.stripe, o["payment_intent"].as_str()) else {
-        return Resp::redirect(format!("/admin/orders/{order}?m=refund-failed"));
-    };
-    let key = format!("bazaar-refund-{}", o["token"].as_str().unwrap_or(""));
-    match stripe.refund(intent, &key).await {
-        Ok(refund) if matches!(refund["status"].as_str(), Some("succeeded" | "pending")) => {
-            ctx.with("refund", move |c| {
-                db::mark_refunded(&c.db, order)?;
-                eprintln!("event=refund order={order}");
-                Ok(Resp::redirect(format!("/admin/orders/{order}?m=refunded")))
-            })
-            .await
-        }
-        Ok(_) | Err(_) => Resp::redirect(format!("/admin/orders/{order}?m=refund-failed")),
-    }
-}
-
-// ------------------------------------------------------------------ storefront
-
-fn notice(code: &str) -> Option<&'static str> {
-    Some(match code {
-        "added" => "Added to your cart.",
-        "updated" => "Cart updated.",
-        "cancelled" => "Checkout cancelled. Your cart is saved.",
-        _ => return None,
-    })
-}
-
-fn cart_view(c: &Core, store: &Json, cart: Option<&str>, message: Option<&str>) -> Result<Json> {
-    let id = store["id"].as_i64().unwrap_or(0);
-    let lines = match cart {
-        Some(token) => db::cart_lines(&c.db, &cart_key(token, id), id)?,
-        None => vec![],
-    };
-    let subtotal: i64 = lines.iter().map(|l| l.price * l.quantity).sum();
-    let shipping = db::shipping_for(store, subtotal);
-    Ok(json!({
-        "lines": lines.iter().map(|l| json!({
-            "variant": l.variant, "title": l.title, "price": l.price,
-            "quantity": l.quantity, "line": l.price * l.quantity,
-        })).collect::<Vec<_>>(),
-        "subtotal": subtotal,
-        "shipping": shipping,
-        "total": subtotal + shipping,
-        "notice": message,
-    }))
-}
-
-async fn storefront(r: Req, slug: String, rest: Vec<String>, ctx: &Arc<Ctx>) -> Resp {
-    let cookie = ctx.get_cookie(&r, "bz_cart");
-    let post = r.method == "POST";
-    let rest_ref: Vec<&str> = rest.iter().map(String::as_str).collect();
-    match (post, rest_ref.as_slice()) {
-        (true, ["checkout"]) => return checkout(slug, cookie, ctx).await,
-        (false, ["order", token]) => return order_page(slug, token.to_string(), ctx).await,
-        (false, ["cancelled", token]) => return cancelled(slug, token.to_string(), ctx).await,
-        _ => {}
-    }
-    // Adding to a cart may need a new cart cookie.
-    let (cookie, new_cookie) = match (&cookie, post) {
-        (None, true) => match random_token() {
-            Ok(t) => (
-                Some(t.clone()),
-                Some(ctx.set_cookie("bz_cart", &t, 30 * 86400)),
-            ),
-            Err(_) => return Resp::busy(),
-        },
-        _ => (cookie, None),
-    };
-    let resp = ctx
-        .with("storefront", move |c| {
-            let Some(store) = db::store_by_slug(&c.db, &slug)? else {
-                return Ok(Resp::not_found());
-            };
-            let id = store["id"].as_i64().unwrap_or(0);
-            let base = format!("/s/{slug}");
-            let page = |c: &mut Core, status: u16, view: &str, data: Json| -> Result<Resp> {
-                Ok(Resp::html(
-                    status,
-                    c.render(view, &store, data, cookie.as_deref())?,
-                ))
-            };
-            if !store["published"].as_bool().unwrap_or(false) {
-                return page(c, 200, "closed", json!({}));
-            }
-            let rest: Vec<&str> = rest.iter().map(String::as_str).collect();
-            match (post, rest.as_slice()) {
-                (false, [] | [""]) => {
-                    let products = db::products(&c.db, id, true)?;
-                    page(c, 200, "home", json!({ "products": products }))
-                }
-                (false, ["theme.css"]) => Ok(Resp::css(c.stylesheet()?)),
-                (false, ["p", handle]) => match db::product_by_handle(&c.db, id, handle)? {
-                    Some(p) => page(c, 200, "product", json!({ "product": p })),
-                    None => page(c, 404, "missing", json!({})),
-                },
-                (false, ["cart"]) => {
-                    let data = cart_view(c, &store, cookie.as_deref(), notice(r.query("m")))?;
-                    page(c, 200, "cart", data)
-                }
-                (true, ["cart", "add"]) => {
-                    let key = cart_key(cookie.as_deref().unwrap_or(""), id);
-                    let variant = field(&r.form, "variant").parse().unwrap_or(0);
-                    let quantity = field(&r.form, "quantity").parse().unwrap_or(1);
-                    if db::add_to_cart(&c.db, &key, id, variant, quantity)? {
-                        Ok(Resp::redirect(format!("{base}/cart?m=added")))
-                    } else {
-                        page(c, 404, "missing", json!({}))
-                    }
-                }
-                (true, ["cart"]) => {
-                    let key = cart_key(cookie.as_deref().unwrap_or(""), id);
-                    if db::cart_store(&c.db, &key)? == Some(id) {
-                        for (k, v) in &r.form {
-                            if let Some(variant) = k.strip_prefix('q').and_then(|v| v.parse().ok())
-                            {
-                                let quantity = v.trim().parse().unwrap_or(0);
-                                db::set_quantity(&c.db, &key, variant, quantity)?;
-                            }
-                        }
-                        if let Ok(variant) = field(&r.form, "remove").parse() {
-                            db::set_quantity(&c.db, &key, variant, 0)?;
-                        }
-                    }
-                    Ok(Resp::redirect(format!("{base}/cart?m=updated")))
-                }
-                _ => page(c, 404, "missing", json!({})),
-            }
-        })
-        .await;
-    match new_cookie {
-        Some(cookie) => resp.cookie(cookie),
-        None => resp,
-    }
-}
-
-async fn checkout(slug: String, cookie: Option<String>, ctx: &Arc<Ctx>) -> Resp {
-    let Some(cookie) = cookie else {
-        return Resp::redirect(format!("/s/{slug}/cart"));
-    };
-    let Ok(token) = random_token() else {
-        return Resp::busy();
-    };
-    let payments = ctx.stripe.is_some();
-    let (slug2, cookie2) = (slug.clone(), cookie.clone());
-    // Step 1: reserve stock and record a pending order.
-    let started = ctx
-        .owner
-        .run(
-            move |c| -> Result<std::result::Result<(Json, db::Pending), Resp>> {
-                let Some(store) = db::store_by_slug(&c.db, &slug2)? else {
-                    return Ok(Err(Resp::not_found()));
-                };
-                let blocked = if !payments {
-                    Some("Checkout isn't available for this store yet.")
-                } else if !store["published"].as_bool().unwrap_or(false) {
-                    Some("This store isn't open yet.")
-                } else {
-                    None
-                };
-                let key = cart_key(&cookie2, store["id"].as_i64().unwrap_or(0));
-                let outcome = match blocked {
-                    Some(message) => Err(message.to_string()),
-                    None => db::begin_checkout(&mut c.db, &key, &store, &token)?,
-                };
-                match outcome {
-                    Ok(pending) => Ok(Ok((store, pending))),
-                    Err(message) => {
-                        let data = cart_view(c, &store, Some(&cookie2), Some(&message))?;
-                        Ok(Err(Resp::html(
-                            409,
-                            c.render("cart", &store, data, Some(&cookie2))?,
-                        )))
-                    }
-                }
-            },
-        )
-        .await;
-    let (store, pending) = match started {
-        Some(Ok(Ok(v))) => v,
-        Some(Ok(Err(resp))) => return resp,
-        Some(Err(e)) => return Resp::failed("checkout", &e),
-        None => return Resp::busy(),
-    };
-    // Step 2: create the hosted checkout. Prices come from our records only.
-    let stripe = ctx.stripe.as_ref().expect("checked above");
-    let public = &ctx.config.public;
-    let name = store["name"].as_str().unwrap_or("Store");
-    let mut form: Vec<(String, String)> = vec![
-        ("mode".into(), "payment".into()),
-        (
-            "success_url".into(),
-            format!(
-                "{public}/s/{slug}/order/{}?session_id={{CHECKOUT_SESSION_ID}}",
-                pending.token
-            ),
-        ),
-        (
-            "cancel_url".into(),
-            format!("{public}/s/{slug}/cancelled/{}", pending.token),
-        ),
-        ("client_reference_id".into(), pending.order.to_string()),
-        ("metadata[order]".into(), pending.token.clone()),
-        ("metadata[store]".into(), slug.clone()),
-        ("expires_at".into(), (db::now() + 30 * 60 + 5).to_string()),
-        (
-            "payment_intent_data[description]".into(),
-            format!("{name} order #{}", pending.number),
-        ),
-        (
-            "shipping_options[0][shipping_rate_data][type]".into(),
-            "fixed_amount".into(),
-        ),
-        (
-            "shipping_options[0][shipping_rate_data][fixed_amount][amount]".into(),
-            pending.shipping.to_string(),
-        ),
-        (
-            "shipping_options[0][shipping_rate_data][fixed_amount][currency]".into(),
-            "usd".into(),
-        ),
-        (
-            "shipping_options[0][shipping_rate_data][display_name]".into(),
-            if pending.shipping == 0 {
-                "Free shipping"
-            } else {
-                "Standard shipping"
-            }
-            .into(),
-        ),
-    ];
-    for country in ["US", "CA", "GB", "AU", "NZ", "IE", "DE", "FR", "NL", "SE"] {
-        form.push((
-            "shipping_address_collection[allowed_countries][]".into(),
-            country.into(),
-        ));
-    }
-    for (i, l) in pending.lines.iter().enumerate() {
-        let p = format!("line_items[{i}]");
-        form.push((format!("{p}[quantity]"), l.quantity.to_string()));
-        form.push((format!("{p}[price_data][currency]"), "usd".into()));
-        form.push((format!("{p}[price_data][unit_amount]"), l.price.to_string()));
-        form.push((
-            format!("{p}[price_data][product_data][name]"),
-            l.title.clone(),
-        ));
-    }
-    let created = stripe
-        .create_session(&form, &format!("bazaar-checkout-{}", pending.token))
-        .await;
-    let order = pending.order;
-    match created {
-        Ok(session)
-            if session["id"]
-                .as_str()
-                .is_some_and(|id| stripe::valid_id(id, "cs_"))
-                && session["url"].as_str().is_some_and(|u| {
-                    u.starts_with("https://checkout.stripe.com/")
-                        || ctx
-                            .mock
-                            .as_ref()
-                            .is_some_and(|m| u.starts_with(&m.pay_prefix()))
-                }) =>
-        {
-            let id = session["id"].as_str().unwrap_or("").to_owned();
-            let url = session["url"].as_str().unwrap_or("").to_owned();
-            ctx.with("attach", move |c| {
-                db::attach_session(&c.db, order, &id)?;
-                eprintln!("event=checkout order={order}");
-                Ok(Resp::redirect(url))
-            })
-            .await
-        }
-        other => {
-            if let Err(e) = &other {
-                eprintln!("event=checkout_failed order={order} error={e}");
-            }
-            // No session URL reached the customer, so the reservation can go back.
-            ctx.with("checkout-release", move |c| {
-                db::expire(&mut c.db, order)?;
-                let data = cart_view(
-                    c,
-                    &store,
-                    Some(&cookie),
-                    Some("We couldn't start checkout. Please try again."),
-                )?;
-                Ok(Resp::html(
-                    502,
-                    c.render("cart", &store, data, Some(&cookie))?,
-                ))
-            })
-            .await
-        }
-    }
-}
-
-/// Apply a Checkout Session read from Stripe (or from a verified webhook).
-fn apply(c: &mut Core, session: &Json) -> Result<()> {
-    let Some(id) = session["id"].as_str() else {
-        return Ok(());
-    };
-    let order: Option<i64> = rusqlite::OptionalExtension::optional(c.db.query_row(
-        "SELECT id FROM orders WHERE session=?",
-        [id],
-        |r| r.get(0),
-    ))?;
-    let Some(order) = order else {
-        return Ok(());
-    };
-    match (
-        session["status"].as_str(),
-        session["payment_status"].as_str(),
-    ) {
-        (Some("complete"), Some("paid" | "no_payment_required")) => {
-            let (email, ship_to) = stripe::customer(session);
-            let paid = db::Paid {
-                amount: session["amount_total"].as_i64().unwrap_or(-1),
-                currency: session["currency"].as_str().unwrap_or(""),
-                email: &email,
-                ship_to: &ship_to,
-                payment_intent: session["payment_intent"].as_str().unwrap_or(""),
-            };
-            match db::mark_paid(&c.db, id, &paid)? {
-                Ok(true) => eprintln!("event=paid order={order}"),
-                Ok(false) => {}
-                Err(problem) => eprintln!("event=payment_mismatch {problem}"),
-            }
-        }
-        (Some("expired"), _) => {
-            if db::expire(&mut c.db, order)? {
-                eprintln!("event=expired order={order}");
-            }
-        }
-        _ => {}
-    }
-    Ok(())
-}
-
-/// Read the session from Stripe, optionally expiring it first if still open.
-async fn sync(ctx: &Arc<Ctx>, session: String, expire_open: bool) -> Result<()> {
-    let Some(stripe) = &ctx.stripe else {
-        return Ok(());
-    };
-    let mut s = stripe.session(&session).await?;
-    if expire_open && s["status"] == "open" {
-        s = match stripe.expire(&session).await {
-            Ok(s) => s,
-            // It may have completed in between; read it again.
-            Err(_) => stripe.session(&session).await?,
-        };
-    }
-    ctx.owner
-        .run(move |c| apply(c, &s))
-        .await
-        .ok_or("owner unavailable")??;
-    Ok(())
-}
-
-async fn order_page(slug: String, token: String, ctx: &Arc<Ctx>) -> Resp {
-    if !(token.len() == 64 && token.bytes().all(|b| b.is_ascii_hexdigit())) {
-        return Resp::not_found();
-    }
-    let t = token.clone();
-    let session = ctx
-        .owner
-        .run(move |c| -> Result<Option<String>> {
-            Ok(db::order_by_token(&c.db, &t)?
-                .filter(|o| o["status"] == "pending")
-                .and_then(|o| o["session"].as_str().map(String::from)))
-        })
-        .await;
-    if let Some(Ok(Some(session))) = session
-        && let Err(e) = sync(ctx, session, false).await
-    {
-        eprintln!("event=sync_failed error={e}");
-    }
-    ctx.with("order", move |c| {
-        let Some(store) = db::store_by_slug(&c.db, &slug)? else {
-            return Ok(Resp::not_found());
-        };
-        match db::order_by_token(&c.db, &token)? {
-            Some(o) if o["store"] == store["id"] => {
-                let html = c.render("order", &store, json!({ "order": o }), None)?;
-                Ok(Resp::html(200, html))
-            }
-            _ => Ok(Resp::html(
-                404,
-                c.render("missing", &store, json!({}), None)?,
-            )),
-        }
-    })
-    .await
-}
-
-async fn cancelled(slug: String, token: String, ctx: &Arc<Ctx>) -> Resp {
-    if token.len() == 64 && token.bytes().all(|b| b.is_ascii_hexdigit()) {
-        let session = ctx
-            .owner
-            .run(move |c| -> Result<Option<String>> {
-                Ok(db::order_by_token(&c.db, &token)?
-                    .filter(|o| o["status"] == "pending")
-                    .and_then(|o| o["session"].as_str().map(String::from)))
-            })
-            .await;
-        if let Some(Ok(Some(session))) = session
-            && let Err(e) = sync(ctx, session, true).await
-        {
-            eprintln!("event=sync_failed error={e}");
-        }
-    }
-    Resp::redirect(format!("/s/{slug}/cart?m=cancelled"))
-}
-
-async fn webhook(r: Req, ctx: &Arc<Ctx>) -> Resp {
-    let Some(stripe) = ctx.stripe.as_ref().filter(|s| s.has_webhook()) else {
-        return Resp::not_found();
-    };
-    if !stripe.verify(r.signature.as_deref().unwrap_or(""), &r.body, db::now()) {
-        return Resp::text(400, "invalid signature");
-    }
-    let Ok(event) = serde_json::from_slice::<Json>(&r.body) else {
-        return Resp::text(400, "invalid JSON");
-    };
-    let id = event["id"].as_str().unwrap_or("").to_owned();
-    if !stripe::valid_id(&id, "evt_") {
-        return Resp::text(400, "invalid event");
-    }
-    let done = ctx
-        .owner
-        .run(move |c| -> Result<()> {
-            if c.db
-                .prepare("SELECT 1 FROM events WHERE id=?")?
-                .exists([&id])?
-            {
-                return Ok(());
-            }
-            let object = &event["data"]["object"];
-            match event["type"].as_str().unwrap_or("") {
-                "checkout.session.completed"
-                | "checkout.session.async_payment_succeeded"
-                | "checkout.session.expired" => apply(c, object)?,
-                "charge.refunded" => {
-                    if let Some(intent) = object["payment_intent"].as_str() {
-                        db::mark_refunded_by_intent(&c.db, intent)?;
-                    }
-                }
-                _ => {}
-            }
-            db::first_event(&c.db, &id)?;
-            Ok(())
-        })
-        .await;
-    match done {
-        Some(Ok(())) => Resp::text(200, "ok"),
-        Some(Err(e)) => Resp::failed("webhook", &e),
-        None => Resp::busy(),
-    }
-}
-
-/// Close abandoned checkouts and catch payments whose redirect never arrived.
-async fn reconcile(ctx: Arc<Ctx>) {
-    loop {
-        tokio::time::sleep(Duration::from_secs(ctx.config.reconcile_every)).await;
-        let grace = ctx.config.pending_grace;
-        let Some(Ok(stale)) = ctx
-            .owner
-            .run(move |c| db::stale_pending(&c.db, grace))
-            .await
-        else {
-            continue;
-        };
-        for (order, session, expires) in stale {
-            match session {
-                None => {
-                    ctx.owner
-                        .run(move |c| {
-                            if db::expire(&mut c.db, order).unwrap_or(false) {
-                                eprintln!("event=expired order={order} reason=no_session");
-                            }
-                        })
-                        .await;
-                }
-                Some(session) => {
-                    if let Err(e) = sync(&ctx, session, db::now() > expires).await {
-                        eprintln!("event=reconcile_failed order={order} error={e}");
-                    }
-                }
-            }
-        }
     }
 }
 
@@ -1857,7 +924,7 @@ async fn listen(ctx: Arc<Ctx>, dir: &Path, port: u16) -> io::Result<()> {
         ctx.payments(),
         ctx.stripe.as_ref().is_some_and(|s| s.has_webhook())
     );
-    tokio::spawn(reconcile(ctx.clone()));
+    tokio::spawn(storefront::reconcile(ctx.clone()));
     let connections = Arc::new(Semaphore::new(256));
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let mut stop = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
@@ -1916,15 +983,6 @@ async fn listen(ctx: Arc<Ctx>, dir: &Path, port: u16) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn timing_decoy_is_a_parseable_argon2_hash() {
-        assert!(argon2::PasswordHash::new(DUMMY_HASH).is_ok());
-        assert!(!verify_password("anything", DUMMY_HASH));
-        let real = hash_password("correct horse").unwrap();
-        assert!(verify_password("correct horse", &real));
-        assert!(!verify_password("correct horsE", &real));
-    }
 
     #[test]
     fn handles_and_text_are_normalised() {

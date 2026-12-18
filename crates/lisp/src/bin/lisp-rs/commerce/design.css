@@ -1,0 +1,16 @@
+.tools{background:#fff;color:#1b1c1e;border-bottom:1px solid #e3e3df;padding:14px max(16px,calc((100% - 1088px)/2));font:15px/1.5 system-ui,sans-serif}
+.tools .bar{display:flex;align-items:end;gap:12px;flex-wrap:wrap}
+.tools .bar>a,.tools .bar>strong{align-self:center}
+.tools .bar>strong{margin-right:auto}
+.tools label{flex:1 1 120px;min-width:0}
+.tools summary{cursor:pointer;font-weight:600;padding:6px 0}
+.tools .issue{color:#b42318;white-space:pre-wrap;overflow-wrap:anywhere}
+.tools .workbench{display:grid;grid-template-columns:minmax(0,2fr) minmax(0,1fr);gap:24px}
+.tools textarea{font:14px/1.5 ui-monospace,monospace;resize:vertical;min-width:0;width:100%;border:1px solid var(--line);border-radius:8px;padding:12px}
+.tools p,.tools .tips{margin:10px 0;overflow-wrap:anywhere}
+.tools .tips{font-size:14px;color:#51545b}
+.top input.brand,.hero textarea{border:1px dashed var(--accent);background:transparent;color:inherit;min-width:0;width:100%;border-radius:6px}
+.top input.brand{max-width:30ch}
+.hero textarea{font:inherit;letter-spacing:inherit;resize:vertical;display:block;padding:6px;field-sizing:content}
+.tools :focus-visible,.top input:focus-visible,.hero textarea:focus-visible{outline:2px solid var(--accent);outline-offset:3px}
+@media(max-width:720px){.tools .workbench{grid-template-columns:minmax(0,1fr)}.tools .bar>strong{margin:0}.tools .bar>a{flex:1 1 50%}.tools .bar button{flex:1}}

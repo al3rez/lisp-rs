@@ -14,6 +14,7 @@
 (defmacro html (& parts) `(str ,@parts))
 
 ; The admin reads these lists, so a release can add a theme, colour or artwork.
+(def design-api 1)
 (def themes '("market" "atelier"))
 (def accents '("ink" "clay" "moss" "sea" "plum"))
 (def arts '("sun" "wave" "grid" "bloom" "arch" "stripe"))
@@ -48,17 +49,28 @@
 
 (defn base (store) (str "/s/" (map/get store "slug")))
 
-(defn shell (store title body)
+(defn editing? (store) (map/get store "controls"))
+(defn store-header (store)
   (let ((b (base store)) (count (map/get store "cart_count")))
+    (if (editing? store)
+      (html "<header class=top><input aria-label=\"Store name\" name=name class=brand required maxlength=60 value=\""
+            (esc store "name") "\"><span>Cart</span></header>")
+      (html "<header class=top><a class=brand href=\"" b "\">" (esc store "name") "</a>"
+            "<a class=cart-link href=\"" b "/cart\">Cart"
+            (if (< 0 count) (str " <span class=badge>" count "</span>") "") "</a></header>"))))
+
+(defn shell (store title body)
+  (let ((edit (editing? store)))
     (html "<!doctype html><html lang=en><meta charset=utf-8>"
           "<meta name=viewport content=\"width=device-width,initial-scale=1\">"
           "<title>" (html/escape title) "</title>"
-          "<link rel=stylesheet href=\"" b "/theme.css?r=" (map/get store "release") "\">"
+          "<link rel=stylesheet href=\"" (if edit "/admin/design.css" (str (base store) "/theme.css"))
+          "?r=" (map/get store "release") "\">"
           "<body class=\"theme-" (esc store "theme") " accent-" (esc store "accent") "\">"
-          "<header class=top><a class=brand href=\"" b "\">" (esc store "name") "</a>"
-          "<a class=cart-link href=\"" b "/cart\">Cart"
-          (if (< 0 count) (str " <span class=badge>" count "</span>") "") "</a></header>"
+          (if edit (str "<form method=post action=/admin/design>" edit) "")
+          (store-header store)
           "<main>" body "</main>"
+          (if edit "</form>" "")
           "<footer class=foot><span>" (esc store "name") "</span>"
           "<span>Test store · no real payments</span></footer></body></html>")))
 
@@ -67,29 +79,57 @@
     (str "From " (money (map/get p "price_from")))
     (money (map/get p "price_from"))))
 
-(defn card (store)
-  (fn (p)
-    (html "<a class=card href=\"" (base store) "/p/" (esc p "handle") "\">"
-          "<div class=frame>" (art (map/get p "art") (map/get p "title")) "</div>"
-          "<div class=meta><h2>" (esc p "title") "</h2><p>"
-          (if (map/get p "available") (price-label p) "<span class=muted>Sold out</span>")
-          "</p></div></a>")))
+(defcomponent product-heading (title)
+  (element h2 title))
 
-(defn row (store)
+(defn product-link (store p)
+  (if (editing? store)
+    (str "/admin/products/" (map/get p "id"))
+    (str (base store) "/p/" (esc p "handle"))))
+
+(defn product-card (store rows)
   (fn (p)
-    (html "<a class=row href=\"" (base store) "/p/" (esc p "handle") "\">"
+    (html "<a class=" (if rows "row" "card") " href=\"" (product-link store p) "\"" (if (editing? store) " target=_blank rel=noopener" "") ">"
           "<div class=frame>" (art (map/get p "art") (map/get p "title")) "</div>"
-          "<div class=meta><h2>" (esc p "title") "</h2><p class=desc>" (esc p "description") "</p><p class=price>"
-          (if (map/get p "available") (price-label p) "Sold out") "</p></div></a>")))
+          "<div class=meta>" (html/render (product-heading (map/get p "title")))
+          (if rows (str "<p class=desc>" (esc p "description") "</p>") "")
+          "<p class=price>" (if (map/get p "available") (price-label p) "Sold out") "</p>"
+          (if (map/get p "caption_html") (map/get p "caption_html") "")
+          "</div></a>")))
+
+(defn collection (store products)
+  (let ((rows (= (map/get store "theme") "atelier")))
+    (html "<div class=" (if rows "rows" "grid") ">"
+          (each (product-card store rows) products) "</div>")))
+
+(defn hero (store data)
+  (html "<section class=hero><h1>"
+        (if (editing? store)
+          (str "<textarea aria-label=Headline name=headline maxlength=120 rows=2 placeholder=\"Add a headline\">"
+               (esc store "headline") "</textarea>")
+          (esc store "headline"))
+        "</h1>" (if (map/get data "banner_html") (map/get data "banner_html") "") "</section>"))
+
+(defn pagination (store data)
+  (let ((prev (map/get data "previous")) (next (map/get data "next")))
+    (if (or prev next)
+      (if (editing? store)
+        "<p><a href=/admin/products target=_blank rel=noopener>Manage all products ↗</a></p>"
+        (html "<nav class=top aria-label=Pages>"
+              (if prev (str "<a href=?page=" prev ">← Previous</a>") "")
+              (if next (str "<a href=?page=" next ">Next →</a>") "") "</nav>"))
+      "")))
 
 (defn home (store data)
-  (let ((products (map/get data "products")))
+  (let ((products (map/get data "products")) (picks (map/get data "featured")))
     (shell store (map/get store "name")
-      (html "<section class=hero><h1>" (esc store "headline") "</h1></section>"
-            (cond
-              (= products '()) "<p class=empty>New products are on the way.</p>"
-              (= (map/get store "theme") "atelier") (str "<div class=rows>" (each (row store) products) "</div>")
-              true (str "<div class=grid>" (each (card store) products) "</div>"))))))
+      (html (hero store data)
+            (if (and picks (not (empty? picks)))
+              (html "<h2>Featured</h2>" (collection store picks)
+                    (if (empty? products) "" "<h2>More to explore</h2>"))
+              (if (empty? products) "<p class=empty>New products are on the way.</p>" ""))
+            (if (empty? products) "" (collection store products))
+            (pagination store data)))))
 
 (defn option (v)
   (html "<option value=" (map/get v "id") (if (map/get v "available") "" " disabled") ">"
@@ -122,6 +162,11 @@
         "<td class=num>" (money (map/get l "line")) "</td>"
         "<td><button class=link name=remove value=" (map/get l "variant") ">Remove</button></td></tr>"))
 
+(defn savings (data)
+  (let ((amount (map/get data "savings")))
+    (if (and amount (> amount 0))
+      (str "<p class=ok>Promotion saved " (money amount) ". Prices include the discount.</p>") "")))
+
 (defn cart (store data)
   (let ((lines (map/get data "lines")) (b (base store)) (notice (map/get data "notice")))
     (shell store (str "Cart · " (map/get store "name"))
@@ -133,12 +178,13 @@
                     "<th>Qty</th><th class=num>Total</th><th></th></tr></thead><tbody>"
                     (each cart-line lines) "</tbody></table>"
                     "<button class=secondary name=action value=update>Update cart</button></form>"
+                    (savings data)
                     "<dl class=totals><dt>Subtotal</dt><dd>" (money (map/get data "subtotal")) "</dd>"
                     "<dt>Shipping</dt><dd>" (if (= 0 (map/get data "shipping")) "Free" (money (map/get data "shipping"))) "</dd>"
                     "<dt class=total>Total</dt><dd class=total>" (money (map/get data "total")) "</dd></dl>"
                     (if (< 0 (map/get store "free_over"))
-                      (str "<p class=muted>Free shipping on orders over " (money (map/get store "free_over")) ".</p>") "")
-                    "<form method=post action=\"" b "/checkout\"><button class=primary>Check out</button></form>"
+                      (str "<p class=muted>Free shipping from " (money (map/get store "free_over")) " before discounts.</p>") "")
+                    "<form method=post action=\"" b "/checkout\"><input type=hidden name=total value=" (map/get data "total") "><button class=primary>Check out</button></form>"
                     "<p class=muted>Use card 4242 4242 4242 4242 with any future date. No real charge is made.</p>"))
             "</section>"))))
 
@@ -161,6 +207,7 @@
       (html (if (= (map/get o "status") "pending") "<meta http-equiv=refresh content=3>" "")
             "<section class=cart><h1>Order #" (map/get o "number") "</h1>" (order-status o)
             "<table><tbody>" (each order-line (map/get o "items")) "</tbody></table>"
+            (savings o)
             "<dl class=totals><dt>Subtotal</dt><dd>" (money (map/get o "subtotal")) "</dd>"
             "<dt>Shipping</dt><dd>" (money (map/get o "shipping")) "</dd>"
             "<dt class=total>Total</dt><dd class=total>" (money (map/get o "total")) "</dd></dl>"

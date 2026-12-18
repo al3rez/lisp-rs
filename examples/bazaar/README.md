@@ -5,9 +5,9 @@ add products with options and stock, pick a theme and colour, and sell
 through a hosted checkout. Shoppers browse, fill a cart, pay and get an order
 page they can bookmark. Merchants see orders, mark them shipped and refund.
 
-**Rust owns what must be correct.** That covers accounts (Argon2 passwords,
+**Rust owns the transaction boundary.** That covers accounts (Argon2 passwords,
 hashed session tokens, CSRF tokens and same-origin checks), money in integer
-cents, stock reservation and payment state. **Lisp owns how stores look.**
+cents, stock reservation and payment state. **Lisp owns storefront rendering and promotional rules.**
 [theme.lisp](theme.lisp) renders every storefront page and stylesheet, and
 defines the list of themes, colours and artworks the admin offers. It is
 published to the running server and rolled back without a restart. Carts,
@@ -28,6 +28,72 @@ card `4242 4242 4242 4242` at checkout. `4000 0000 0000 0002` is declined.
 Reopen an existing instance with `-` in place of the theme file. Keep the
 instance path short, because the Unix control socket path has a length limit.
 
+## Edit a store in the browser
+
+1. Sign in and open **Design**. Edit the name and headline on the storefront.
+   Choose a layout and accent, then press **Preview**. Product links open the
+   regular product editor in a separate tab. Saving a product changes the live
+   catalog independently of the draft.
+2. Choose **Preview a summer sale** to load [summer.lisp](summer.lisp).
+   This replaces the current unsaved draft. Try $29.99 and $30.00 in
+   **Store code and promotion preview**. Press **Test changes** to see the
+   percentage and shipping charge. Nothing is written to the shop yet.
+3. **Publish** commits this store's name, headline, theme, accent and Lisp
+   together. Open the shop in another browser to see it. If another tab
+   published first, the server returns HTTP 409. An invalid program returns
+   HTTP 422 with a diagnostic, leaving the last published version active.
+4. Under **Version history**, load a previous design and press **Publish**
+   to restore it as a new revision. v0 is the design before the first
+   publication. The UI lists the latest 30 versions. History covers design
+   publications, excluding products, orders, payment state and separate
+   changes made on the Settings page. Unsaved drafts live in the browser form.
+
+### Merchant Lisp
+
+Each definition below is optional. Use the given parameter names. The first
+two components add content below the headline and the card price. Featured
+products appear first and only once. Prices use integer USD cents.
+
+```lisp
+(defcomponent banner (headline)
+  (element p (element strong "Summer sale") " · Free shipping from $30"))
+
+(defcomponent caption (title price available)
+  (if available (element small "Ships today") nil))
+
+(defcollection featured (title price available)
+  (and available (<= price 2000)))
+
+(defpromotion summer-sale
+  (when (>= subtotal 3000)
+    (discount 15)
+    (free-shipping)))
+```
+
+The promotion sees the original subtotal and total unit count (`quantity`).
+One rule can apply one discount (1–99 percent) and/or waive shipping. The
+existing shipping threshold uses the original subtotal. Discount cents are
+rounded down per unit. For two $19.99 items at 15%, each saves $2.99 and
+the net subtotal is $34.00. The cart form submits its displayed total as a
+staleness check. The owner recomputes prices from the catalog and current
+program, then freezes the net unit prices, savings and shipping at reservation.
+Later changes cannot reprice an existing checkout or refund.
+
+Programs are limited to 4096 UTF-8 bytes and 12 expression levels. The
+validator checks every branch before compilation in a separate Lisp image.
+Conditions support `if`, binary `and` and `or`, `not`, `=`, `<`, `<=`, `>` and
+`>=`. Allowed element tags are `p span strong em small mark div h2 h3 ul li`.
+The renderer escapes text and rejects attributes and raw HTML. Merchant
+code cannot define macros, call itself, mutate state, or access files,
+payment data, other stores or the network. This language restriction is
+enforced in-process. The ordinary REPL and operator theme are trusted code.
+
+The owner caches at most 64 store programs and invalidates a store on
+publication. Catalog pages show 16 products each. The editor previews the
+first page. Store-wide theme releases need `(def design-api 1)` to support
+these designs. Existing instances open with their saved theme. Publish
+the updated [theme.lisp](theme.lisp) once after upgrading the binary.
+
 ## Payments
 
 | `bazaar.json` | Behaviour |
@@ -45,6 +111,12 @@ expired, so a late payment cannot oversell. A background reconciler closes
 abandoned checkouts and finds payments whose redirect never arrived.
 
 ## Operate
+
+Before upgrading, snapshot the running database and save its binary.
+The first start upgrades schema 1 to 2 in one transaction, adding designs and
+order savings. Old receipts keep their totals. An older binary requires the
+pre-upgrade database. Restore into a fresh private directory and reconcile
+any newer orders before switching traffic.
 
 ```sh
 bin="$HOME/.local/share/lisp-rs/lisp-rs-bazaar"; dir="$HOME/.local/share/lisp-rs/bazaar"
@@ -81,7 +153,10 @@ Anyone on the tailnet can open a store. To withdraw it, run
   rollback, rejected releases, snapshots, restart and the mock provider.
 - `scripts/bazaar-browser.cjs` drives Chrome through the same flows at 1280
   and 390 pixels. It fails on console errors, CSP violations and horizontal
-  overflow.
+  overflow. For an isolated, empty loopback instance with mock payments,
+  set `BAZAAR_TEST_DESIGN=1` to also test private preview, inline editing,
+  publication, a separate shopper session, and restoration of v0. This test
+  writes fixture data and should only be run on disposable stores.
 
 ## Not included yet
 

@@ -242,3 +242,38 @@ fn tail_loops_cannot_overflow_the_native_stack_with_nested_values() {
         );
     }
 }
+
+#[test]
+fn composable_html_escapes_at_the_render_boundary() {
+    let mut image = Image::new();
+    let result = image
+        .eval_strict(
+            "components",
+            r#"
+        (defcomponent badge (label) (element strong label))
+        (defcomponent card (name) (element h2 name) (badge "A&B") nil)
+        (html/render (card "<script>"))
+    "#,
+        )
+        .unwrap();
+    assert_eq!(
+        result.as_str(),
+        Some("<h2>&lt;script&gt;</h2><strong>A&amp;B</strong>")
+    );
+    for bad in [
+        "(html/render (element script 1))",
+        "(html/render (list \"p\" 1))",
+    ] {
+        assert!(image.eval("bad", bad).is_err());
+    }
+    assert_eq!(
+        image
+            .eval(
+                "sequences",
+                "(seq/map (fn (n) (* n n)) (seq/filter (fn (n) (>= n 2)) '(1 2 3)))"
+            )
+            .unwrap()
+            .to_string(),
+        "(4 9)"
+    );
+}

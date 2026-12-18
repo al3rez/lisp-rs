@@ -391,14 +391,15 @@ fn checkout_page(s: &Json, form: &[(String, String)], message: Option<&str>, ope
         format!("<p><a href=\"{back}\">← Back to the store</a></p>")
     };
     format!(
-        "<!doctype html><html lang=en><meta charset=utf-8>\
+        "<!doctype html><html lang=en><head><meta charset=utf-8>\
          <meta name=viewport content=\"width=device-width,initial-scale=1\">\
-         <title>Test checkout</title><link rel=stylesheet href=/assets/admin.css><body>\
+         <title>Test checkout</title><link rel=stylesheet href='{}'></head><body>\
          <main class=checkout><section><p class=flash><strong>Test checkout.</strong> This is a payment simulator. \
          No real card is charged and card numbers are not stored.</p>\
          <h1>{}</h1><table><tbody>{items}<tr><td>Shipping</td><td class=num>{}</td></tr>\
          <tr><td><strong>Total</strong></td><td class=num><strong>{}</strong></td></tr></tbody></table>\
          </section><section><h2>Checkout</h2>{alert}{body}</section></main></body></html>",
+        super::assets::url("/assets/admin.css"),
         e(s["description"].as_str().unwrap_or("Checkout")),
         if shipping == 0 { "Free".into() } else { money(shipping) },
         money(total)

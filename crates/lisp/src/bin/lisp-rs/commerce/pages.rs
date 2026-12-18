@@ -57,10 +57,11 @@ pub struct Nav<'a> {
 
 fn document(title: &str, body: &str) -> String {
     format!(
-        "<!doctype html><html lang=en><meta charset=utf-8>\
+        "<!doctype html><html lang=en><head><meta charset=utf-8>\
          <meta name=viewport content=\"width=device-width,initial-scale=1\">\
-         <title>{}</title><link rel=stylesheet href=/assets/admin.css><body>{body}</body></html>",
-        e(title)
+         <title>{}</title><link rel=stylesheet href='{}'></head><body>{body}</body></html>",
+        e(title),
+        super::assets::url("/assets/admin.css")
     )
 }
 
@@ -111,8 +112,9 @@ pub fn landing(stores: &[(String, String)]) -> String {
         format!(
             r#"<section class=spotlight><div><p>Featured store</p><h1>{}</h1>
             <a class=button href=/s/fieldwork>Shop the collection →</a></div>
-            <img src=/assets/fieldwork.webp width=1774 height=887 alt="Handmade pottery in the studio"></section>"#,
-            e(name)
+            <img src="{}" fetchpriority=high width=1774 height=887 alt="Handmade pottery in the studio"></section>"#,
+            e(name),
+            super::assets::url("/assets/fieldwork.webp")
         )
     } else {
         String::new()

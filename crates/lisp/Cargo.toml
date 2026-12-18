@@ -11,7 +11,7 @@ host = [
     "dep:hex", "dep:getrandom", "dep:http-body-util", "dep:hyper",
     "dep:hyper-util", "dep:rusqlite", "dep:rustix", "dep:subtle",
     "dep:sha2", "dep:tempfile", "dep:argon2", "dep:form_urlencoded",
-    "dep:hmac", "dep:reqwest", "dep:tokio", "dep:include_dir",
+    "dep:hmac", "dep:reqwest", "dep:tokio", "dep:include_dir", "dep:flate2",
 ]
 
 [[bin]]
@@ -42,6 +42,7 @@ serde_json = "1"
 serde_core = "1"
 
 [target.'cfg(unix)'.dependencies]
+flate2 = { version = "1.1", optional = true }
 hex = { version = "0.4", optional = true }
 getrandom = { version = "0.4", features = ["std"], optional = true }
 http-body-util = { version = "0.1", optional = true }

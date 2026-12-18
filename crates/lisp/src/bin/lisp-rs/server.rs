@@ -66,7 +66,8 @@ pub struct Reply {
     pub body: Bytes,
     pub cookies: Vec<String>,
     pub location: Option<String>,
-    pub cache: bool,
+    pub cache: Option<&'static str>,
+    pub gzip: bool,
     pub mime: &'static str,
     pub editor: bool,
 }
@@ -111,10 +112,16 @@ impl Reply {
         let mut headers = Response::builder()
             .status(self.status)
             .header("content-type", self.mime)
-            .header("cache-control", if self.cache { "public, max-age=300" } else { "no-store" })
+            .header("cache-control", self.cache.unwrap_or("no-store"))
             .header("x-content-type-options", "nosniff")
             .header("content-security-policy", policy)
             .header("referrer-policy", if bazaar { "same-origin" } else { "no-referrer" });
+        if bazaar && self.mime.starts_with("text/css") {
+            headers = headers.header("vary", "Accept-Encoding");
+        }
+        if self.gzip {
+            headers = headers.header("content-encoding", "gzip");
+        }
         if let Some(location) = self.location {
             headers = headers.header("location", location);
         }

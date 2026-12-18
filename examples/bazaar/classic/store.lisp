@@ -75,9 +75,23 @@
       (str "<b>Current bid:</b> <em>" (text item "bid") "</em>")
       (str "<b>Our Price:</b> <em>" (text item "amount") "</em>")))
 
+(defn photo-url (item) (map/get photos (map/get item "id")))
+
+; Keep the first screen eager. Later rows load near the viewport, including
+; cart and receipt rows. Pass hints separately from persisted shopping data.
+(defn thumbnails (rows draw left out)
+  (if (empty? rows) out
+    (let ((row (first rows)))
+      (thumbnails (rest rows) draw (- left 1)
+        (str out (draw (if (< 0 left) (map/assoc row "eager" true) row)))))))
+
 (defn cover (item)
   (str "<a href='" (item-path item) "' class=cover aria-label='" (text item "title")
-       "'><img src='/classic/" (text item "id") ".jpg' alt='" (text item "title") "'></a>"))
+       "'><img src='" (photo-url item) "' width=96 height=142 decoding=async "
+       (choose (map/get item "primary") "fetchpriority=high"
+               (map/get item "eager") "loading=eager"
+               true "loading=lazy")
+       " alt='" (text item "title") "'></a>"))
 
 (defn result (item)
   (str "<article class=result>" (cover item)
@@ -100,7 +114,7 @@
                     (= view "community") "Rate a product on its detail page to start your private collection of reviews."
                     true "We found no matches. Try fewer words or choose All Products.")
               "</p><p>Try <a href=/classic/item/hearts>Hearts in Atlantis</a> or <a href=/classic/search>browse all products</a>.</p>")
-         (each (map/get data "rows") result))))
+         (thumbnails (map/get data "rows") result 5 ""))))
 
 (defn related-link (item) (str "<li>" (link item) "&#59; " (text item "maker") "</li>"))
 
@@ -116,7 +130,7 @@
          (if (map/get item "auction") "Private practice auction" "<b>Simulated shopping<br>No real charges.</b>")
          "<br><a href=/classic/help>Learn more.</a></div>" (save item)
          "<p>(We'll set one up for you)<br><a href=/classic/wish>View my Wish List</a></p></div>"
-         (cover item)
+         (cover (map/assoc item "primary" true))
          (if book "<b>List Price:</b> <s>$28.00</s><br>" "") (price item)
          (if book "<br><b>You Save:</b> <em>$14.00 (50%)</em>" "")
          "<p><b>Availability:</b> " (if (map/get item "auction") "Open for mock bids." "Usually ships within 24 hours.") "</p>"
@@ -148,7 +162,7 @@
                      true (str "Thank you for your mock order #" (map/get bag "number"))) "</h1>"
        (if (= (map/get bag "count") 0) "<p>Your Shopping Cart is empty.</p>"
          (str "<table><thead><tr><th>Item</th><th>Quantity</th><th>Price</th></tr></thead><tbody>"
-              (each (map/get bag "rows") (fn (row) (line row (= view "cart"))))
+              (thumbnails (map/get bag "rows") (fn (row) (line row (= view "cart"))) 5 "")
               "</tbody></table><p class=right><b>Subtotal (" (map/get bag "count") " items): <em>" (text bag "total") "</em></b></p>"
               (choose
                 (= view "cart") "<a class=proceed href=/classic/checkout>Proceed to Checkout »</a>"
@@ -187,7 +201,10 @@
               browse "</aside><main>" (content view data) "</main></div>")))
 
 (defn render (view data)
-  (str "<!doctype html><html lang=en class='" (if (= view "item") (if (= (map/get data "active") "Books") "product" "store") "store") "'><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'>"
-       "<title>" (if (= view "item") (text (map/get data "item") "title") (if (= view "home") "Welcome" view)) " | Bazaar · April 2000 replica</title><link rel=stylesheet href=/classic/style.css?v=3><body>"
+  (str "<!doctype html><html lang=en class='" (if (= view "item") (if (= (map/get data "active") "Books") "product" "store") "store") "'><head><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'>"
+       "<link rel=stylesheet href='" css-url "'>"
+       "<link rel=preload as=image fetchpriority=high href='"
+       (if (= view "item") (photo-url (map/get data "item")) art-url) "'>"
+       "<title>" (if (= view "item") (text (map/get data "item") "title") (if (= view "home") "Welcome" view)) " | Bazaar · April 2000 replica</title></head><body>"
        (layout view data)
        "<footer><a href=/classic>Welcome</a> | <a href=/classic/cart>Shopping Cart</a> | <a href=/classic/wish>Wish List</a> | <a href=/classic/help>Help</a> | <a href=/>Bazaar</a><br>Historical replica · Simulated shopping only · Unaffiliated with Amazon</footer></body></html>"))

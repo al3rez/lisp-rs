@@ -27,15 +27,18 @@ async function exercise(browser) {
   const capture = name => page.screenshot({ path: output + '/' + name + '.png' })
   const button = name => page.getByRole('button', { name, exact: true }).click()
   await open('')
-  // CSS background art can still be decoding when the load event fires.
-  await page.evaluate(async () => {
-    await Promise.all(['art.png', 'books.png'].map(async file => {
-      const image = new Image()
-      image.src = '/classic/' + file
-      await image.decode()
-    }))
+  // Decode the exact URL referenced by both the preload and the CSS.
+  const art = await page.locator('head link[rel=preload][as=image]').evaluate(async link => {
+    const image = new Image()
+    image.src = link.href
+    await image.decode()
     await new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done)))
+    return [link.href, getComputedStyle(document.querySelector('.tabs')).backgroundImage,
+      performance.getEntriesByName(link.href).map(e => e.initiatorType)]
   })
+  assert.match(art[0], /\/classic\/art\.png\?v=[a-f0-9]{32}$/)
+  assert(art[1].includes(art[0]))
+  assert.deepEqual(art[2], ['link'])
   // Logical pixels in the 2x reference. A single wrapped line moves the next block.
   for (const [selector, x, y] of [
     ['.tabs', 317, 10], ['.bar', 8, 63], ['.pokemon', 8, 110], ['.search', 8, 217],
@@ -98,17 +101,33 @@ async function exercise(browser) {
   const catalog = require('../examples/bazaar/classic/catalog.json')
   assert.deepEqual(products.sort(), catalog.map(i => '/classic/item/' + i.id).sort())
   async function images(selector, ids) {
-    const paths = await page.locator(selector).evaluateAll(async imgs => Promise.all(imgs.map(async img => {
-      await img.decode()
-      if (img.naturalWidth < 64 || img.naturalHeight < 64 || !img.offsetWidth || !img.offsetHeight)
-        throw Error('Invalid product photo ' + img.src)
-      return new URL(img.src).pathname
-    })))
+    const paths = await page.locator(selector).evaluateAll(async imgs => {
+      const paths = []
+      for (const img of imgs) {
+        img.scrollIntoView({block: 'center'})
+        await img.decode()
+        if (img.naturalWidth < 64 || img.naturalHeight < 64 || !img.offsetWidth || !img.offsetHeight)
+          throw Error('Invalid product photo ' + img.src)
+        paths.push(new URL(img.src).pathname)
+      }
+      return paths
+    })
     assert.deepEqual(paths.sort(), ids.map(id => '/classic/' + id + '.jpg').sort())
   }
+  await page.waitForLoadState('networkidle')
+  const initial = await page.locator('article img').evaluateAll(imgs => ({
+    loading: imgs.map(img => img.loading),
+    loaded: imgs.filter(img => img.naturalWidth > 0).length
+  }))
+  assert(initial.loading.slice(0, 5).every(mode => mode === 'eager'))
+  assert(initial.loading.slice(5).every(mode => mode === 'lazy'))
+  assert(initial.loaded >= 5 && initial.loaded < catalog.length)
   await images('article img', catalog.map(i => i.id))
   for (const {id} of catalog) {
     await open('/item/' + id)
+    assert(await page.locator('main img').evaluate(img =>
+      img.fetchPriority === 'high' && img.loading !== 'lazy' &&
+      document.querySelector('head link[rel=preload]').href === img.src))
     await images('main img', [id])
   }
   console.log(catalog.length + ' catalog and detail photos decoded')

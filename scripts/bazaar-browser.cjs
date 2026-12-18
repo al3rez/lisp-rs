@@ -150,12 +150,21 @@ async function noOverflow(page, label) {
       await shot(guest, '14-directory-phone');
       await guest.click('.spotlight a');
       assert.equal(await guest.locator('img.scene').evaluate(img => img.naturalWidth > 0), true);
-      assert.equal(await guest.locator('.photo').count(), 6);
+      assert(await guest.locator('img.scene').evaluate(img =>
+        img.fetchPriority === 'high' && document.querySelector('head link[rel=preload]').href === img.src));
+      assert.equal(await guest.locator('img.photo[loading=lazy]').count(), 6);
+      await guest.locator('img.photo').evaluateAll(async photos => {
+        for (const photo of photos) {
+          photo.scrollIntoView();
+          await photo.decode();
+        }
+      });
       const search = guest.getByRole('searchbox');
       await search.fill('MUG');
       await search.press('Enter');
       await guest.waitForURL(/q=MUG/);
       assert.equal(await guest.locator('a.card').count(), 1);
+      assert.equal(await guest.locator('head link[rel=preload]').count(), 0);
       await guest.click('button[aria-label="Save Speckled Mug"]');
       await guest.waitForSelector('button[aria-pressed=true]');
       assert.equal(await search.inputValue(), 'MUG');

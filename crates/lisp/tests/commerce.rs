@@ -549,7 +549,21 @@ fn merchant_builds_a_store_and_customers_buy_from_it() {
     assert!(!store.body.contains("Secret glaze"));
     assert_eq!(shopper.get("/s/kiln/p/secret-glaze").status, 404);
     assert_eq!(shopper.get("/s/nope").status, 404);
+    fn theme_url(page: &Page) -> &str {
+        page.body
+            .split('\'')
+            .find(|s| s.starts_with("/s/kiln/theme.css?v="))
+            .unwrap()
+    }
+    assert_eq!(store.header("cache-control"), Some("no-store"));
     let css = shopper.get("/s/kiln/theme.css");
+    let versioned = shopper.get(theme_url(&store));
+    assert_eq!(versioned.body, css.body);
+    assert_eq!(versioned.header("vary"), Some("Accept-Encoding"));
+    assert_eq!(
+        versioned.header("cache-control"),
+        Some("public, max-age=31536000, immutable")
+    );
     assert!(css.header("content-type").unwrap().starts_with("text/css"));
     let product = shopper.get("/s/kiln/p/speckled-mug");
     assert!(product.body.contains("From $18.00"));
@@ -821,6 +835,10 @@ fn merchant_builds_a_store_and_customers_buy_from_it() {
     assert_eq!(status["version"], 1);
     let night = source
         .replace(
+            "(defn stylesheet () (str base-css market-css atelier-css))",
+            r#"(defn stylesheet () (str base-css market-css atelier-css "/*night*/"))"#,
+        )
+        .replace(
             "(def themes '(\"market\" \"atelier\"))",
             "(def themes '(\"market\" \"atelier\" \"night\"))",
         )
@@ -829,7 +847,14 @@ fn merchant_builds_a_store_and_customers_buy_from_it() {
             "(= view \"home\") (str (home store data) \"<!-- night -->\")",
         );
     assert!(control(&dir, &format!("LISP/1 PUBLISH 1\n{night}")).starts_with("ok 2"));
-    assert!(shopper.get("/s/kiln").body.ends_with("<!-- night -->"));
+    let updated = shopper.get("/s/kiln");
+    assert!(updated.body.ends_with("<!-- night -->"));
+    assert_ne!(theme_url(&updated), theme_url(&store));
+    assert!(shopper.get(theme_url(&updated)).body.ends_with("/*night*/"));
+    assert_eq!(
+        shopper.get(theme_url(&store)).header("cache-control"),
+        Some("no-store")
+    );
     assert!(
         merchant
             .get("/admin/settings")
@@ -849,6 +874,7 @@ fn merchant_builds_a_store_and_customers_buy_from_it() {
     assert!(shopper.get("/s/kiln").body.ends_with("<!-- night -->"));
     assert!(control(&dir, "LISP/1 ROLLBACK 2 1").starts_with("ok 3"));
     assert!(!shopper.get("/s/kiln").body.contains("night"));
+    assert_eq!(theme_url(&shopper.get("/s/kiln")), theme_url(&store));
     assert!(control(&dir, "LISP/1 PROBE").starts_with("ok {\"ready\":true"));
     let snapshot = control(&dir, "LISP/1 SNAPSHOT test");
     assert!(snapshot.contains("sha256"), "{snapshot}");
@@ -1499,6 +1525,9 @@ fn classic_shopping_survives_a_live_release_and_restart() {
     assert!(home.body.contains("Friday, April 7, 2000"));
     assert!(home.body.contains("Always Two There Are"));
     assert!(shopper.cookies.is_empty());
+    let results = shopper.get("/classic/search");
+    assert_eq!(results.body.matches("loading=eager").count(), 5);
+    assert_eq!(results.body.matches("loading=lazy").count(), 29);
     let mut bidder = Browser::new(&app.base);
     assert_eq!(bidder.post("/classic/bid", &[("id", "poster")]).status, 303);
     assert!(bidder.get("/classic/item/poster").body.contains("$13.50"));

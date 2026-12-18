@@ -46,6 +46,19 @@ The banner, category tabs and six product images are specific to the
 merchant's chosen artwork. Changing the WebP files requires a binary build.
 The layout and CSS are still published live from [theme.lisp](theme.lisp).
 
+## Loading and caching
+
+Classic eagerly loads five catalog photos and lets the browser fetch the
+rest as they approach the viewport. Fieldwork cards share one WebP, so
+the first visible card fetches the sheet for all six. The page head
+preloads the main artwork or product image using the same URL as the page.
+
+The host fingerprints embedded assets at startup and generates plain and
+gzip stylesheets once per release. Use `assets/theme` relative to the store
+and `assets/design` for previews. Changing CSS changes its URL automatically.
+Only matching public asset URLs get a year of immutable caching. HTML and
+private design stylesheets use `no-store`.
+
 ## Edit a store in the browser
 
 1. Sign in and open **Design**. Edit the name and headline on the storefront.

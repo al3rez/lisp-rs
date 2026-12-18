@@ -74,7 +74,8 @@ fn department(tag: &str) -> &str {
 
 // The catalog and its photos ship in the same binary. Only exact file names
 // in this directory resolve, without any access to the runtime filesystem.
-static PHOTOS: include_dir::Dir = include_dir::include_dir!("$CARGO_MANIFEST_DIR/../../examples/bazaar/classic/photos");
+pub(super) static PHOTOS: include_dir::Dir =
+    include_dir::include_dir!("$CARGO_MANIFEST_DIR/../../examples/bazaar/classic/photos");
 
 fn listing(item: &Json, session: &Json) -> Json {
     let id = item["id"].as_str().unwrap();
@@ -287,24 +288,6 @@ fn page(core: &mut Core, req: &Req, path: &[&str], session: &Json) -> Result<Res
 }
 
 pub(super) async fn route(req: Req, ctx: &Arc<Ctx>) -> Resp {
-    if req.method != "POST" {
-        match req.uri.path() {
-            "/classic/style.css" => return Resp::css(include_str!(asset!("classic.css")).into()),
-            "/classic/art.png" => {
-                return Resp::image("image/png", include_bytes!(asset!("reference.png")));
-            }
-            "/classic/books.png" => {
-                return Resp::image("image/png", include_bytes!(asset!("books.png")));
-            }
-            path if path.ends_with(".jpg") => {
-                return path
-                    .strip_prefix("/classic/")
-                    .and_then(|file| PHOTOS.get_file(file))
-                    .map_or_else(Resp::not_found, |image| Resp::image("image/jpeg", image.contents()));
-            }
-            _ => {}
-        }
-    }
     let token = ctx.get_cookie(&req, COOKIE);
     let context = Arc::clone(ctx);
     ctx.with("classic", move |core| serve(core, &context, &req, token)).await

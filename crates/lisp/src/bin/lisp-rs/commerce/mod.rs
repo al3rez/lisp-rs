@@ -19,6 +19,7 @@ macro_rules! on_owner {
 
 mod accounts;
 mod admin;
+mod assets;
 mod catalog;
 mod classic;
 mod db;
@@ -54,7 +55,6 @@ use db::Result;
 const MAX_FORM: usize = 64 * 1024;
 const MAX_WEBHOOK: usize = 256 * 1024;
 const MAX_PAGE: usize = 2 * 1024 * 1024;
-const ADMIN_CSS: &str = include_str!("admin.css");
 
 // ------------------------------------------------------------------ helpers
 
@@ -115,6 +115,8 @@ enum PageKey {
 }
 
 struct Release {
+    theme: assets::Asset,
+    design_css: assets::Asset,
     image: Image,
     pages: HashMap<PageKey, Resp>,
     design: bool,
@@ -144,6 +146,7 @@ fn names(image: &Image, global: &str) -> Result<Vec<String>> {
 
 fn build(source: &str, version: i64) -> Result<Release> {
     let mut image = Image::new();
+    assets::install(&mut image);
     classic::install(&mut image)?;
     image.eval_strict(&format!("<release:{version}>"), source).map_err(|e| e.to_string())?;
     if !image.accepts("user/render", 3) || !image.accepts("user/stylesheet", 0) || !image.accepts("user/check", 0) {
@@ -151,8 +154,16 @@ fn build(source: &str, version: i64) -> Result<Release> {
                     and (defn check () ...)"
             .into());
     }
+    let css = pure(&mut image, "user/stylesheet", &[])?;
+    let css = css.as_str().ok_or("stylesheet must return a string")?;
+    let theme = assets::Asset::css("theme.css", css.to_owned());
+    let design_css = assets::Asset::css("/admin/design.css", format!("{}\n{}", css, include_str!("design.css")));
+    image.bind("assets/theme", Value::string(&theme.url));
+    image.bind("assets/design", Value::string(&design_css.url));
     fail_if!(pure(&mut image, "user/check", &[])? != Value::boolean(true), "release check did not return true");
     Ok(Release {
+        theme,
+        design_css,
         pages: Default::default(),
         design: image.lookup("user/design-api").and_then(Value::as_int) == Some(1),
         themes: names(&image, "user/themes")?,
@@ -248,11 +259,6 @@ impl Core {
         let html = html.as_str().ok_or("render must return a string")?;
         fail_if!(html.len() > MAX_PAGE, "rendered page too large");
         Ok(html.to_owned())
-    }
-
-    fn stylesheet(&mut self) -> Result<String> {
-        let css = pure(&mut self.release.image, "user/stylesheet", &[])?;
-        Ok(css.as_str().ok_or("stylesheet must return a string")?.to_owned())
     }
 
     fn admin(&self, token: &Option<String>) -> Result<Option<(db::Session, Json)>> {
@@ -413,12 +419,6 @@ impl Resp {
     fn json(status: u16, value: Json) -> Self {
         Self::new(status, "application/json", value.to_string())
     }
-    fn image(mime: &'static str, bytes: &'static [u8]) -> Self {
-        Self { cache: true, ..Self::new(200, mime, bytes) }
-    }
-    fn css(body: String) -> Self {
-        Self { cache: true, ..Self::new(200, "text/css; charset=utf-8", body) }
-    }
     fn redirect(location: impl Into<String>) -> Self {
         Self { location: Some(location.into()), ..Self::text(303, "") }
     }
@@ -485,6 +485,11 @@ pub(super) async fn handle(req: Request<Incoming>, ctx: Arc<Ctx>) -> Resp {
     let Some(body) = collect(body, limit).await else {
         return Resp::text(413, "request too large");
     };
+    if method != "POST"
+        && let Some(asset) = assets::FILES.get(path)
+    {
+        return asset.reply(&parts.uri, &headers);
+    }
     let fields = |bytes: &[u8]| form_urlencoded::parse(bytes).into_owned().collect();
     let query = fields(parts.uri.query().unwrap_or_default().as_bytes());
     let form = if method == "POST"
@@ -514,13 +519,6 @@ async fn route(r: Req, ctx: &Arc<Ctx>) -> Resp {
         (_, ["classic", ..]) => classic::route(r, ctx).await,
         (false, ["healthz"]) => Resp::text(200, "ok"),
         (false, ["favicon.ico"]) => Resp::text(204, ""),
-        (false, ["assets", "fieldwork.webp"]) => {
-            Resp::image("image/webp", include_bytes!("../../../../../../examples/bazaar/assets/fieldwork.webp"))
-        }
-        (false, ["assets", "wares.webp"]) => {
-            Resp::image("image/webp", include_bytes!("../../../../../../examples/bazaar/assets/wares.webp"))
-        }
-        (false, ["assets", "admin.css"]) => Resp::css(ADMIN_CSS.into()),
         (false, ["signup"]) => Resp::html(200, pages::signup(None, &[])),
         (true, ["signup"]) => accounts::signup(r, ctx).await,
         (false, ["login"]) => Resp::html(200, pages::login(None, "")),

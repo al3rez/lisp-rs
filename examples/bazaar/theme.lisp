@@ -3,6 +3,14 @@
 ; Publishing a new version swaps it into the running server; carts, orders and
 ; sessions are untouched. Every merchant-supplied string is escaped here.
 
+; Standalone defaults. The host supplies content-addressed URLs on publication.
+(ns assets)
+(defonce hero "/assets/fieldwork.webp")
+(defonce wares "/assets/wares.webp")
+(defonce theme "theme.css")
+(defonce design "/admin/design.css")
+(ns user)
+
 (defmacro and (& xs)
   (if (= xs '()) true `(if ,(first xs) (and ,@(rest xs)) false)))
 (defmacro or (& xs)
@@ -84,13 +92,13 @@
           "<a class=cart-link aria-label='View cart' href=\"" b "/cart\">" bag "<span>Cart"
           (if (< 0 count) (str " <span class=badge>" count "</span>") "") "</span></a></nav></header>")))))
 
-(defn shell (store title body)
+(defn shell (store title priority body)
   (let ((edit (editing? store)))
-    (html "<!doctype html><html lang=en><meta charset=utf-8>"
+    (html "<!doctype html><html lang=en><head><meta charset=utf-8>"
           "<meta name=viewport content=\"width=device-width,initial-scale=1\">"
-          "<title>" (html/escape title) "</title>"
-          "<link rel=stylesheet href=\"" (if edit "/admin/design.css" (str (base store) "/theme.css"))
-          "?r=" (map/get store "release") "\">"
+          "<link rel=stylesheet href='" (if edit assets/design (str (base store) "/" assets/theme)) "'>"
+          (if priority (str "<link rel=preload as=image fetchpriority=high href='" priority "'>") "")
+          "<title>" (html/escape title) "</title></head>"
           "<body class=\"theme-" (esc store "theme") " accent-" (esc store "accent")
           (if (fieldwork? store) " studio" "") "\">"
           (if edit (str "<form method=post action=/admin/design>" edit) "")
@@ -112,11 +120,12 @@
     (str (base store) "/p/" (esc p "handle"))))
 
 (def photos '("speckled-mug" "bud-vase" "serving-bowl" "linen-napkins" "arch-planter" "tile-coasters"))
-(defn picture (store p)
+(defn picture (store p priority)
   (let ((handle (map/get p "handle")) (title (map/get p "title")))
     (cond
       (and (fieldwork? store) (includes photos handle))
-        (html "<div class='photo " handle "' role=img aria-label=\"" (html/escape title) "\"></div>")
+        (html "<img class='photo " handle "' src='" assets/wares "' decoding=async "
+              (if priority "fetchpriority=high" "loading=lazy") " alt='" (html/escape title) "'>")
       (map/get p "art") (art (map/get p "art") title)
       true "")))
 
@@ -133,7 +142,7 @@
   (fn (p)
     (html "<article class=listing>"
           "<a class=" (if rows "row" "card") " href=\"" (product-link store p) "\"" (if (editing? store) " target=_blank rel=noopener" "") ">"
-          "<div class=frame>" (picture store p)
+          "<div class=frame>" (picture store p false)
           (if featured "<div class=feature><h2>Featured</h2></div>" "") "</div>"
           "<div class=meta>" (html/render (product-heading (map/get p "title")))
           "<p class=price>" (if (map/get p "available") (price-label p) "Sold out") "</p>"
@@ -154,7 +163,7 @@
                (esc store "headline") "</textarea>")
           (esc store "headline"))
         "</h1><a class=primary href='#collection'>Shop collection " arrow "</a></div>"
-        (if (fieldwork? store) "<img class=scene src=/assets/fieldwork.webp width=1774 height=887 alt='Speckled mug, olive serving bowl and terracotta vase in sunlight'>" "")
+        (if (fieldwork? store) (str "<img class=scene src='" assets/hero "' fetchpriority=high width=1774 height=887 alt='Speckled mug, olive serving bowl and terracotta vase in sunlight'>") "")
         "</section>"))
 
 (defn pagination (store data)
@@ -189,6 +198,7 @@
 (defn home (store data)
   (let ((products (map/get data "products")) (picks (map/get data "featured")) (suffix (optional-text data "suffix")))
     (shell store (map/get store "name")
+      (if (and (fieldwork? store) (not (map/get data "filtered"))) assets/hero nil)
       (html (if (map/get data "filtered")
               (str "<div class=trail><a href=\"" (base store) "\">← All products</a></div>")
               (hero store))
@@ -222,8 +232,9 @@
 (defn product (store data)
   (let ((p (map/get data "product")))
     (shell store (str (map/get p "title") " · " (map/get store "name"))
+      (if (and (fieldwork? store) (includes photos (map/get p "handle"))) assets/wares nil)
       (html "<div class=trail><a href=\"" (base store) "#collection\">← All products</a></div>"
-            "<article class=product><div class=frame>" (picture store p) "</div>"
+            "<article class=product><div class=frame>" (picture store p true) "</div>"
             "<div class=info><h1>" (esc p "title") "</h1><p class=price>" (price-label p) "</p>"
             "<p class=desc>" (esc p "description") "</p>" (buy-form store p)
             (save-button store p "" true)
@@ -236,7 +247,7 @@
 
 (defn cart-line (store)
   (fn (l)
-    (html "<tr><td><div class=cart-item><div class=frame>" (picture store l) "</div>" (esc l "title") "</div></td>"
+    (html "<tr><td><div class=cart-item><div class=frame>" (picture store l false) "</div>" (esc l "title") "</div></td>"
           "<td>" (money (map/get l "price")) "</td>"
           "<td><input aria-label=Quantity name=q" (map/get l "variant") " type=number min=0 max=99 value="
           (map/get l "quantity") " inputmode=numeric></td>"
@@ -250,7 +261,7 @@
 
 (defn cart (store data)
   (let ((lines (map/get data "lines")) (b (base store)) (notice (map/get data "notice")))
-    (shell store (str "Cart · " (map/get store "name"))
+    (shell store (str "Cart · " (map/get store "name")) nil
       (html "<section class=cart><h1>Your cart</h1>"
             (if notice (str "<p class=notice role=status>" (html/escape notice) "</p>") "")
             (if (= lines '())
@@ -284,7 +295,7 @@
 
 (defn order (store data)
   (let ((o (map/get data "order")))
-    (shell store (str "Order #" (map/get o "number"))
+    (shell store (str "Order #" (map/get o "number")) nil
       (html (if (= (map/get o "status") "pending") "<meta http-equiv=refresh content=3>" "")
             "<section class=cart><h1>Order #" (map/get o "number") "</h1>" (order-status o)
             "<table><tbody>" (each order-line (map/get o "items")) "</tbody></table>"
@@ -297,7 +308,7 @@
             "<a href=\"" (base store) "\">Continue shopping</a></section>"))))
 
 (defn message (store heading text)
-  (shell store (map/get store "name")
+  (shell store (map/get store "name") nil
     (html "<section class=cart><h1>" heading "</h1><p>" text "</p></section>")))
 
 (defn render (view store data)
@@ -381,9 +392,9 @@ details[open] summary svg{transform:rotate(180deg)}
 .frame{display:block;overflow:hidden;background:var(--paper2);aspect-ratio:1;border-radius:8px}
 .art,.photo{display:block;width:100%;height:100%}
 .art .bg{fill:var(--paper2)}.art .a{fill:var(--accent)}.art .b{fill:var(--ink)}
-.photo{background-image:url(/assets/wares.webp);background-size:302% 201%}
-.speckled-mug{background-position:0 0}.bud-vase{background-position:50% 0}.serving-bowl{background-position:100% 0}
-.linen-napkins{background-position:0 100%}.arch-planter{background-position:50% 100%}.tile-coasters{background-position:100% 100%}
+.photo{position:absolute;top:0;left:0;width:302%;height:201%;max-width:none}
+.bud-vase,.arch-planter{left:-101%}.serving-bowl,.tile-coasters{left:-202%}
+.linen-napkins,.arch-planter,.tile-coasters{top:-101%}
 .feature,.listing .save{position:absolute;top:14px}
 .feature{left:14px;background:var(--paper);border-radius:4px;padding:6px 10px}
 .feature h2{font:600 12px/1.3 -apple-system,sans-serif}

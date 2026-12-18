@@ -689,3 +689,50 @@ At 06:23 Bangkok time on 2026-12-19 the deployed pair started a separate
 pending. Local logs are under `target/rt-lab/native-cart`. Require a final
 `pass` event in `long.log`, the pinned build and test launcher digests,
 and zero in `long.exit`. Earlier runs in other directories use other builds.
+
+## Standalone native web editor
+
+On 2026-12-19 the Linux x86-64 build of `9ff3fe7` and its verifier output
+both hashed to `64b23ea88a9dfb6a63193907fae371be8d2c9b2dac1e9d6a19c99efdb02fd3f8`.
+The Bazel engine suite passed from cache and all five external client tests
+passed. The native CLI passed the session, commerce, storage and FastCGI
+fixtures. The portable preview passed 60 compiled tests and the fixtures.
+The host passed 42 minimal, 101 debug and 101 release tests, formatting,
+Clippy, dependency audit and a 16,000-request HTTP soak with 800 publications.
+
+- [Direct socket test](lisp-rattle/web_test.py) covered fragmented records,
+  oversized paths, simultaneous edits, a stalled client, changed credentials
+  and sockets, failed staging, a 32-byte file limit, rollback, restart and
+  restore with a fresh key. One of 16 competing edits committed. The
+  extended fixture occupied all four responders. The owner probe completed
+  before their timeouts and the queued catalog request then succeeded.
+- [Load test](lisp-rattle/web_load.py) on the native Linux builder completed
+  4,000 requests with 400 writes and 40 publications across eight clients.
+  One short run measured 11,162 requests/s, p50 0.56 ms, p99 3.26 ms and
+  5,144 KiB peak resident memory for the server. The recovered version and
+  catalog matched. This measures local FastCGI traffic, excluding Caddy,
+  TLS and browser rendering. It is not a sustained capacity estimate.
+- [HTTPS and browser harness](scripts/verify-native-web.sh) at `333f25c`
+  ran the same binary and Caddy in offline Linux amd64 containers on macOS.
+  OpenSSL verified the disposable certificate and name. The test filled a
+  4 MiB image volume, observed failed probes and writes, freed space, saved,
+  published, killed the owner, reopened and rolled back. Chrome used an
+  isolated context accepting the temporary self-signed certificate and a
+  loopback relay into the container. Both hosts passed add, edit across
+  publication, stale and unconfirmed writes, failed refresh, delete, cancel
+  and narrow and wide layouts. Playwright simulated an unconfirmed response
+  after a successful commit. `python3 -B lisp-rattle/web_fault_test.py`
+  separately injected a post-rename failure in a disposable portable build.
+- The same candidate served a **disposable** Bazaar as its native renderer.
+  All eight release commerce tests and the worker discrepancy tests passed.
+  A 55.57-second synthetic run passed
+  1,619 requests, 49 mock orders, 49 worker kills and 25 host restarts.
+  Logs are under `target/rt-lab/native-web`.
+
+The private Tailscale Bazaar remains on `0c845e8` at Lisp release 6. Both
+storefronts returned 200. A Classic search advanced the running worker's
+search and render counters by one. The running container mounted the
+verified `cb6460b9…` executable and had networking disabled. The standalone
+editor has its own image format. No live database migration or cutover
+occurred during the editor tests. The [long run above](#native-merchant-carts)
+still applies only to the deployed pair.

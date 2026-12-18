@@ -1,6 +1,6 @@
 """Private FastCGI protocol tests against the real packaged merchant editor."""
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 import hashlib
 import json
 from pathlib import Path
@@ -145,6 +145,16 @@ def exercise(tmp):
             assert json.loads(request(root, path="/health"))["ok"]
             assert json.loads(request(root, "POST", "/edit", edit(product), key)) == product
             assert slow.recv(1) == b""
+        # Occupy every responder with an incomplete record. Owner commands
+        # must still complete before those connections hit their deadlines.
+        with ExitStack() as clients:
+            peers = [clients.enter_context(connect(root)) for _ in range(4)]
+            for peer in peers:
+                peer.sendall(b"\x01")
+            assert control(root, probe) == ["ready", 1]
+            assert not select.select(peers, [], [], 0)[0]
+            assert json.loads(request(root, path="/products")) == {"m": product}
+            assert all(peer.recv(1) == b"" for peer in peers)
         request(root, "POST", "/edit", edit(product), key, status=409)
         assert "茶 &amp; Mint" in request(root)
         assert control(root, ["control", "LISP/1 PUBLISH 1\n" + feature]) == ["reloaded", 2]
@@ -164,7 +174,8 @@ def exercise(tmp):
         assert control(root, probe) == ["ready", 2]
         metrics = subprocess.check_output([binary, "metrics", root / "owner.sock"], text=True, timeout=12)
         for metric in ("releases_total 1", "release_failures_total 1", "probe_failures_total 2",
-                       "http_unauthorized_total 2", "db_errors_total 2", "release_version 2"):
+                       "http_unauthorized_total 2", "http_transport_errors_total 5",
+                       "db_errors_total 2", "release_version 2"):
             assert "lisp_" + metric + "\n" in metrics, metric
         snap = control(root, ["control", "LISP/1 SNAPSHOT ready"])
         blob = (root / snap[1]).read_bytes()

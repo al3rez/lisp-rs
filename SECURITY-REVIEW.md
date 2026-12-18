@@ -192,3 +192,35 @@ a second upgrade, duplicate settlement and expiry. The legacy limitation
 and deployment procedure are in the [worker guide](lisp-rattle/README.md).
 The local review covers those findings only. External certification remains
 outstanding.
+
+## Standalone Rattle editor review 2026-12-19
+
+The private web mode trusts one operator, the owner directory, Caddy and
+the application source. A process with the same filesystem access can read
+the write key and issue owner commands. Keep this service on loopback. Use
+a separate operating-system user and resource limits for each trust domain.
+A process abort, a wedged filesystem or saturation of all responders can
+interrupt service. This single-owner mode has no automatic failover.
+
+A separate local AI reviewer inspected the initial web implementation,
+`d6753c6`, the corrections at `9ff3fe7` and the harness at `333f25c`.
+The reviewer found no remaining blocker for private evaluation. I ran the
+tests separately. This was a source review with no third-party certification.
+
+- Replacing a socket or write key previously left readiness green. Both
+  owner probe formats now check endpoint identities and the key digest.
+  Storage guard failures also count toward failed probes.
+- The earlier five-byte probe could fit when the next edit would fail.
+  Readiness now stages and syncs a copy of the current state. The wire
+  suite limits file sizes and the HTTPS test exhausts an isolated tmpfs.
+- A failed directory sync after rename may leave a committed edit. The
+  worker returns 503 and blocks the uncertain image until reopen. The
+  browser requires a successful refresh after an unconfirmed save. The
+  [fault test](lisp-rattle/web_fault_test.py) exercises this branch on
+  an isolated preview build, with no fault controls in the release binary.
+- The listener retries transient accept errors with bounded backoff.
+  Persistent errors terminate the service. A supervisor must detect this.
+  Monitor both the private probe and an end-to-end request through Caddy.
+
+The Rattle proof applies to the contracted budget operation. The gateway,
+storage protocol, application code and payment logic rely on tests and review.

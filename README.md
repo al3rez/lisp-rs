@@ -29,6 +29,10 @@ shared between independent processes, see [replica setup and failover tests](REP
 The SQLite storefront remains the default. [Release review](SECURITY-REVIEW.md)
 lists the checks and remaining deployment decisions.
 
+The [standalone Rattle web server](lisp-rattle/README.md#serve-the-editor-over-https)
+can run the single-catalog shop and browser editor behind Caddy on Linux.
+It keeps its own image on disk. Bazaar still uses the host and worker above.
+
 ## Run the storefront and editor
 
 On macOS or Linux use Rust 1.94+, a C compiler for bundled SQLite, and Python 3

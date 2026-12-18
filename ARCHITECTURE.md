@@ -82,6 +82,14 @@ pricing and refund totals run independently of those adapters. The standalone
 CLI can keep the image in memory or use [a local directory](lisp-rattle/README.md#durable-applications-and-the-owner-socket).
 The private owner socket serializes commands through the same application runner.
 
+In [web mode](lisp-rattle/README.md#serve-the-editor-over-https), Caddy
+terminates TLS and forwards allowed requests to a private FastCGI socket.
+Four I/O threads handle framing, admission and responses. A separate thread
+accepts trusted operator commands. Each thread can queue one job. The image
+owner serializes all five callers, rejects expired jobs before evaluation
+and acknowledges writes after commit. A slow reader occupies one responder.
+An expensive evaluation or blocked disk can still delay the whole image.
+
 In a durable image the state record selects a source bank by release parity
 and SHA-256. A publication stages the current source and up to 32 previous
 sources in the inactive bank, then syncs the bank and directory. A data edit

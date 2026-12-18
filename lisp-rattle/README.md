@@ -113,6 +113,71 @@ digests separately. This single-machine format (`LISP-IMAGE-2`) rejects
 the earlier experimental CRC format. Bazaar has its own SQLite backup and
 restore procedures. The formats are independent.
 
+### Serve the editor over HTTPS
+
+On Linux, use a native CLI built below and a trusted Caddy 2 process running
+as the same dedicated user. Use absolute paths for a loopback certificate
+and key valid for the host. In the repository root, with `STORE_CERT` and
+`STORE_KEY` already set, start a fresh private shop.
+
+```sh
+bin=lisp-rattle/bazel-bin/cli/lisp_rattle_cli
+export STORE_CERT STORE_KEY STORE_HOST=localhost STORE_PORT=8443
+work=$(mktemp -d)
+dir="$work/image"
+mkdir -m 700 "$dir"
+export STORE_SOCKET="$dir/web.sock"
+python3 examples/editor/pack.py > "$work/editor.lisp"
+"$bin" web "$work/editor.lisp" "$dir" &
+owner=$!
+while [ ! -S "$dir/owner.sock" ] || [ ! -S "$STORE_SOCKET" ]; do
+    kill -0 "$owner" || break
+    sleep 0.05
+done
+echo 'LISP/1 PROBE' | "$bin" send "$dir/owner.sock" &&
+caddy run --adapter caddyfile --config ops/Caddyfile.rattle
+```
+
+Open `https://localhost:8443/edit`. Supply the contents of the private
+`write.token` file in the key field. The browser sends this key on writes.
+Keep both Unix sockets and the key inside the private directory. Caddy and
+every process with access to the owner socket are fully trusted. The
+[loopback configuration](../ops/Caddyfile.rattle) exposes six GET paths
+and only POST to `/edit`. The [FastCGI transport](https://caddyserver.com/docs/caddyfile/directives/reverse_proxy#the-fastcgi-transport)
+connects to `web.sock`. Never proxy `owner.sock`.
+
+Restart with `"$bin" web - "$dir"`. The operator can publish the output of
+`python3 examples/editor/pack.py --feature` through the versioned owner
+protocol above. Rollback keeps the current catalog. A restored image receives
+a new write key. To rotate a key, stop the owner, remove the old key in
+trusted storage and restart. A changed or missing key blocks writes until
+the owner reopens the image.
+
+Use `LISP/1 PROBE` for readiness and `"$bin" metrics "$dir/owner.sock"`
+for counters. The probe checks the application, committed records, socket
+identities, credentials and capacity to stage the current state. A larger
+edit can still exhaust space. GET /health checks the running application.
+After an uncertain commit, reopen the image and read back state before
+retrying. An unconfirmed browser save disables further saves and deletes
+until the catalog refreshes successfully.
+
+The [responder](cli/src/fastcgi.rt) handles one request per connection.
+It accepts up to 64 KiB of parameters, a 4,096-byte URI and 128 KiB of
+body. Send JSON writes with a definite content length. Request and reply
+I/O each have a three-second deadline. Waiting jobs expire after three
+seconds. These limits cannot interrupt a stuck filesystem call.
+
+For a disposable test, use the digest recorded by the native builder.
+The wrapper runs Caddy and the Linux executable in network-disabled Docker
+containers. It needs the pinned Caddy and Debian Rust images. Add
+`--browser` with Playwright available to Node and optionally set
+`CHROME_PATH`. Run the load test directly on Linux from the repository root.
+
+```sh
+scripts/verify-native-web.sh "$bin" "$digest" --browser
+python3 -B lisp-rattle/web_load.py "$bin"
+```
+
 ### Commerce commands
 
 `catalog MERCHANT` accepts a JSON object containing a store, up to 200 products, optional query fields and saved product IDs on stdin. It applies the merchant program, ranks featured items, paginates and adds captions. Pipe its result to the theme renderer.

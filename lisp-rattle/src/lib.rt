@@ -17,6 +17,7 @@ pub mod pages;
 pub mod payments;
 mod pool;
 mod reader;
+pub mod release;
 mod source;
 #[cfg(test)]
 mod tests;

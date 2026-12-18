@@ -34,7 +34,7 @@ Set `socket` to the path printed in the first terminal. The server listens on lo
 
 ## Application and commerce
 
-`app FILE` reads one JSON array per line from stdin. Each response gives the HTTP status, MIME type and body string. A reload takes the complete new source text. Failed checks keep the previous code and state live. This runner holds data in memory until exit.
+`app FILE` reads one JSON array per line from stdin. Each response gives the HTTP status, MIME type and body string. A reload takes the complete new source text. Failed checks keep the previous code and state live. The session keeps the previous 32 source versions in memory. It accepts versioned owner commands such as `["control","LISP/1 ROLLBACK 2 1"]`. Reverting code creates a new version and leaves current data intact. Exiting loses the session.
 
 ```sh
 "$bin" app examples/shop.lisp <<'END'

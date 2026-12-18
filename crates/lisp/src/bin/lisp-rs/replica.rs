@@ -203,20 +203,20 @@ impl Replica {
 
     pub fn control(&mut self, batch: &str, metrics: &Metrics) -> Result<String> {
         self.refresh(metrics)?;
-        let (line, source) = batch.split_once('\n').unwrap_or((batch, ""));
+        use storage::Command::*;
         let rollback;
-        let (expected, source) = match line.split_ascii_whitespace().collect::<Vec<_>>().as_slice() {
-            ["LISP/1", "PROBE" | "STATUS"] => {
+        let (expected, source) = match storage::command(batch)? {
+            Probe | Status => {
                 return Ok(json!({"ready":true,"version":self.version(),"revision":self.rev}).to_string());
             }
-            ["LISP/1", "PUBLISH", v] => (v.parse()?, source),
-            ["LISP/1", "ROLLBACK", v, target] => {
-                rollback = self.store.get(&history(target.parse()?))?.1;
-                (v.parse()?, rollback.as_str())
+            Publish(expected, source) => (expected, source),
+            Rollback(expected, target) => {
+                rollback = self.store.get(&history(target))?.1;
+                (expected, rollback.as_str())
             }
-            _ => return Err("expected STATUS, PROBE, PUBLISH or ROLLBACK".into()),
+            Snapshot(_) => return Err("expected STATUS, PROBE, PUBLISH or ROLLBACK".into()),
         };
-        let version = storage::next_version(self.version(), expected).map_err(storage::local)?;
+        let version = storage::next_version(self.version(), expected)?;
         let state = self.loaded.image.lookup(STATE).ok_or("missing state")?;
         let image = app::build(source, version, Some(state), self.interrupt())?;
         let rev = self.store.commit(self.rev, version, &state.to_json()?, source, true)?.ok_or("stale snapshot")?;

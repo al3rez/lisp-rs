@@ -1,0 +1,34 @@
+//! LISP/1 owner commands. History lookup and publication belong to the
+//! storage adapter. A rollback creates a new release with historical source.
+pub enum Command<'a> {
+    Probe,
+    Status,
+    Snapshot(&'a str),
+    Publish(i64, &'a str),
+    Rollback(i64, i64),
+}
+
+pub fn parse(batch: &str) -> Result<Command<'_>, String> {
+    let (header, source) = batch.split_once('\n').unwrap_or((batch, ""));
+    let version = |text: &str| text.parse::<i64>().map_err(|e| e.to_string());
+    match header.split_ascii_whitespace().collect::<Vec<_>>().as_slice() {
+        ["LISP/1", "PROBE"] => Ok(Command::Probe),
+        ["LISP/1", "STATUS"] => Ok(Command::Status),
+        ["LISP/1", "SNAPSHOT", name] => Ok(Command::Snapshot(name)),
+        ["LISP/1", "PUBLISH", expected] => Ok(Command::Publish(version(expected)?, source)),
+        ["LISP/1", "ROLLBACK", expected, target] => Ok(Command::Rollback(version(expected)?, version(target)?)),
+        _ => Err("expected LISP/1 STATUS, PROBE, PUBLISH, ROLLBACK or SNAPSHOT".into()),
+    }
+}
+
+pub fn next_version(current: i64, expected: i64) -> Result<i64, String> {
+    fail_if!(expected != current, format!("stale release, current version is {current}"));
+    current.checked_add(1).ok_or_else(|| "release counter exhausted".into())
+}
+
+pub fn snapshot_name(name: &str) -> Result<String, &'static str> {
+    if name.is_empty() || name.len() > 64 || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+        return Err("invalid snapshot name");
+    }
+    Ok(format!("snapshot-{name}.sqlite3"))
+}

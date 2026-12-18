@@ -44,35 +44,10 @@ pub fn local(error: DbError) -> Box<dyn std::error::Error> {
     error
 }
 
-// A rollback publishes historical source as a new release, with the same
-// stale-version guard, build checks and transaction as a normal publication.
-pub enum Command<'a> {
-    Probe,
-    Status,
-    Snapshot(&'a str),
-    Publish(i64, std::borrow::Cow<'a, str>),
-}
+pub use lisp_rs::release::{Command, next_version, parse as command};
 
-pub fn command<'a>(db: &Connection, batch: &'a str) -> DbResult<Command<'a>> {
-    use Command::*;
-    let (command, source) = batch.split_once('\n').unwrap_or((batch, ""));
-    Ok(match command.split_ascii_whitespace().collect::<Vec<_>>().as_slice() {
-        ["LISP/1", "PROBE"] => Probe,
-        ["LISP/1", "STATUS"] => Status,
-        ["LISP/1", "SNAPSHOT", name] => Snapshot(name),
-        ["LISP/1", "PUBLISH", expected] => Publish(expected.parse()?, source.into()),
-        ["LISP/1", "ROLLBACK", expected, target] => {
-            let code: String =
-                db.query_row("SELECT source FROM releases WHERE version=?", [target.parse::<i64>()?], |r| r.get(0))?;
-            Publish(expected.parse()?, code.into())
-        }
-        _ => return Err("expected LISP/1 STATUS, PROBE, PUBLISH, ROLLBACK or SNAPSHOT".into()),
-    })
-}
-
-pub fn next_version(current: i64, expected: i64) -> DbResult<i64> {
-    fail_if!(expected != current, format!("stale release, current version is {current}"));
-    current.checked_add(1).ok_or_else(|| "release counter exhausted".into())
+pub fn historical_source(db: &Connection, version: i64) -> DbResult<String> {
+    Ok(db.query_row("SELECT source FROM releases WHERE version=?", [version], |row| row.get(0))?)
 }
 
 pub fn check_volume(dir: &Path) -> io::Result<()> {
@@ -207,10 +182,7 @@ fn checksum(path: &Path) -> Result<String> {
 }
 
 pub fn snapshot_path(dir: &Path, name: &str) -> std::result::Result<std::path::PathBuf, &'static str> {
-    if name.is_empty() || name.len() > 64 || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
-        return Err("invalid snapshot name");
-    }
-    Ok(dir.join(format!("snapshot-{name}.sqlite3")))
+    Ok(dir.join(lisp_rs::release::snapshot_name(name)?))
 }
 
 pub fn validate(file: &Path) -> Result<i64> {

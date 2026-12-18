@@ -22,6 +22,8 @@ pub mod merchant;
 mod pool;
 #[path = "../../../lisp-rattle/src/reader.rt"]
 mod reader;
+#[path = "../../../lisp-rattle/src/release.rt"]
+pub mod release;
 #[path = "../../../lisp-rattle/src/source.rt"]
 mod source;
 #[path = "../../../lisp-rattle/src/theme.rt"]

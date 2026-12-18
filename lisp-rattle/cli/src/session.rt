@@ -1,30 +1,65 @@
 //! Local, in-memory application runner. One JSON command per line. Candidate
 //! images replace the current image only after a successful check.
 use crate::{Fallible, SOURCE_LIMIT};
-use lisp_rattle::{Image, Interrupt, Value, app};
+use lisp_rattle::{Image, Interrupt, Value, app, release};
+use std::collections::VecDeque;
 use std::io::{self, BufRead, Read, Write};
 
 struct Session {
     source: String,
     version: i64,
+    history: VecDeque<(i64, String)>,
     image: Image,
 }
 
 impl Session {
+    fn publish(&mut self, expected: i64, source: &str) -> Fallible<String> {
+        let version = release::next_version(self.version, expected)?;
+        let state = self.image.lookup(app::STATE).ok_or("missing state")?;
+        let image = app::build(source, version, Some(state), self.image.interrupt())?;
+        if self.history.len() == 32 {
+            self.history.pop_front();
+        }
+        self.history.push_back((
+            self.version,
+            std::mem::replace(&mut self.source, source.into()),
+        ));
+        self.image = image;
+        self.version = version;
+        Ok(format!("[\"reloaded\",{version}]"))
+    }
+
+    fn control(&mut self, message: &str) -> Fallible<String> {
+        use release::Command::*;
+        match release::parse(message)? {
+            Probe | Status => Ok(format!("[\"ready\",{}]", self.version)),
+            Snapshot(_) => Err("snapshots require the persistent host".into()),
+            Publish(expected, source) => self.publish(expected, source),
+            Rollback(expected, target) => {
+                let source = if target == self.version {
+                    self.source.clone()
+                } else {
+                    self.history
+                        .iter()
+                        .find(|(v, _)| *v == target)
+                        .map(|(_, source)| source.clone())
+                        .ok_or("release unavailable")?
+                };
+                self.publish(expected, &source)
+            }
+        }
+    }
+
     fn run(&mut self, line: &str) -> Fallible<String> {
         let command = Value::from_json(line)?;
         let args = command.as_list().ok_or("expected a command array")?;
-        if let [op, source] = args
-            && op.as_str() == Some("reload")
-        {
-            let source = source.as_str().ok_or("expected source text")?;
-            let version = self.version.checked_add(1).ok_or("version exhausted")?;
-            let state = self.image.lookup(app::STATE).ok_or("missing state")?;
-            let image = app::build(source, version, Some(state), self.image.interrupt())?;
-            self.image = image;
-            self.source = source.into();
-            self.version = version;
-            return Ok(format!("[\"reloaded\",{version}]"));
+        if let [op, payload] = args {
+            let text = payload.as_str().ok_or("expected text")?;
+            return match op.as_str() {
+                Some("reload") => self.publish(self.version, text),
+                Some("control") => self.control(text),
+                _ => Err("expected reload or control".into()),
+            };
         }
         let [method, path, body] = args else {
             return Err("expected [method, path, body] or [reload, source]".into());
@@ -54,6 +89,7 @@ pub fn serve(source: String) -> Fallible<()> {
     let mut session = Session {
         source,
         version: 1,
+        history: VecDeque::new(),
         image,
     };
     let stdin = io::stdin();

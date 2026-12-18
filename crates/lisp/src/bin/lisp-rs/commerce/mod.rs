@@ -247,7 +247,7 @@ impl Core {
 
     fn control(&mut self, batch: &str) -> Result<String> {
         use storage::Command::*;
-        match storage::command(&self.db, batch)? {
+        match storage::command(batch)? {
             Probe => {
                 storage::check_volume(&self.dir)?;
                 db::check(&self.db)?;
@@ -268,7 +268,8 @@ impl Core {
                 })
                 .to_string())
             }
-            Publish(expected, code) => self.publish(expected, &code),
+            Publish(expected, code) => self.publish(expected, code),
+            Rollback(expected, target) => self.publish(expected, &storage::historical_source(&self.db, target)?),
             Snapshot(name) => self.snapshot(name),
         }
     }

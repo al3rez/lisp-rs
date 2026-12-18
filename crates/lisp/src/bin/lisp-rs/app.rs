@@ -153,7 +153,7 @@ impl App {
 
     fn execute_control(&mut self, batch: &str) -> Result<String> {
         use storage::Command::*;
-        match storage::command(&self.db, batch).map_err(storage::local)? {
+        match storage::command(batch)? {
             Probe => self.probe(),
             Status => {
                 let oldest = self.db.query_row("SELECT MIN(version) FROM releases", [], |r| r.get::<_, i64>(0))?;
@@ -163,7 +163,10 @@ impl App {
                 })
                 .to_string())
             }
-            Publish(expected, code) => self.publish(expected, &code),
+            Publish(expected, code) => self.publish(expected, code),
+            Rollback(expected, target) => {
+                self.publish(expected, &storage::historical_source(&self.db, target).map_err(storage::local)?)
+            }
             Snapshot(name) => self.snapshot(name),
         }
     }
@@ -175,7 +178,7 @@ impl App {
     }
 
     fn publish(&mut self, expected: i64, code: &str) -> Result<String> {
-        let version = storage::next_version(self.version, expected).map_err(storage::local)?;
+        let version = storage::next_version(self.version, expected)?;
         let candidate = build(code, version, self.image.lookup(STATE), self.interrupt())?;
         self.check_storage()?;
         storage::publish(&mut self.db, expected, version, code, None).map_err(storage::local)?;

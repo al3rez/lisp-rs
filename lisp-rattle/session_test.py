@@ -31,6 +31,12 @@ commands = [
     ["PUT", "/products", {"sku": "p1", "title": "Invalid", "cents": -1}],
     ["GET", "/", None],
     ["GET", "/products", None],
+    ["control", "LISP/1 ROLLBACK 1 1"],
+    ["control", "LISP/1 STATUS"],
+    ["control", "LISP/1 ROLLBACK 2 1"],
+    ["GET", "/", None],
+    ["control", "LISP/1 PUBLISH 3\n" + shop + feature],
+    ["GET", "/", None],
     ["DELETE", "/products", {"sku": "p1"}],
     ["GET", "/products", None],
 ]
@@ -45,7 +51,9 @@ assert rows[4:6] == [["error"], ["error"]]
 assert "check did not return true" in session.stderr and "replace persisted state" in session.stderr
 assert rows[6][0] == 422 and rows[7] == rows[3]
 assert json.loads(rows[8][2]) == {"p1": product}
-assert rows[9][0] == 200 and json.loads(rows[10][2]) == {}
+assert rows[9:12] == [["error"], ["ready", 2], ["reloaded", 3]]
+assert rows[12] == rows[1] and rows[13] == ["reloaded", 4] and rows[14] == rows[3]
+assert rows[15][0] == 200 and json.loads(rows[16][2]) == {}
 sample = {"store": {"name": "Pots & Pans", "slug": "pots"},
           "orders": [{"id": 1, "number": 42, "email": "<test>", "status": "paid", "total": 120050}]}
 page = subprocess.check_output([binary, "orders", "-"], text=True, input=json.dumps(sample))

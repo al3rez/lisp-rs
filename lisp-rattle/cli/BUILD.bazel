@@ -3,5 +3,6 @@ load("@rattle//bazel:rules.bzl", "rattle_binary")
 rattle_binary(
     name = "lisp_rattle_cli",
     o3 = True,
+    const_eval = True,
     deps = ["//:lisp_rattle", "@rattle//library/std"],
 )

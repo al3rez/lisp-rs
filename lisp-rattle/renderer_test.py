@@ -1,5 +1,7 @@
 """Test the real host/renderer protocol with an isolated store and no real payments."""
+from contextlib import closing
 import hashlib
+import sqlite3
 import http.client
 import json
 import os
@@ -100,3 +102,68 @@ with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
     finally:
         app.terminate()
         app.wait(timeout=12)
+
+# Exercise failures after the real worker computes a checkout but before the
+# host sees a complete response. Keep all test data in a disposable directory.
+with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
+    directory = Path(tmp)
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    origin = f"http://127.0.0.1:{port}"
+    (directory / "bazaar.json").write_text(json.dumps({"public_url": origin, "payments": "mock"}))
+    proxy = directory / "faults"
+    proxy.write_text(f"""#!{sys.executable}
+import json, subprocess, sys
+from pathlib import Path
+fault = Path(__file__).with_name("fault")
+with subprocess.Popen([{str(worker)!r}, "renderer"], stdin=subprocess.PIPE, stdout=subprocess.PIPE) as child:
+    for line in sys.stdin.buffer:
+        child.stdin.write(line)
+        child.stdin.flush()
+        reply = child.stdout.readline()
+        if b'"classic/change"' in line and fault.exists():
+            action = fault.read_text()
+            fault.unlink()
+            seq, result = json.loads(reply)
+            assert result[:2] == [303, "/classic/order/1002"]
+            if action == "truncate":
+                sys.stdout.buffer.write(reply[:12])
+                sys.stdout.buffer.flush()
+                child.stdin.close()
+                break
+            if action == "foreign":
+                result[2]["wish"]["camera"] = True
+            elif action == "stale":
+                seq -= 1
+            reply = json.dumps([seq, result], separators=(",", ":")).encode() + b"\\n"
+        sys.stdout.buffer.write(reply)
+        sys.stdout.buffer.flush()
+    child.stdin.close()
+""")
+    proxy.chmod(0o700)
+    app = subprocess.Popen([host, "bazaar", theme, directory, str(port)],
+                           env=dict(os.environ, LISP_RATTLE_RENDERER=str(proxy)),
+                           stdout=subprocess.PIPE, text=True)
+    try:
+        assert select.select([app.stdout], [], [], 15)[0] and app.stdout.readline().strip() == origin
+        _, cookie = request("/classic/add", body="id=hearts")
+        fault = directory / "fault"
+        for action in ("stale", "foreign"):
+            fault.write_text(action)
+            request("/classic/place", cookie, "revision=1", 500)
+            assert not fault.exists() and control("status")["renderer"]["pid"] is None
+            assert b"Hearts in Atlantis" in request("/classic/checkout", cookie)[0]
+        fault.write_text("truncate")
+        request("/classic/place", cookie, "revision=1")
+        assert not fault.exists() and control("status")["renderer"]["restarts"] == 3
+        request("/classic/place", cookie, "revision=1", 409)
+    finally:
+        app.terminate()
+        app.wait(timeout=12)
+    with closing(sqlite3.connect(directory / "bazaar.sqlite3")) as db:
+        [(body,)] = db.execute("SELECT data FROM classic_sessions")
+        session = json.loads(body)
+        assert session["rev"] == 2 and session["cart"] == {} and session["wish"] == {}
+        assert [order["number"] for order in session["orders"]] == [1002]
+    print("Stale and foreign results rejected, truncated reply retried with one durable order")

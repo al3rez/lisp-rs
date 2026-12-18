@@ -118,13 +118,15 @@ page data over a private socket pair, including the data needed to display
 orders. It receives no inherited environment or database credentials.
 
 Each release loads its catalog once. The host requires a matching
-`classic/1` capability, stylesheet and theme options before switching.
+`classic/2` capability, stylesheet and theme options before switching.
 Deploy the host and worker as a pair. Earlier workers fail the handshake.
 
 For Classic, the worker takes path segments, ordered fields and one visitor's
 current state. It computes the page or a proposed update, including bids,
-wishlists and mock orders. The host checks the response shape, local redirect
-and revision before committing once. A disconnect can retry a pure computation
+wishlists and mock orders. The host binds each response to a sequence
+number and checks proposed writes against the same pure transition compiled
+by rustc. Both the full next session and destination must match before a
+single commit. Malformed replies retire the worker. A disconnect can retry a pure computation
 with the original inputs. A failed restart fails the request. The host owns
 cookies, expiry, persistence, authentication and merchant payment processing.
 

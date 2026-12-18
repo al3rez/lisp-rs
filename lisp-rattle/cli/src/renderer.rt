@@ -40,7 +40,7 @@ fn load(input: &Value) -> Fallible<((Theme, Catalog), String)> {
         names(&theme.themes),
         names(&theme.accents),
         names(&theme.arts),
-        Value::string("classic/1"),
+        Value::string("classic/2"),
     ])
     .to_json()?;
     Ok(((theme, catalog), ready))
@@ -85,20 +85,23 @@ pub fn serve() -> Fallible<()> {
             live = Some(theme);
             return Ok(ready);
         };
-        let Some([entry, args]) = request.as_list() else {
+        let Some([id, command]) = request.as_list() else {
+            return Err("expected sequenced command".into());
+        };
+        let id = id.as_int().filter(|n| *n > 0).ok_or("invalid sequence")?;
+        let Some([entry, args]) = command.as_list() else {
             return Err("expected renderer request".into());
         };
         let name = entry.as_str().ok_or("expected entry point")?;
         let args = args.as_list().ok_or("expected arguments")?;
-        match (name, args.len()) {
-            ("probe", 0) => Ok("\"ready\"".into()),
+        let reply = match (name, args.len()) {
+            ("probe", 0) => "\"ready\"".to_owned(),
             ("classic/view", 3) | ("classic/change", 3) => {
-                classic(theme, catalog, name == "classic/change", args)
+                classic(theme, catalog, name == "classic/change", args)?
             }
-            ("user/render", 3) => {
-                Ok(Value::string(&theme.render(name, args)?).to_json()?)
-            }
-            _ => Err("unknown renderer request".into()),
-        }
+            ("user/render", 3) => Value::string(&theme.render(name, args)?).to_json()?,
+            _ => return Err("unknown renderer request".into()),
+        };
+        Ok(format!("[{id},{reply}]"))
     })
 }

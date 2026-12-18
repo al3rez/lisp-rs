@@ -255,6 +255,12 @@ backup, especially when the payment ledger is still a separate database.
 python3 scripts/check-bazaar-upgrade.py "$instance" --binary target/release/lisp-rs --previous "$old_binary"
 ```
 
+For process rendering, add `--renderer "$launcher"` and
+`--previous-renderer "$old_launcher"` to pair each host with its compatible
+worker. Only the candidate inherits `LISP_RATTLE_RENDERER`. The previous
+host defaults to embedded mode. The rehearsal verifies launcher hashes and
+checks a synthetic Classic visitor on both copies when the schema supports it.
+
 This starts loopback servers on disposable copies, compares the original
 columns and payment records, checks a new snapshot and restarts the candidate.
 The previous host only opens its original schema. Keep the original binary

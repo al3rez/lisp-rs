@@ -170,11 +170,16 @@ requests = [setup[:-1], setup[:-1] + ["bad catalog"], setup, ["probe", []], rend
             ["classic/change", [["place"], [["revision", "0"]], basket]],
             ["classic/change", [["add"], [["id"]], guest]],
             ["classic/view", [["missing"], [], guest]], view]
+requests[3:] = [[i, cmd] for i, cmd in enumerate(requests[3:], 1)]
 result = subprocess.run([binary, "renderer"], input="".join(json.dumps(c) + "\n" for c in requests),
                         capture_output=True, text=True, timeout=30, check=True)
 rows = [json.loads(line) for line in result.stdout.splitlines()]
 assert len(rows) == len(requests) and rows[:2] == [["error"]] * 2, result.stderr
-assert rows[2][0] == 9 and len(rows[2][1]) > 100 and rows[2][-1] == "classic/1" and rows[3] == "ready"
+for i in range(3, len(rows)):
+    if rows[i] != ["error"]:
+        assert rows[i][0] == requests[i][0]
+        rows[i] = rows[i][1]
+assert rows[2][0] == 9 and len(rows[2][1]) > 100 and rows[2][-1] == "classic/2" and rows[3] == "ready"
 assert rows[4] == home.rstrip("\n") and rows[5] == [200, "search keeps its release"], result.stderr
 assert rows[6:8] == [["error"], ["error"]] and rows[8] == rows[4]
 assert rows[9] == rows[10] == [303, "/classic/cart", basket]

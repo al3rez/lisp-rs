@@ -48,8 +48,8 @@ impl Worker {
             let n = self.io.read(&mut buf)?;
             fail_if!(n == 0 || response.len() + n > MAX, "renderer closed or sent an oversized response");
             response.extend_from_slice(&buf[..n]);
-            if buf[..n].contains(&b'\n') {
-                fail_if!(buf[n - 1] != b'\n', "unexpected bytes after renderer response");
+            if let Some(end) = buf[..n].iter().position(|b| *b == b'\n') {
+                fail_if!(end != n - 1, "unexpected bytes after renderer response");
                 return Ok(String::from_utf8(response)?);
             }
         }
@@ -61,6 +61,7 @@ pub(super) struct Renderer {
     release: String,
     expected: Json,
     worker: Option<Worker>,
+    sequence: i64,
     rendered: u64,
     classic_views: u64,
     classic_changes: u64,
@@ -113,6 +114,7 @@ impl Renderer {
             release,
             expected,
             worker: None,
+            sequence: 0,
             rendered: 0,
             classic_views: 0,
             classic_changes: 0,
@@ -139,33 +141,49 @@ impl Renderer {
         Ok(())
     }
 
-    fn call(&mut self, payload: &str) -> Result<String> {
-        // Worker calls compute pure results. Only the host commits changes
-        // once, after a valid response, even when the connection is retried.
-        if let Some(worker) = self.worker.as_mut() {
-            if let Ok(response) = worker.exchange(payload) {
-                return Ok(response);
+    fn call<T>(&mut self, payload: &str, decode: impl FnOnce(&str) -> Result<T>) -> Result<T> {
+        self.sequence = self.sequence.checked_add(1).ok_or("renderer sequence exhausted")?;
+        let prefix = format!("[{},", self.sequence);
+        let request = format!("{prefix}{payload}]");
+        fail_if!(request.len() >= MAX, "renderer request too large");
+        // Retry a broken transport once with identical inputs. On a wrong
+        // sequence or invalid result, discard the worker and fail this request.
+        let mut worker = self.worker.take();
+        let response = match worker.as_mut().map(|w| w.exchange(&request)) {
+            Some(Ok(response)) => response,
+            _ => {
+                drop(worker);
+                fail_if!(checksum(&self.path)? != self.digest, "renderer executable changed during a release");
+                self.start()?;
+                self.restarts = self.restarts.saturating_add(1);
+                worker = self.worker.take();
+                worker.as_mut().ok_or("renderer did not start")?.exchange(&request)?
             }
-            self.worker = None;
-        }
-        fail_if!(checksum(&self.path)? != self.digest, "renderer executable changed during a release");
-        self.start()?;
-        self.restarts = self.restarts.saturating_add(1);
-        let mut worker = self.worker.take().ok_or("renderer did not start")?;
-        let response = worker.exchange(payload)?;
-        self.worker = Some(worker);
-        Ok(response)
+        };
+        let body = response
+            .trim_end()
+            .strip_prefix(&prefix)
+            .and_then(|s| s.strip_suffix(']'))
+            .ok_or("renderer response sequence mismatch")?;
+        let result = decode(body)?;
+        self.worker = worker;
+        Ok(result)
     }
 
     pub fn probe(&mut self) -> Result<()> {
-        fail_if!(self.call(r#"["probe",[]]"#)?.trim() != r#""ready""#, "renderer not ready");
-        Ok(())
+        self.call(r#"["probe",[]]"#, |body| {
+            fail_if!(body != r#""ready""#, "renderer not ready");
+            Ok(())
+        })
     }
 
     pub fn render(&mut self, name: &str, args: &[Value]) -> Result<String> {
         let request = Value::list(vec![Value::string(name), Value::list(args.to_vec())]).to_json()?;
-        let html: String = serde_json::from_str(&self.call(&request)?)?;
-        fail_if!(html.len() > 2 * 1024 * 1024, "rendered page too large");
+        let html = self.call(&request, |body| {
+            let html: String = serde_json::from_str(body)?;
+            fail_if!(html.len() > 2 * 1024 * 1024, "rendered page too large");
+            Ok(html)
+        })?;
         self.rendered = self.rendered.saturating_add(1);
         Ok(html)
     }
@@ -184,8 +202,8 @@ impl Renderer {
             serde_json::to_string(fields)?,
             state.to_json()?
         );
-        let reply = Value::from_json(&self.call(&request)?)?;
-        let result = classic::decode(&reply, change, state)?;
+        let result =
+            self.call(&request, |body| classic::decode(&Value::from_json(body)?, change, parts, fields, state))?;
         match &result {
             classic::Outcome::Page(_) => {
                 self.rendered = self.rendered.saturating_add(1);

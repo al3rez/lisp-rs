@@ -11,6 +11,7 @@ import http.client
 import json
 import os
 from pathlib import Path
+import secrets
 import shutil
 import socket
 import sqlite3
@@ -78,24 +79,45 @@ def control(binary, work, action, *args):
     return json.loads(subprocess.check_output([binary, action, work, *args], timeout=20))
 
 
-def pages(port):
-    for path, marker in [("/healthz", "ok"), ("/classic", "April 7, 2000"),
+def seed_visitor(work):
+    token = secrets.token_hex(32)
+    state = dict(rev=1, signed=False, cart={"hearts": 1}, wish={}, orders=[], ratings={}, bids={})
+    with closing(sqlite3.connect(work / "bazaar.sqlite3")) as db, db:
+        if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='classic_sessions'").fetchone():
+            return None
+        db.execute("INSERT INTO classic_sessions(token,data,expires) VALUES(?,?,?)",
+                   (hashlib.sha256(token.encode()).hexdigest(), json.dumps(state), int(time.time()) + 3600))
+    settings = json.loads((work / "bazaar.json").read_text())
+    prefix = "__Host-" if settings["public_url"].startswith("https://") else ""
+    return f"{prefix}bz_classic={token}"
+
+
+def pages(port, visitor):
+    cases = [("/healthz", "ok"), ("/classic", "April 7, 2000"),
                          ("/classic/search?dept=Electronics", "dept=Electronics' aria-current='page'"),
-                         ("/", "<html")]:
+                         ("/", "<html")]
+    if visitor:
+        cases.append(("/classic/cart", "Hearts in Atlantis"))
+    for path, marker in cases:
         with closing(http.client.HTTPConnection("127.0.0.1", port, timeout=6)) as conn:
-            conn.request("GET", path)
+            conn.request("GET", path, headers={"Cookie": visitor} if visitor else {})
             response = conn.getresponse()
             body = response.read().decode()
             require(response.status == 200 and marker in body, f"invalid {path}")
 
 
 @contextmanager
-def running(binary, work):
+def running(binary, work, renderer, visitor):
+    env = dict(os.environ)
+    env.pop("LISP_RATTLE_RENDERER", None)
+    if renderer:
+        env["LISP_RATTLE_RENDERER"] = str(renderer.resolve(strict=True))
+        checksum = hashlib.sha256(renderer.read_bytes()).hexdigest()
     with socket.socket() as listener:
         listener.bind(("127.0.0.1", 0))
         port = listener.getsockname()[1]
     proc = subprocess.Popen([binary, "bazaar", "-", work, str(port)], stdin=subprocess.DEVNULL,
-                            stdout=subprocess.DEVNULL)
+                            stdout=subprocess.DEVNULL, env=env)
     try:
         deadline = time.monotonic() + 12
         while proc.poll() is None and time.monotonic() < deadline:
@@ -107,35 +129,43 @@ def running(binary, work):
         else:
             raise RuntimeError(f"candidate did not start, exit {proc.poll()}")
         require(control(binary, work, "probe")["ready"], "store is not ready")
-        pages(port)
-        yield control(binary, work, "status")
+        pages(port, visitor)
+        status = control(binary, work, "status")
+        worker = status.get("renderer", {})
+        if renderer:
+            require(worker.get("mode") == "process" and worker.get("sha256") == checksum
+                    and worker.get("renders", 0) > 0, "wrong or unused renderer")
+        else:
+            require(worker.get("mode", "embedded") == "embedded", "unexpected renderer")
+        yield status
     finally:
         if proc.poll() is None:
             proc.terminate()
         proc.wait(timeout=10)
 
 
-def rehearse(source, binary, previous):
+def rehearse(source, binary, previous, renderer, previous_renderer):
     os.umask(0o077)
     with tempfile.TemporaryDirectory(prefix="bz-check-", dir="/tmp") as tmp:
         baseline = Path(tmp) / "before"
         candidate = Path(tmp) / "next"
         copy_store(source, baseline)
+        visitor = seed_visitor(baseline)
         copy_store(baseline, candidate)
-        with running(binary, candidate) as status:
+        with running(binary, candidate, renderer, visitor) as status:
             require(status.get("engine_source") == "lisp-rattle", "unexpected engine")
             receipt = control(binary, candidate, "snapshot", "migration")
             snapshot = candidate / "snapshot-migration.sqlite3"
             require(hashlib.sha256(snapshot.read_bytes()).hexdigest() == receipt["sha256"], "snapshot hash mismatch")
         compare(baseline, candidate)
-        with running(binary, candidate) as reopened:
+        with running(binary, candidate, renderer, visitor) as reopened:
             for observed in (status, reopened):
                 for field in ("pid", "renders", "restarts", "classic_views", "classic_changes"):
                     observed.get("renderer", {}).pop(field, None)
             require(status == reopened, "candidate status changed after restart")
         compare(baseline, candidate)
         if previous:
-            with running(previous, baseline) as prior:
+            with running(previous, baseline, previous_renderer, visitor) as prior:
                 for key in ["stores", "products", "version", "paid_orders", "pending_orders"]:
                     require(status[key] == prior[key], f"rollback mismatch for {key}")
             print("Previous host reopened the pre-upgrade copy")
@@ -148,5 +178,9 @@ if __name__ == "__main__":
     parser.add_argument("source", type=Path)
     parser.add_argument("--binary", type=Path, default=Path("target/release/lisp-rs"))
     parser.add_argument("--previous", type=Path)
+    parser.add_argument("--renderer", type=Path, default=os.getenv("LISP_RATTLE_RENDERER"))
+    parser.add_argument("--previous-renderer", type=Path)
     args = parser.parse_args()
-    rehearse(args.source.resolve(), args.binary.resolve(), args.previous)
+    if args.previous_renderer and not args.previous:
+        parser.error("--previous-renderer requires --previous")
+    rehearse(args.source.resolve(), args.binary.resolve(), args.previous, args.renderer, args.previous_renderer)

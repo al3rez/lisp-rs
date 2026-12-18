@@ -60,18 +60,15 @@ pub(super) enum Outcome {
     Problem(Resp),
 }
 
-fn revision(state: &Value) -> Result<i64> {
-    Ok(state
-        .as_object()
-        .and_then(|s| s.get("rev"))
-        .and_then(Value::as_int)
-        .filter(|n| *n >= 0)
-        .ok_or("missing visitor revision")?)
-}
-
-// A worker cannot choose an external redirect, replace a session with an
-// error frame, or rewind a visitor's revision. Empty checkout is a no-op.
-pub(super) fn decode(reply: &Value, change: bool, state: &Value) -> Result<Outcome> {
+// Check the entire proposed write against the shared pure transition.
+// A valid revision alone cannot distinguish two visitors or two actions.
+pub(super) fn decode(
+    reply: &Value,
+    change: bool,
+    parts: &[&str],
+    fields: &[(String, String)],
+    state: &Value,
+) -> Result<Outcome> {
     let [code, body, rest @ ..] = reply.as_list().ok_or("expected classic response")? else {
         return Err("short classic response".into());
     };
@@ -80,20 +77,9 @@ pub(super) fn decode(reply: &Value, change: bool, state: &Value) -> Result<Outco
         (false, Some(200), []) if text.len() <= 2 * 1024 * 1024 => Ok(Outcome::Page(text.into())),
         (_, Some(status @ (400 | 404 | 409 | 500)), []) => Ok(Outcome::Problem(problem((status as u16, text)))),
         (true, Some(303), [next]) => {
-            let local = text == "/classic"
-                || text
-                    .strip_prefix("/classic/")
-                    .is_some_and(|path| path.split('/').all(|part| super::slug_ok(part, 60)));
-            fail_if!(!local, "invalid classic redirect");
-            let data = next.as_object().ok_or("missing classic session")?;
-            let valid = ["cart", "bids", "ratings", "wish"]
-                .iter()
-                .all(|key| data.get(*key).and_then(Value::as_object).is_some())
-                && data.get("signed").and_then(Value::as_bool).is_some()
-                && data.get("orders").and_then(Value::as_list).is_some_and(|orders| orders.len() <= 10);
-            let unchanged = text == "/classic/cart" && next == state;
+            let expected = CATALOG.with(|catalog| catalog.change(parts, fields, state));
             fail_if!(
-                !valid || (!unchanged && revision(state)?.checked_add(1) != Some(revision(next)?)),
+                !matches!(expected, Ok((dest, value)) if dest == text && &value == next),
                 "invalid classic update"
             );
             Ok(Outcome::Update(text.into(), next.clone()))
@@ -199,6 +185,10 @@ fn reject_malformed_updates_before_persistence() {
     let (_, next) = CATALOG.with(|c| c.change(&["enter"], &[], &guest)).unwrap();
     let update = |target: &str, state: &Value| Value::list(vec![Value::int(303), Value::string(target), state.clone()]);
     let valid = update("/classic/account", &next);
+    let decode = |reply: &Value, change, state: &Value| decode(reply, change, &["enter"], &[], state);
+    let (_, other) = CATALOG.with(|c| c.change(&["leave"], &[], &guest)).unwrap();
+    assert!(decode(&update("/classic/account", &other), true, &guest).is_err());
+    assert!(decode(&update("/classic/cart", &guest), true, &guest).is_err());
     assert!(matches!(decode(&valid, true, &guest), Ok(Outcome::Update(..))));
     assert!(decode(&valid, false, &guest).is_err());
     assert!(decode(&valid, true, &next).is_err());

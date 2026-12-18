@@ -92,8 +92,9 @@ fn searches(
     guest: &Value,
     rows: &[Value],
 ) -> Fallible<String> {
-    let mut pages = Vec::with_capacity(rows.len());
-    let mut size = 0;
+    // Leave room for the outer sequence and newline.
+    const LIMIT: usize = 4 * 1024 * 1024 - 32;
+    let mut pages = String::from("[");
     for row in rows {
         let [slot, query, dept, stored] = row.as_list().ok_or("expected search")? else {
             return Err("invalid search input".into());
@@ -127,21 +128,27 @@ fn searches(
             },
             Err((code, message)) => (code, message.to_owned()),
         };
-        size += body.len();
-        if rows.len() > 1 && size > 3 * 1024 * 1024 {
-            return Ok("null".into());
-        }
-        pages.push(Value::list(vec![
+        // JSON escaping can expand a valid page beyond the entire frame.
+        let encoded = Value::list(vec![
             Value::int(slot),
             Value::int(i64::from(code)),
             Value::string(&body),
-        ]));
+        ])
+        .to_json();
+        let row = match encoded {
+            Ok(text) if text.len() + 2 <= LIMIT => text,
+            _ => format!(r#"[{slot},500,"Search result too large"]"#),
+        };
+        if pages.len() > 1 {
+            pages.push(',');
+        }
+        if pages.len() + row.len() + 1 > LIMIT {
+            return Ok("null".into());
+        }
+        pages.push_str(&row);
     }
-    match Value::list(pages).to_json() {
-        Ok(text) if text.len() < 4 * 1024 * 1024 - 32 => Ok(text),
-        _ if rows.len() > 1 => Ok("null".into()),
-        _ => Err("search result too large".into()),
-    }
+    pages.push(']');
+    Ok(pages)
 }
 
 // Store IDs alone cannot identify a design after publish or restore.

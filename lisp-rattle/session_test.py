@@ -197,6 +197,20 @@ assert [r[:2] for r in rows[17]] == [[3, 200], [4, 400], [5, 500], [6, 200]]
 assert rows[17][0][1:] == rows[17][3][1:] == rows[5]
 assert rows[18:21] == [["error"]] * 3 and rows[21] == [[i, *rows[5]] for i in range(8)]
 assert rows[22] == [[0, *rows[5]], [1, 500, "Unable to render search"], [2, *rows[5]]]
+# A legal page can exceed the wire budget only after JSON escaping.
+wide = setup.copy()
+wide[2] = ('(ns classic) (defn render (view data) (if (= (map/get data "q") "wide") '
+           '(str pad pad pad pad pad pad pad pad) (if (= (map/get data "q") "long") (str pad pad) "small")))')
+wide[3] = {"classic/pad": "\x01" * 100_000}
+group = [[2, "a", "", None], [3, "wide", "", None], [4, "b", "", None]]
+overflow = [[i, "long", "", None] for i in range(4)]
+messages = [wide, [1, ["classic/search", group]], [2, ["classic/search", overflow]]]
+result = subprocess.run([binary, "renderer"], input="".join(json.dumps(c) + "\n" for c in messages),
+                        capture_output=True, text=True, timeout=30, check=True)
+assert json.loads(result.stdout.splitlines()[1]) == [
+    1, [[2, 200, "small"], [3, 500, "Search result too large"], [4, 200, "small"]]
+], result.stderr
+assert json.loads(result.stdout.splitlines()[2]) == [2, None]
 print("Renderer handshake, restricted entry points, output parity and replayable Classic transitions passed")
 
 summer = Path("examples/bazaar/summer.lisp").read_text()

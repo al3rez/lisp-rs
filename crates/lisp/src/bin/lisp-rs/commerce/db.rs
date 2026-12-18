@@ -451,14 +451,7 @@ read!(cart_count(db, token: &str, store: i64) -> i64,
 
 // ---------------------------------------------------------------- orders
 
-pub struct Pending {
-    pub expires: i64,
-    pub order: i64,
-    pub number: i64,
-    pub token: String,
-    pub lines: Vec<Line>,
-    pub shipping: i64,
-}
+use super::checkout::Pending;
 
 /// Reserve stock and create a pending order atomically. Returns a customer
 /// facing message when the cart cannot be bought as it stands.

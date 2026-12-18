@@ -134,29 +134,6 @@ pub fn sign(secret: &str, body: &[u8], t: i64) -> String {
     format!("t={t},v1={}", hex::encode(digest))
 }
 
-/// Shipping address and email from a completed Checkout Session, whichever
-/// API version shape the account uses.
-pub fn customer(session: &Json) -> (String, String) {
-    let email = session["customer_details"]["email"].as_str().unwrap_or("").to_owned();
-    let shipping = if session["collected_information"]["shipping_details"].is_object() {
-        &session["collected_information"]["shipping_details"]
-    } else {
-        &session["shipping_details"]
-    };
-    let a = &shipping["address"];
-    let parts = [
-        shipping["name"].as_str(),
-        a["line1"].as_str(),
-        a["line2"].as_str(),
-        a["city"].as_str(),
-        a["state"].as_str(),
-        a["postal_code"].as_str(),
-        a["country"].as_str(),
-    ];
-    let ship_to = parts.into_iter().flatten().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(", ");
-    (email, ship_to.chars().take(400).collect())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

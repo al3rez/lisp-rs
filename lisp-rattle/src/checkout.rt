@@ -1,0 +1,373 @@
+//! Shared order form, mock processor and hosted test checkout.
+//! The host supplies the clock and opaque identifiers, authenticates the
+//! request and serializes transitions with the durable session write.
+use super::{
+    forms::clean,
+    page_data::{Json, array, asset_url, child, is_object, list, number, object, optional, put, signed, string, text},
+    pages::{e, field, money},
+    payments::Line,
+};
+
+pub struct Pending {
+    pub expires: i64,
+    pub order: i64,
+    pub number: i64,
+    pub token: String,
+    pub lines: Vec<Line>,
+    pub shipping: i64,
+}
+
+impl Pending {
+    pub fn fields(&self, public: &str, slug: &str, name: &str) -> Vec<(String, String)> {
+        let token = &self.token;
+        let mut form = Vec::new();
+        let mut set = |key: &str, value: &str| form.push((key.to_owned(), value.to_owned()));
+        set("mode", "payment");
+        set("success_url", &format!("{public}/s/{slug}/order/{token}?session_id={{CHECKOUT_SESSION_ID}}"));
+        set("cancel_url", &format!("{public}/s/{slug}/cancelled/{token}"));
+        set("client_reference_id", &self.order.to_string());
+        set("metadata[order]", token);
+        set("metadata[store]", slug);
+        set("expires_at", &self.expires.to_string());
+        set("payment_intent_data[description]", &format!("{name} order #{}", self.number));
+        let rate = "shipping_options[0][shipping_rate_data]";
+        let label = if self.shipping == 0 { "Free shipping" } else { "Standard shipping" };
+        set(&format!("{rate}[type]"), "fixed_amount");
+        set(&format!("{rate}[fixed_amount][amount]"), &self.shipping.to_string());
+        set(&format!("{rate}[fixed_amount][currency]"), "usd");
+        set(&format!("{rate}[display_name]"), label);
+        for country in ["US", "CA", "GB", "AU", "NZ", "IE", "DE", "FR", "NL", "SE"] {
+            set("shipping_address_collection[allowed_countries][]", country);
+        }
+        for (i, line) in self.lines.iter().enumerate() {
+            let p = format!("line_items[{i}]");
+            set(&format!("{p}[quantity]"), &line.quantity.to_string());
+            set(&format!("{p}[price_data][currency]"), "usd");
+            set(&format!("{p}[price_data][unit_amount]"), &line.price.to_string());
+            set(&format!("{p}[price_data][product_data][name]"), &line.title);
+        }
+        form
+    }
+}
+
+const INVALID: &str = "Invalid line item";
+const TOO_LARGE: &str = "Invalid checkout total";
+
+pub fn create(form: &[(String, String)], id: &str, prefix: &str, now: i64) -> Result<Json, &'static str> {
+    let get = |key: &str| field(form, key);
+    let mut items = Vec::new();
+    let mut subtotal = 0i64;
+    // Reject incomplete or repeated lines instead of silently dropping a
+    // later item when the first missing quantity ends a run.
+    let mut consumed = 0usize;
+    for i in 0..100 {
+        let p = format!("line_items[{i}]");
+        let quantity = get(&format!("{p}[quantity]"));
+        if quantity.is_empty() {
+            break;
+        }
+        let quantity = quantity.parse::<i64>().map_err(|_| INVALID)?;
+        let unit = get(&format!("{p}[price_data][unit_amount]")).parse::<i64>().map_err(|_| INVALID)?;
+        let name = get(&format!("{p}[price_data][product_data][name]"));
+        if quantity <= 0 || unit < 0 || name.is_empty() || get(&format!("{p}[price_data][currency]")) != "usd" {
+            return Err(INVALID);
+        }
+        subtotal = subtotal.checked_add(unit.checked_mul(quantity).ok_or(TOO_LARGE)?).ok_or(TOO_LARGE)?;
+        items.push(object([("name", string(name)), ("quantity", signed(quantity)), ("unit_amount", signed(unit))]));
+        consumed += 4;
+    }
+    if form.iter().filter(|(k, _)| k.starts_with("line_items[")).count() != consumed {
+        return Err(INVALID);
+    }
+    if items.is_empty() || get("mode") != "payment" {
+        return Err("A payment session needs line items");
+    }
+    let shipping = match get("shipping_options[0][shipping_rate_data][fixed_amount][amount]") {
+        "" => 0,
+        value => value.parse::<i64>().map_err(|_| TOO_LARGE)?,
+    };
+    let total = subtotal.checked_add(shipping).ok_or(TOO_LARGE)?;
+    if shipping < 0 || total > 99_999_999 {
+        return Err(TOO_LARGE);
+    }
+    let expires = match get("expires_at") {
+        "" => now.checked_add(1800).ok_or("Invalid expiry")?,
+        value => value.parse::<i64>().map_err(|_| "Invalid expiry")?,
+    };
+    let countries = form
+        .iter()
+        .filter(|(k, _)| k == "shipping_address_collection[allowed_countries][]")
+        .map(|(_, value)| string(value))
+        .collect();
+    Ok(object([
+        ("id", string(id)),
+        ("object", string("checkout.session")),
+        ("mode", string("payment")),
+        ("status", string("open")),
+        ("payment_status", string("unpaid")),
+        ("amount_subtotal", signed(subtotal)),
+        ("amount_total", signed(total)),
+        ("currency", string("usd")),
+        ("url", string(&format!("{prefix}{id}"))),
+        ("success_url", string(get("success_url"))),
+        ("cancel_url", string(get("cancel_url"))),
+        ("expires_at", signed(expires)),
+        ("client_reference_id", string(get("client_reference_id"))),
+        ("metadata", object([("order", string(get("metadata[order]"))), ("store", string(get("metadata[store]")))])),
+        ("description", string(get("payment_intent_data[description]"))),
+        (
+            "shipping_cost",
+            object([
+                ("amount_total", signed(shipping)),
+                ("display_name", string(get("shipping_options[0][shipping_rate_data][display_name]"))),
+            ]),
+        ),
+        ("allowed_countries", list(countries)),
+        ("line_items_preview", list(items)),
+        ("payment_intent", optional(None)),
+        ("customer_details", optional(None)),
+    ]))
+}
+
+pub enum Change<'a> {
+    Read,
+    Expire,
+    Pay(&'a Json),
+}
+
+pub fn transition(session: &mut Json, change: Change<'_>, now: i64) -> Option<(&'static str, bool)> {
+    if text(session, "status") != Some("open") {
+        return None;
+    }
+    let expired = now >= number(session, "expires_at").unwrap_or(0);
+    match change {
+        Change::Read if !expired => None,
+        Change::Pay(paid) if !expired => {
+            if text(paid, "id") != text(session, "id") || text(paid, "status") != Some("complete") {
+                return None;
+            }
+            *session = paid.clone();
+            Some(("checkout.session.completed", true))
+        }
+        _ => {
+            put(session, "status", string("expired"));
+            Some(("checkout.session.expired", matches!(change, Change::Expire) && !expired))
+        }
+    }
+}
+
+pub fn payment(s: &Json, f: &[(String, String)], intent: &str) -> Result<Json, &'static str> {
+    if text(s, "status") != Some("open") {
+        return Err("This checkout is no longer open.");
+    }
+    let text = |k: &str, max: usize| clean(field(f, k), max, false).filter(|v| !v.is_empty());
+    let card: String = field(f, "card").chars().filter(|c| !c.is_whitespace() && *c != '-').collect();
+    let country = field(f, "country");
+    let countries: Vec<&str> =
+        array(s, "allowed_countries").map(|a| a.iter().filter_map(|c| c.as_str()).collect()).unwrap_or_default();
+    let email = field(f, "email").trim().to_lowercase();
+    if email.chars().any(char::is_control)
+        || email.len() > 254
+        || !email.split_once('@').is_some_and(|(a, b)| !a.is_empty() && b.contains('.'))
+    {
+        return Err("Enter a valid email address.");
+    }
+    let (Some(name), Some(line1), Some(city), Some(postal)) =
+        (text("name", 80), text("line1", 120), text("city", 60), text("postal", 16))
+    else {
+        return Err("Fill in your name and shipping address.");
+    };
+    if !countries.contains(&country) {
+        return Err("Choose a country we ship to.");
+    }
+    match card.as_str() {
+        "4242424242424242" => {}
+        "4000000000000002" => return Err("Your card was declined. Try 4242 4242 4242 4242."),
+        _ => return Err("This is a test checkout. Use the card number 4242 4242 4242 4242."),
+    }
+    let mut paid = s.clone();
+    put(&mut paid, "status", string("complete"));
+    put(&mut paid, "payment_status", string("paid"));
+    put(&mut paid, "payment_intent", string(intent));
+    put(&mut paid, "customer_details", object([("email", string(&email)), ("name", string(&name))]));
+    let address = object([
+        ("line1", string(&line1)),
+        ("city", string(&city)),
+        ("postal_code", string(&postal)),
+        ("country", string(country)),
+        ("line2", optional(None)),
+        ("state", optional(None)),
+    ]);
+    let shipping = object([("name", string(&name)), ("address", address)]);
+    put(&mut paid, "collected_information", object([("shipping_details", shipping)]));
+    Ok(paid)
+}
+
+/// Both supported payment response shapes. Retain only the email and
+/// bounded shipping text needed for fulfilment.
+pub fn customer(session: &Json) -> (String, String) {
+    let email = child(session, "customer_details").and_then(|v| text(v, "email")).unwrap_or("").to_owned();
+    let shipping = child(session, "collected_information")
+        .and_then(|v| child(v, "shipping_details"))
+        .filter(|v| is_object(v))
+        .or_else(|| child(session, "shipping_details"));
+    let address = shipping.and_then(|v| child(v, "address"));
+    let mut parts = Vec::new();
+    if let Some(name) = shipping.and_then(|v| text(v, "name")).filter(|s| !s.is_empty()) {
+        parts.push(name);
+    }
+    for key in ["line1", "line2", "city", "state", "postal_code", "country"] {
+        if let Some(s) = address.and_then(|v| text(v, key)).filter(|s| !s.is_empty()) {
+            parts.push(s);
+        }
+    }
+    (email, parts.join(", ").chars().take(400).collect())
+}
+
+pub fn checkout_page(s: &Json, form: &[(String, String)], message: Option<&str>, open: bool) -> String {
+    use std::fmt::Write;
+    let mut items = String::new();
+    for i in array(s, "line_items_preview").into_iter().flatten() {
+        let q = number(i, "quantity").unwrap_or(0);
+        let _ = write!(
+            items,
+            "<tr><td>{} × {q}</td><td class=num>{}</td></tr>",
+            e(text(i, "name").unwrap_or("")),
+            money(number(i, "unit_amount").unwrap_or(0).saturating_mul(q))
+        );
+    }
+    let shipping = child(s, "shipping_cost").and_then(|c| number(c, "amount_total")).unwrap_or(0);
+    let total = number(s, "amount_total").unwrap_or(0);
+    let id = e(text(s, "id").unwrap_or(""));
+    let back = e(text(s, "cancel_url").unwrap_or("/"));
+    let value = |k: &str| e(field(form, k));
+    let mut countries = String::new();
+    for c in array(s, "allowed_countries").into_iter().flatten().filter_map(|c| c.as_str()) {
+        let selected = if field(form, "country") == c || (field(form, "country").is_empty() && c == "US") {
+            " selected"
+        } else {
+            ""
+        };
+        let _ = write!(countries, "<option{selected}>{}</option>", e(c));
+    }
+    let alert = message.map(|m| format!("<p class=error role=alert>{}</p>", e(m))).unwrap_or_default();
+    let body = if open {
+        format!(
+            "<form method=post action=/mock-stripe/pay/{id} class=stack>\
+             <label>Email<input name=email type=email required autocomplete=email value=\"{}\"></label>\
+             <label>Full name<input name=name required maxlength=80 autocomplete=name value=\"{}\"></label>\
+             <label>Address<input name=line1 required maxlength=120 autocomplete=address-line1 value=\"{}\"></label>\
+             <label>City<input name=city required maxlength=60 autocomplete=address-level2 value=\"{}\"></label>\
+             <label>Postal code<input name=postal required maxlength=16 autocomplete=postal-code value=\"{}\"></label>\
+             <label>Country<select name=country>{countries}</select></label>\
+             <label>Card number<span class=hint>Test card 4242 4242 4242 4242 succeeds. \
+             4000 0000 0000 0002 is declined. Use test numbers only.</span>\
+             <input name=card required inputmode=numeric autocomplete=off placeholder=\"4242 4242 4242 4242\"></label>\
+             <button class=primary>Pay {}</button></form>\
+             <p><a href=\"{back}\">← Back to the store</a></p>",
+            value("email"),
+            value("name"),
+            value("line1"),
+            value("city"),
+            value("postal"),
+            money(total)
+        )
+    } else {
+        format!("<p><a href=\"{back}\">← Back to the store</a></p>")
+    };
+    format!(
+        "<!doctype html><html lang=en><head><meta charset=utf-8>\
+         <meta name=viewport content=\"width=device-width,initial-scale=1\">\
+         <title>Test checkout</title><link rel=stylesheet href='{}'></head><body>\
+         <main class=checkout><section><p class=flash><strong>Test checkout.</strong> This is a payment simulator. \
+         No real card is charged and card numbers are not stored.</p>\
+         <h1>{}</h1><table><tbody>{items}<tr><td>Shipping</td><td class=num>{}</td></tr>\
+         <tr><td><strong>Total</strong></td><td class=num><strong>{}</strong></td></tr></tbody></table>\
+         </section><section><h2>Checkout</h2>{alert}{body}</section></main></body></html>",
+        asset_url("/assets/admin.css"),
+        e(text(s, "description").unwrap_or("Checkout")),
+        if shipping == 0 { "Free".into() } else { money(shipping) },
+        money(total)
+    )
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pending() -> Pending {
+        Pending {
+            expires: 2000,
+            order: 13,
+            number: 1013,
+            token: "order_token".into(),
+            shipping: 300,
+            lines: vec![Line {
+                variant: 1,
+                title: "Mug <red>".into(),
+                price: 400,
+                quantity: 2,
+                stock: None,
+                handle: "mug".into(),
+                art: "print".into(),
+            }],
+        }
+    }
+
+    fn open(p: &Pending) -> Result<Json, &'static str> {
+        create(&p.fields("https://example.test", "demo", "Demo"), "cs_test_mock_demo", "/mock-stripe/pay/", 100)
+    }
+
+    #[test]
+    fn malformed_totals_and_line_gaps_are_rejected() {
+        let mut p = pending();
+        let mut form = p.fields("https://example.test", "demo", "Demo");
+        let valid = |form: &[(String, String)]| create(form, "cs_test_mock_demo", "/", 100).is_ok();
+        assert!(valid(&form));
+        form.push(("line_items[2][quantity]".into(), "1".into()));
+        assert!(!valid(&form));
+        form.pop();
+        form.push(("line_items[0][quantity]".into(), "9".into()));
+        assert!(!valid(&form));
+        p.shipping = i64::MAX;
+        assert!(open(&p).is_err());
+        p.shipping = 0;
+        p.lines[0].price = i64::MAX;
+        assert!(open(&p).is_err());
+        p.lines[0].price = -1;
+        assert!(open(&p).is_err());
+        p.lines[0].price = 5;
+        p.lines[0].quantity = 0;
+        assert!(open(&p).is_err());
+    }
+
+    #[test]
+    fn one_terminal_event_and_no_payment_after_deadline() {
+        let mut s = open(&pending()).unwrap();
+        assert_eq!(number(&s, "amount_total"), Some(1100));
+        let mut form: Vec<(String, String)> = [
+            ("email", "Ada@EXAMPLE.test"),
+            ("name", "Ada"),
+            ("line1", "1 Test Rd"),
+            ("city", "Town"),
+            ("postal", "10000"),
+            ("country", "US"),
+            ("card", "4000000000000002"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.into(), v.into()))
+        .collect();
+        assert!(payment(&s, &form, "pi_mock_one").is_err());
+        form.last_mut().unwrap().1 = "4242424242424242".into();
+        let paid = payment(&s, &form, "pi_mock_one").unwrap();
+        assert_eq!(customer(&paid), ("ada@example.test".into(), "Ada, 1 Test Rd, Town, 10000, US".into()));
+        let mut expired = s.clone();
+        assert_eq!(transition(&mut expired, Change::Pay(&paid), 2000), Some(("checkout.session.expired", false)));
+        assert_eq!(transition(&mut expired, Change::Pay(&paid), 1999), None);
+        assert_eq!(transition(&mut s, Change::Read, 1999), None);
+        assert_eq!(transition(&mut s, Change::Pay(&paid), 1999), Some(("checkout.session.completed", true)));
+        assert_eq!(transition(&mut s, Change::Expire, 2001), None);
+        assert_eq!(transition(&mut s, Change::Pay(&paid), 2001), None);
+        assert_eq!(text(&s, "payment_intent"), Some("pi_mock_one"));
+        assert!(child(&s, "card").is_none());
+    }
+}

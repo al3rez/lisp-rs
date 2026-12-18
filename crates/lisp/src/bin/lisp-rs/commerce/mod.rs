@@ -22,6 +22,8 @@ mod admin;
 mod assets;
 #[path = "../../../../../../lisp-rattle/src/catalog.rt"]
 mod catalog;
+#[path = "../../../../../../lisp-rattle/src/checkout.rt"]
+mod checkout;
 mod classic;
 mod db;
 mod design;
@@ -241,6 +243,9 @@ impl Core {
                 let count = |sql: &str| -> Result<i64> { Ok(self.db.query_row(sql, [], |r| r.get(0))?) };
                 Ok(json!({
                     "version": self.release.version,
+                    "engine_source": "lisp-rattle",
+                    "compiler": "rustc",
+                    "build": option_env!("LISP_BUILD_REVISION"),
                     "stores": count("SELECT COUNT(*) FROM stores")?,
                     "products": count("SELECT COUNT(*) FROM products")?,
                     "paid_orders": count("SELECT COUNT(*) FROM orders WHERE status='paid'")?,

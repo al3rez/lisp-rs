@@ -181,3 +181,63 @@ pub fn classic(dir: &str) -> Fallible<()> {
         }
     })
 }
+
+// Standalone mock processor. A start message supplies the same ordered form
+// fields as the host (including repeated country names). No network or keys.
+pub fn checkout() -> Fallible<()> {
+    use lisp_rattle::checkout::{Change, checkout_page, create, payment, transition};
+    let mut current = None;
+    let mut now = 0i64;
+    let mut sequence = 0i64;
+    commands(|line| {
+        let input = Value::from_json(line)?;
+        let args = input.as_list().ok_or("expected an array")?;
+        let command = args
+            .first()
+            .and_then(Value::as_str)
+            .ok_or("expected a command")?;
+        let mut fields = Vec::new();
+        if let [_, rows] = args {
+            for row in rows.as_list().ok_or("expected field pairs")? {
+                let [key, value] = row.as_list().ok_or("expected a pair")? else {
+                    return Err("expected two fields".into());
+                };
+                fields.push((
+                    key.as_str().ok_or("expected key")?.to_string(),
+                    value.as_str().ok_or("expected text")?.to_string(),
+                ));
+            }
+        }
+        let mut event = Value::nil();
+        if command == "start" && args.len() == 2 {
+            sequence = sequence.checked_add(1).ok_or("session counter overflow")?;
+            let id = format!("cs_test_mock_{sequence}");
+            current = Some(create(&fields, &id, "/mock-stripe/pay/", now)?);
+        }
+        let session = current.as_mut().ok_or("start a checkout first")?;
+        let paid;
+        let change = match (command, args.len()) {
+            ("start", 2) | ("view", 1) => Change::Read,
+            ("expire", 1) => Change::Expire,
+            ("tick", 1) => {
+                now = now.checked_add(1).ok_or("clock exhausted")?;
+                Change::Read
+            }
+            ("pay", 2) => {
+                paid = payment(session, &fields, &format!("pi_mock_{sequence}"))?;
+                Change::Pay(&paid)
+            }
+            _ => return Err("expected start, view, expire, tick or pay".into()),
+        };
+        if let Some((kind, _)) = transition(session, change, now) {
+            event = Value::string(kind);
+        }
+        let open = session
+            .as_object()
+            .and_then(|s| s.get("status"))
+            .and_then(Value::as_str)
+            == Some("open");
+        let html = checkout_page(session, &[], None, open);
+        Ok(Value::list(vec![event, session.clone(), Value::string(&html)]).to_json()?)
+    })
+}

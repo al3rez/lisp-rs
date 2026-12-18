@@ -3,6 +3,18 @@ pub(super) use super::assets::url as asset_url;
 pub use lisp_rs::escape_html;
 pub use serde_json::Value as Json;
 
+pub fn child<'a>(row: &'a Json, key: &str) -> Option<&'a Json> {
+    row.get(key)
+}
+
+pub fn is_object(v: &Json) -> bool {
+    v.is_object()
+}
+
+pub fn signed(n: i64) -> Json {
+    n.into()
+}
+
 pub fn text<'a>(row: &'a Json, key: &str) -> Option<&'a str> {
     row[key].as_str()
 }

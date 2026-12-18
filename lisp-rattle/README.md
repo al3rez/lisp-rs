@@ -54,6 +54,12 @@ END
 
 The [Cargo adapter](../crates/lisp/src/lib.rs) compiles the shared modules with rustc and uses `checked_sub` for the contracted debit. Cargo also builds the existing operational host. It still owns SQLite, backup and restore, etcd, HTTP admission, TLS clients, authentication, asset packaging, database queries, payment transport and the mock processor. The Rattle CLI does not replace those services. It rejects `LISP_MAX_AS_MIB` because the host memory limiter is unavailable there. Rattle panics abort the process. Keep untrusted workloads isolated and keep using the existing service for durable state.
 
+### Test checkout
+
+Run `"$bin" checkout` with one JSON command per line. `["start", fields]` accepts the ordered payment form pairs produced by `Pending::fields`. Repeated country names are significant. `["view"]`, `["pay", fields]`, `["expire"]` and `["tick"]` act on the current mock session. A tick advances its clock one second from time zero. An accepted command returns the event (or null), session and HTML. A rejected command prints `["error"]` and writes a diagnostic to stderr. Use synthetic data only. [The round trip](session_test.py) includes declined and accepted test numbers. No network, credentials or persistent records are involved.
+
+Bazaar runs these same checkout functions inside its SQLite transaction and request handlers. The private `status` command identifies the shared engine source, host compiler and optional `LISP_BUILD_REVISION` recorded at compile time. A host reporting `rustc` has no Rattle proof verdict.
+
 ### Classic shopping demo
 
 Run a single mock shopper in memory with the bundled classic catalog and Lisp templates. Each line supplies the method, path and text fields. A response contains a status and either HTML, a redirect path or an error. This command renders pages and links to assets. The Cargo HTTP host serves the image and CSS bytes and persists sessions.

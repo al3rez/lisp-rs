@@ -5,11 +5,9 @@
 //! moves and no card number is stored. Enable with `"payments": "mock"`.
 use super::{
     Req, Resp,
+    checkout::{self, Change, checkout_page},
     db::{Result, now},
-    field,
-    pages::e,
-    pages::money,
-    random_token,
+    field, random_token,
     stripe::sign,
 };
 use rusqlite::{Connection, OptionalExtension, params};
@@ -19,12 +17,6 @@ use std::{
     sync::{Arc, Mutex},
     time::Duration,
 };
-
-enum Change<'a> {
-    Read,
-    Expire,
-    Pay(&'a Json),
-}
 
 pub struct Mock {
     file: super::files::Database,
@@ -164,20 +156,8 @@ impl Mock {
     fn change(&self, id: &str, change: Change<'_>, events: &mut Vec<(String, Json)>) -> Result<Option<(Json, bool)>> {
         let db = self.lock()?;
         let Some(mut session) = Self::load(&db, id)? else { return Ok(None) };
-        if session["status"] != "open" {
+        let Some((event, won)) = checkout::transition(&mut session, change, now()) else {
             return Ok(Some((session, false)));
-        }
-        let expired = now() >= session["expires_at"].as_i64().unwrap_or(0);
-        let (event, won) = match change {
-            Change::Read if !expired => return Ok(Some((session, false))),
-            Change::Pay(paid) if !expired => {
-                session = paid.clone();
-                ("checkout.session.completed", true)
-            }
-            _ => {
-                session["status"] = "expired".into();
-                ("checkout.session.expired", matches!(change, Change::Expire) && !expired)
-            }
         };
         Self::save(&db, &session)?;
         events.push((event.into(), session.clone()));
@@ -245,50 +225,11 @@ impl Mock {
                         return Ok(Resp::json(200, serde_json::from_str(&body)?));
                     }
                 }
-                let mut items = Vec::new();
-                let mut subtotal: i64 = 0;
-                for i in 0..100 {
-                    let p = format!("line_items[{i}]");
-                    let quantity = get(&format!("{p}[quantity]"));
-                    if quantity.is_empty() {
-                        break;
-                    }
-                    let (Ok(quantity), Ok(unit)) =
-                        (quantity.parse::<i64>(), get(&format!("{p}[price_data][unit_amount]")).parse::<i64>())
-                    else {
-                        return Ok(error(400, "Invalid line item"));
-                    };
-                    subtotal = subtotal.checked_add(unit.checked_mul(quantity).ok_or("overflow")?).ok_or("overflow")?;
-                    items.push(json!({"name": get(&format!("{p}[price_data][product_data][name]")),
-                                      "quantity": quantity, "unit_amount": unit}));
-                }
-                let shipping: i64 =
-                    get("shipping_options[0][shipping_rate_data][fixed_amount][amount]").parse().unwrap_or(0);
-                if items.is_empty() || get("mode") != "payment" {
-                    return Ok(error(400, "A payment session needs line items"));
-                }
                 let id = format!("cs_test_mock_{}", &random_token()?[..32]);
-                let countries: Vec<String> = form
-                    .iter()
-                    .filter(|(k, _)| k == "shipping_address_collection[allowed_countries][]")
-                    .map(|(_, v)| v.clone())
-                    .collect();
-                let session = json!({
-                    "id": id, "object": "checkout.session", "mode": "payment",
-                    "status": "open", "payment_status": "unpaid",
-                    "amount_subtotal": subtotal, "amount_total": subtotal + shipping,
-                    "currency": "usd", "url": format!("{}{id}", self.pay_prefix()),
-                    "success_url": get("success_url"), "cancel_url": get("cancel_url"),
-                    "expires_at": get("expires_at").parse::<i64>().unwrap_or(now() + 1800),
-                    "client_reference_id": get("client_reference_id"),
-                    "metadata": {"order": get("metadata[order]"), "store": get("metadata[store]")},
-                    "description": get("payment_intent_data[description]"),
-                    "shipping_cost": {"amount_total": shipping,
-                        "display_name": get("shipping_options[0][shipping_rate_data][display_name]")},
-                    "allowed_countries": countries,
-                    "line_items_preview": items,
-                    "payment_intent": null, "customer_details": null,
-                });
+                let session = match checkout::create(&form, &id, &self.pay_prefix(), now()) {
+                    Ok(session) => session,
+                    Err(message) => return Ok(error(400, message)),
+                };
                 db.execute(
                     "INSERT INTO mock_sessions(id, idem, body) VALUES(?,?,?)",
                     params![id, idem, session.to_string()],
@@ -388,40 +329,12 @@ impl Mock {
             return Ok(Resp::html(200, checkout_page(&s, &[], None, true)));
         }
         let f = &r.form;
-        let text = |k: &str, max: usize| super::clean(field(f, k), max, false).filter(|v| !v.is_empty());
-        let card: String = field(f, "card").chars().filter(|c| !c.is_whitespace() && *c != '-').collect();
-        let country = field(f, "country");
-        let countries: Vec<&str> = s["allowed_countries"]
-            .as_array()
-            .map(|a| a.iter().filter_map(|c| c.as_str()).collect())
-            .unwrap_or_default();
         let fail = |message: &str| Ok(Resp::html(422, checkout_page(&s, f, Some(message), true)));
-        let email = field(f, "email").trim().to_lowercase();
-        if email.len() > 254 || !email.split_once('@').is_some_and(|(a, b)| !a.is_empty() && b.contains('.')) {
-            return fail("Enter a valid email address.");
-        }
-        let (Some(name), Some(line1), Some(city), Some(postal)) =
-            (text("name", 80), text("line1", 120), text("city", 60), text("postal", 16))
-        else {
-            return fail("Fill in your name and shipping address.");
-        };
-        if !countries.contains(&country) {
-            return fail("Choose a country we ship to.");
-        }
-        match card.as_str() {
-            "4242424242424242" => {}
-            "4000000000000002" => return fail("Your card was declined. Try 4242 4242 4242 4242."),
-            _ => return fail("This is a test checkout. Use the card number 4242 4242 4242 4242."),
-        }
         let intent = format!("pi_mock_{}", &random_token()?[..24]);
-        let mut paid = s.clone();
-        paid["status"] = "complete".into();
-        paid["payment_status"] = "paid".into();
-        paid["payment_intent"] = intent.into();
-        paid["customer_details"] = json!({"email": email, "name": name});
-        paid["collected_information"] = json!({"shipping_details": {"name": name, "address": {
-            "line1": line1, "city": city, "postal_code": postal, "country": country,
-            "line2": null, "state": null}}});
+        let paid = match checkout::payment(&s, f, &intent) {
+            Ok(paid) => paid,
+            Err(message) => return fail(message),
+        };
         if !matches!(self.change(id, Change::Pay(&paid), events)?, Some((_, true))) {
             return fail("This checkout is no longer open.");
         }
@@ -435,73 +348,6 @@ impl Mock {
 
 fn error(status: u16, message: &str) -> Resp {
     Resp::json(status, json!({"error": {"message": message, "type": "invalid_request_error"}}))
-}
-
-fn checkout_page(s: &Json, form: &[(String, String)], message: Option<&str>, open: bool) -> String {
-    use std::fmt::Write;
-    let mut items = String::new();
-    for i in s["line_items_preview"].as_array().into_iter().flatten() {
-        let q = i["quantity"].as_i64().unwrap_or(0);
-        let _ = write!(
-            items,
-            "<tr><td>{} × {q}</td><td class=num>{}</td></tr>",
-            e(i["name"].as_str().unwrap_or("")),
-            money(i["unit_amount"].as_i64().unwrap_or(0) * q)
-        );
-    }
-    let shipping = s["shipping_cost"]["amount_total"].as_i64().unwrap_or(0);
-    let total = s["amount_total"].as_i64().unwrap_or(0);
-    let id = e(s["id"].as_str().unwrap_or(""));
-    let back = e(s["cancel_url"].as_str().unwrap_or("/"));
-    let value = |k: &str| e(field(form, k));
-    let mut countries = String::new();
-    for c in s["allowed_countries"].as_array().into_iter().flatten().filter_map(|c| c.as_str()) {
-        let selected = if field(form, "country") == c || (field(form, "country").is_empty() && c == "US") {
-            " selected"
-        } else {
-            ""
-        };
-        let _ = write!(countries, "<option{selected}>{}</option>", e(c));
-    }
-    let alert = message.map(|m| format!("<p class=error role=alert>{}</p>", e(m))).unwrap_or_default();
-    let body = if open {
-        format!(
-            "<form method=post action=/mock-stripe/pay/{id} class=stack>\
-             <label>Email<input name=email type=email required autocomplete=email value=\"{}\"></label>\
-             <label>Full name<input name=name required maxlength=80 autocomplete=name value=\"{}\"></label>\
-             <label>Address<input name=line1 required maxlength=120 autocomplete=address-line1 value=\"{}\"></label>\
-             <label>City<input name=city required maxlength=60 autocomplete=address-level2 value=\"{}\"></label>\
-             <label>Postal code<input name=postal required maxlength=16 autocomplete=postal-code value=\"{}\"></label>\
-             <label>Country<select name=country>{countries}</select></label>\
-             <label>Card number<span class=hint>Test card 4242 4242 4242 4242 succeeds. \
-             4000 0000 0000 0002 is declined. Use test numbers only.</span>\
-             <input name=card required inputmode=numeric autocomplete=off placeholder=\"4242 4242 4242 4242\"></label>\
-             <button class=primary>Pay {}</button></form>\
-             <p><a href=\"{back}\">← Back to the store</a></p>",
-            value("email"),
-            value("name"),
-            value("line1"),
-            value("city"),
-            value("postal"),
-            money(total)
-        )
-    } else {
-        format!("<p><a href=\"{back}\">← Back to the store</a></p>")
-    };
-    format!(
-        "<!doctype html><html lang=en><head><meta charset=utf-8>\
-         <meta name=viewport content=\"width=device-width,initial-scale=1\">\
-         <title>Test checkout</title><link rel=stylesheet href='{}'></head><body>\
-         <main class=checkout><section><p class=flash><strong>Test checkout.</strong> This is a payment simulator. \
-         No real card is charged and card numbers are not stored.</p>\
-         <h1>{}</h1><table><tbody>{items}<tr><td>Shipping</td><td class=num>{}</td></tr>\
-         <tr><td><strong>Total</strong></td><td class=num><strong>{}</strong></td></tr></tbody></table>\
-         </section><section><h2>Checkout</h2>{alert}{body}</section></main></body></html>",
-        super::assets::url("/assets/admin.css"),
-        e(s["description"].as_str().unwrap_or("Checkout")),
-        if shipping == 0 { "Free".into() } else { money(shipping) },
-        money(total)
-    )
 }
 
 #[cfg(test)]

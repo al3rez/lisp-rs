@@ -127,3 +127,30 @@ assert "$13.50" in pages[12][1]
 for index in [7, 10, 14, 16]:
     assert "Hearts in Atlantis" in pages[index][1]
 print("Classic shop navigation, cart, checkout, bidding, wish list and ratings passed")
+
+fields = [
+    ["mode", "payment"], ["expires_at", "2"],
+    ["line_items[0][quantity]", "2"], ["line_items[0][price_data][currency]", "usd"],
+    ["line_items[0][price_data][unit_amount]", "1400"],
+    ["line_items[0][price_data][product_data][name]", "Book <paper>"],
+    ["shipping_options[0][shipping_rate_data][fixed_amount][amount]", "500"],
+    ["shipping_address_collection[allowed_countries][]", "US"],
+    ["shipping_address_collection[allowed_countries][]", "CA"],
+]
+ship = [["name", "Ada"], ["email", "ada@example.test"], ["line1", "1 Test Road"],
+        ["city", "Toronto"], ["postal", "A1A 1A1"], ["country", "CA"]]
+pay = ["pay", ship + [["card", "4242424242424242"]]]
+requests = [["start", fields], ["pay", ship + [["card", "4000000000000002"]]], ["view"],
+            pay, pay, ["expire"], ["start", fields], ["tick"], ["tick"], pay, ["view"]]
+result = subprocess.run([binary, "checkout"], input="".join(json.dumps(c) + "\n" for c in requests),
+                        capture_output=True, text=True, timeout=30, check=True)
+assert "declined" in result.stderr
+assert all(card not in result.stdout + result.stderr for card in ["4000000000000002", "4242424242424242"])
+rows = [json.loads(line) for line in result.stdout.splitlines()]
+assert len(rows) == len(requests)
+assert rows[0][1]["amount_total"] == 3300 and "Pay $33.00" in rows[0][2] and "&lt;paper&gt;" in rows[0][2]
+assert rows[1] == rows[4] == rows[9] == ["error"]
+assert rows[2][1]["status"] == "open" and rows[3][1]["payment_status"] == "paid"
+assert rows[3][1] == rows[5][1] and rows[10][1]["status"] == "expired"
+assert [r[0] for r in rows if len(r) == 3 and r[0]] == ["checkout.session.completed", "checkout.session.expired"]
+print("Hosted mock checkout, decline, payment replay, deadline and event checks passed")

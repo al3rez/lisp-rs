@@ -887,6 +887,8 @@ fn merchant_builds_a_store_and_customers_buy_from_it() {
     let status: Value =
         serde_json::from_str(control(&dir, "LISP/1 STATUS").strip_prefix("ok ").unwrap()).unwrap();
     assert_eq!(status["version"], 1);
+    assert_eq!(status["engine_source"], "lisp-rattle");
+    assert_eq!(status["compiler"], "rustc");
     let night = source
         .replace(
             "(defn stylesheet () (str base-css market-css atelier-css))",

@@ -5,6 +5,18 @@ pub fn asset_url(path: &str) -> &str {
     path
 }
 
+pub fn child<'a>(row: &'a Json, key: &str) -> Option<&'a Json> {
+    row.as_object()?.get(key)
+}
+
+pub fn is_object(v:&Json) -> bool {
+    v.as_object().is_some()
+}
+
+pub fn signed(n: i64) -> Json {
+    Json::int(n)
+}
+
 pub fn text<'a>(row: &'a Json, key: &str) -> Option<&'a str> {
     row.as_object()?.get(key)?.as_str()
 }

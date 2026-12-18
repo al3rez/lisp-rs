@@ -211,37 +211,8 @@ async fn checkout(slug: String, cookie: Option<String>, expected_total: Option<i
     let public = &ctx.config.public;
     let name = store["name"].as_str().unwrap_or("Store");
     let token = &pending.token;
-    let body = {
-        let mut form = form_urlencoded::Serializer::new(String::new());
-        let mut set = |key: &str, value: &str| {
-            form.append_pair(key, value);
-        };
-        set("mode", "payment");
-        set("success_url", &format!("{public}/s/{slug}/order/{token}?session_id={{CHECKOUT_SESSION_ID}}"));
-        set("cancel_url", &format!("{public}/s/{slug}/cancelled/{token}"));
-        set("client_reference_id", &pending.order.to_string());
-        set("metadata[order]", token);
-        set("metadata[store]", &slug);
-        set("expires_at", &pending.expires.to_string());
-        set("payment_intent_data[description]", &format!("{name} order #{}", pending.number));
-        let rate = "shipping_options[0][shipping_rate_data]";
-        let label = if pending.shipping == 0 { "Free shipping" } else { "Standard shipping" };
-        set(&format!("{rate}[type]"), "fixed_amount");
-        set(&format!("{rate}[fixed_amount][amount]"), &pending.shipping.to_string());
-        set(&format!("{rate}[fixed_amount][currency]"), "usd");
-        set(&format!("{rate}[display_name]"), label);
-        for country in ["US", "CA", "GB", "AU", "NZ", "IE", "DE", "FR", "NL", "SE"] {
-            set("shipping_address_collection[allowed_countries][]", country);
-        }
-        for (i, line) in pending.lines.iter().enumerate() {
-            let p = format!("line_items[{i}]");
-            set(&format!("{p}[quantity]"), &line.quantity.to_string());
-            set(&format!("{p}[price_data][currency]"), "usd");
-            set(&format!("{p}[price_data][unit_amount]"), &line.price.to_string());
-            set(&format!("{p}[price_data][product_data][name]"), &line.title);
-        }
-        form.finish()
-    };
+    let body =
+        form_urlencoded::Serializer::new(String::new()).extend_pairs(pending.fields(public, &slug, name)).finish();
     let created = stripe.create_session(body, &format!("bazaar-checkout-{token}")).await;
     let order = pending.order;
     match created {
@@ -299,7 +270,7 @@ fn apply(c: &mut Core, session: &Json) -> Result<()> {
     };
     match (session["status"].as_str(), session["payment_status"].as_str()) {
         (Some("complete"), Some("paid" | "no_payment_required")) => {
-            let (email, ship_to) = stripe::customer(session);
+            let (email, ship_to) = super::checkout::customer(session);
             let paid = db::Paid {
                 amount: session["amount_total"].as_i64().unwrap_or(-1),
                 currency: session["currency"].as_str().unwrap_or(""),

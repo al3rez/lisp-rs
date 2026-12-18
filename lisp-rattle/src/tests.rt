@@ -119,3 +119,14 @@ fn json_string_limits_and_escapes() {
     assert!(!encoded.bytes().any(|b| b < 32));
     assert!(Value::string(&"\n".repeat(MAX_WEIGHT / 2)).to_json().is_err());
 }
+
+#[test]
+fn delayed_checkout_waits_for_consistent_success() {
+    use crate::payments::{decide, session_event, session_facts};
+    let unpaid = Value::from_json(r#"{"id":"cs_test","status":"complete","payment_status":"unpaid"}"#).unwrap();
+    assert!(session_event("checkout.session.completed", &unpaid).unwrap());
+    assert!(session_event("checkout.session.async_payment_succeeded", &unpaid).is_err());
+    assert!(session_event("checkout.session.expired", &unpaid).is_err());
+    assert!(!session_event("unrelated", &unpaid).unwrap());
+    assert_eq!(decide("payment/session", 1200, &session_facts(&unpaid).unwrap()).unwrap(), ("pending", 0));
+}

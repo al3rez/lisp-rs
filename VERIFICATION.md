@@ -529,3 +529,60 @@ The slowest sample had a 6,172 µs p99. These numbers include architecture
 translation, process scheduling and socket traffic on the development Mac.
 They provide no guarantee of sustained throughput, checkout latency or
 public production readiness.
+
+## Native payment decisions
+
+On 2026-12-19 the private mock store switched to host and worker
+`29f9de4`. They require `payments/1` in addition to the earlier capabilities.
+The deployment retained storefront release 6 and schema 3. This is a
+single-host private evaluation with a Rust HTTP and SQLite host. The
+native worker runs in a read-only, network-disabled Linux container on
+the Mac.
+
+| Artifact | SHA-256 |
+| --- | --- |
+| Rattle CLI and verifier output | `4901ce6341a19702f179358891a699f5e7c302d85585b6c373d49376e41450de` |
+| macOS arm64 host | `31497de5ceb150866b5c03ae77983e9a5f88936be66ef2ef81dee83a476915a6` |
+| Linux x86-64 host | `e32e6e432d152425af328c33ade3b3e7713edf01e718aa11eb28b697f10dafaf` |
+
+The native build passed the compiler checks, 16 engine tests, five CLI
+tests and [session fixtures](lisp-rattle/session_test.py). The contract
+on the shared budget operation does not prove the checkout rules. The
+host passed 97 release tests on each OS, plus 42 minimal and 97 debug
+tests on the Mac. Eight commerce tests passed with the native worker.
+Dependency audit, TLS, disk exhaustion and isolated Linux allocation
+failure checks passed. The generic application load test ran 16,000 HTTP
+requests with 800 publications.
+
+In disposable stores, the [fault suite](lisp-rattle/renderer_test.py)
+sent authenticated mock notifications through the HTTP handler. A false
+expiry left two units reserved, two items in the cart and the order
+pending. A one-cent error in a refund response left the order paid with
+zero credit and a refresh due. Neither failed attempt consumed the event
+ID. Corrected deliveries and duplicate replays produced one paid transition
+and one refund of 3,400 cents. The suite also checked the exact fields
+crossing the socket, rejection of a positive order marked as requiring
+no payment, inconsistent event status, wrong currency and missing intent.
+A bad readiness response retired the worker. The next probe succeeded.
+
+Both short endurance runs completed 11 synthetic merchant purchases,
+11 worker kills, five host restarts and a final snapshot check. Chrome
+covered eight widths, two mock purchases and recovery of a saved draft
+after a failed preview. All four benchmark workloads returned matching
+response hashes. The eight-client native search median was 7,272 requests
+per second during this run, with the short endurance test running too.
+
+The upgrade rehearsal opened disposable copies with the new pair and
+the previous pair. All 31 sampled live responses matched their earlier
+hashes. All 17 tables matched the snapshot, including four order records.
+The 34 JPEGs, 11 department tabs and six Fieldwork product pages passed.
+Thirty-two synchronized live keyword searches completed in eight worker
+calls. Three consecutive readiness probes checked paid and partial-refund
+decisions on the same native process. They left `payment_checks` at zero.
+No live shopper transaction was created for verification.
+
+At 05:55 Bangkok time a fresh 48-hour run started on a disposable database
+with the same host and CLI digests. Its first checkpoint passed. The final
+result is pending. The local evidence directory is
+`target/rt-lab/native-settle`. Require a terminal `pass` in `long.log`,
+the pinned build and test launcher, and a zero in `long.exit`.

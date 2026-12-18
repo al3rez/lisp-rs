@@ -85,6 +85,25 @@ associating each HTML body with the right input. All visitors share one
 worker, so a worker crash can still interrupt multiple simultaneous reads.
 No external audit or public deployment approval is implied.
 
+## Payment decision review
+
+A separate local AI reviewer examined `cf43bbe` against `6ab11d0` for
+the mock store. It found one low-severity retry flaw. A notification of
+asynchronous payment success carrying an unpaid session could consume
+the event ID. The order would wait for polling even after a corrected
+notification. The reviewer rechecked the fix in `29f9de4`. The
+[host integration fixture](lisp-rattle/renderer_test.py) exercises an
+inconsistent notification, a corrected delivery with the same ID and a
+duplicate. The engine test separately accepts ordinary unpaid completion
+as pending. No blocker remained in the scoped source review.
+
+The payment commands omit provider identifiers, URL, address and customer
+details. Page rendering remains a separate trusted operation that receives
+order data. Both executions of the payment rules share source, so agreement
+alone cannot rule out an incorrect policy. The [author-run checks](VERIFICATION.md#native-payment-decisions)
+used mock records and disposable credentials. Public commerce remains
+outside this review.
+
 ## What the reviewer receives
 
 Use a clean checkout of the candidate commit or a local `git archive` of

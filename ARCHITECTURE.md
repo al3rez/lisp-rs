@@ -91,6 +91,17 @@ before publication or stock reservation. This costs a second execution of
 the shared rules on those paths. Regular merchant views use the worker's
 result directly. A worker never receives the SQLite file or a payment key.
 
+For an attached checkout the host finds the pending order by session ID.
+Shared Rattle rules classify authenticated events and project the provider
+record into amounts, status fields and two validity flags. The worker and
+host must agree on the outcome and amount before recording payment or
+releasing the reservation. An unattached reservation still expires locally
+at its deadline. Refund refreshes use the complete provider history for
+one payment. The host checks record identities before stripping them and
+guards the final write by refund revision. A disagreement leaves the
+refresh pending. The mock processor has its own durable ledger, so a
+successful provider action may precede the corresponding store update.
+
 The worker holds up to 16 compiled merchant designs. A hit requires both
 the store ID and the exact source. Preview code has a separate image.
 A restored design replaces the cache entry on next use. Catalog data,

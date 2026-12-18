@@ -4,9 +4,10 @@ A portable bytecode compiler, live Lisp image and Rust application host.
 The [lisp-rattle port](lisp-rattle/README.md) shares the engine and parts of
 the storefront with this build. The private Bazaar runs the native Rattle
 worker for page rendering, Classic shopping, merchant catalog selection,
-design previews and checkout quotes. The Cargo host verifies proposed writes
-and prices and owns HTTP, authentication, storage and payment processing.
-See the [native store verification](VERIFICATION.md#native-search-and-live-reload)
+design previews, checkout quotes, payment settlement and refund calculations.
+The Cargo host checks proposed changes and owns HTTP, authentication,
+storage, provider communication and the mock processor.
+See the [native store verification](VERIFICATION.md#native-payment-decisions)
 for the tested configuration and limits.
 
 The storefront is an executable example of [Graham's Viaweb idea](https://paulgraham.com/avg.html).

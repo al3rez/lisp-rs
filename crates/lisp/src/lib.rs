@@ -37,6 +37,8 @@ pub use value::{Native, Value};
 
 #[derive(Clone, Default)]
 struct Slot {
+    host: Option<Span>,
+    integer: Option<fn(i64, i64) -> Option<Value>>,
     value: Option<Value>,
     transformer: Option<Rc<Closure>>,
 }
@@ -45,6 +47,7 @@ struct Slot {
 #[derive(Clone)]
 pub struct Image {
     interrupt: Interrupt,
+    scratch: vm::Scratch,
     // Slots installed during bootstrap are host-owned. `register` and `bind`
     // may replace them, but a Lisp submission may not.
     standard_end: usize,
@@ -71,6 +74,7 @@ impl Image {
     pub fn with_interrupt(interrupt: Interrupt) -> Self {
         let mut image = Self {
             interrupt: Interrupt::default(),
+            scratch: Default::default(),
             standard_end: 0,
             indices: HashMap::new(),
             names: Vec::new(),
@@ -78,6 +82,14 @@ impl Image {
         };
         for &(name, f) in builtins::BUILTINS {
             image.register(&format!("core/{name}"), f);
+            image.slots.last_mut().unwrap().integer = match name {
+                "+" => Some(|a, b| a.checked_add(b).map(Value::int)),
+                "-" => Some(|a, b| a.checked_sub(b).map(Value::int)),
+                "*" => Some(|a, b| a.checked_mul(b).map(Value::int)),
+                "=" => Some(|a, b| Some(Value::boolean(a == b))),
+                "<" => Some(|a, b| Some(Value::boolean(a < b))),
+                _ => None,
+            };
         }
         for &(name, f) in data::BUILTINS {
             image.register(name, f);
@@ -131,6 +143,7 @@ impl Image {
     /// Bind a data value provided by the host, without evaluating source.
     pub fn bind(&mut self, name: &str, value: Value) {
         let index = self.intern(name);
+        self.slots[index].integer = None;
         self.slots[index].value = Some(value);
     }
 
@@ -204,20 +217,23 @@ impl Image {
     }
 
     fn invoke(&mut self, name: &str, args: &[Value], writable: Option<&[&str]>) -> Result<Value> {
-        let at = source::Source::new("<host>", name).span(0, name.len());
+        let location = || source::Source::new("<host>", name).span(0, name.len());
+        let slot = self
+            .indices
+            .get(name)
+            .and_then(|&i| self.slots.get_mut(i))
+            .filter(|s| s.value.is_some())
+            .ok_or_else(|| location().error(format!("unbound global {name}")))?;
+        let at = slot.host.get_or_insert_with(location).clone();
+        let target = slot.value.clone().unwrap();
         self.transaction(|tx| {
-            let target = tx
-                .image
-                .lookup(name)
-                .cloned()
-                .ok_or_else(|| at.error(format!("unbound global {name}")))?;
             target.validate(&at)?;
             for arg in args {
                 arg.validate(&at)?;
                 tx.charge(arg.weight, &at)?;
             }
             let result = match target.kind {
-                Kind::Function(f) => vm::run(tx, f, args.to_vec(), &at),
+                Kind::Function(f) => vm::run(tx, f, args, &at),
                 Kind::Native(f) => f(args).map_err(|msg| at.error(msg))?.checked(&at),
                 _ => Err(at.error(format!("{name} is not callable"))),
             }?;
@@ -268,7 +284,7 @@ struct Transaction<'a> {
     initial: usize,
     epoch: u64,
     undo: HashMap<usize, Slot>,
-    ns: String,
+    ns: std::borrow::Cow<'static, str>,
     fuel: usize,
     expansions: usize,
     nodes: usize,

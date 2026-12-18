@@ -1414,6 +1414,18 @@ fn catalog_discovery_limits_visibility_and_remembers_saved_pieces() {
     let get = |s: &mut Browser, q: &str| s.get(&format!("/s/fieldwork?{q}")).body;
     let home = get(&mut shopper, "");
     assert!(home.contains("3 items") && home.contains("/assets/fieldwork.webp"));
+    assert_eq!(get(&mut other, ""), home);
+    let item = "/s/fieldwork/p/speckled-mug";
+    assert!(other.get(item).body.contains("$18"));
+    let db = rusqlite::Connection::open(dir.join("bazaar.sqlite3")).unwrap();
+    db.execute("UPDATE variants SET price=1900,stock=0 WHERE product=1", [])
+        .unwrap();
+    assert!(other.get(item).body.contains("$19"));
+    assert_ne!(get(&mut other, ""), home);
+    db.execute("UPDATE variants SET price=1800,stock=2 WHERE product=1", [])
+        .unwrap();
+    assert_eq!(get(&mut other, ""), home);
+    drop(db);
     let all = get(&mut shopper, "q=FIRED&sort=low");
     assert!(all.find("/p/speckled-mug").unwrap() < all.find("/p/bud-vase").unwrap());
     assert!(all.find("/p/bud-vase").unwrap() < all.find("/p/serving-bowl").unwrap());
@@ -1447,6 +1459,8 @@ fn catalog_discovery_limits_visibility_and_remembers_saved_pieces() {
         "/s/fieldwork?q=mug&sort=low&page=1#collection"
     );
     assert!(stored.header("set-cookie").unwrap().contains("HttpOnly"));
+    assert_ne!(get(&mut shopper, ""), home);
+    assert_eq!(get(&mut other, ""), home);
     assert!(get(&mut shopper, "view=saved").contains("/p/speckled-mug"));
     assert!(!get(&mut other, "view=saved").contains("/p/speckled-mug"));
     assert_eq!(
@@ -1456,6 +1470,19 @@ fn catalog_discovery_limits_visibility_and_remembers_saved_pieces() {
         "/s/fieldwork/p/speckled-mug"
     );
     assert!(!get(&mut shopper, "view=saved").contains("/p/speckled-mug"));
+    assert_eq!(
+        shopper
+            .post("/s/fieldwork/cart/add", &[("variant", "1")])
+            .status,
+        303
+    );
+    assert!(get(&mut shopper, "").contains("class=badge>1"));
+    assert_eq!(get(&mut other, ""), home);
+    assert_eq!(
+        shopper.post("/s/fieldwork/cart", &[("q1", "2")]).status,
+        303
+    );
+    assert!(get(&mut shopper, "").contains("class=badge>2"));
     drop(app);
     fs::remove_dir_all(dir).unwrap();
 }
@@ -1472,6 +1499,9 @@ fn classic_shopping_survives_a_live_release_and_restart() {
     assert!(home.body.contains("Friday, April 7, 2000"));
     assert!(home.body.contains("Always Two There Are"));
     assert!(shopper.cookies.is_empty());
+    let mut bidder = Browser::new(&app.base);
+    assert_eq!(bidder.post("/classic/bid", &[("id", "poster")]).status, 303);
+    assert!(bidder.get("/classic/item/poster").body.contains("$13.50"));
     for path in [
         "/classic/search?dept=Electronics&q=camera",
         "/classic/item/camera",
@@ -1520,6 +1550,13 @@ fn classic_shopping_survives_a_live_release_and_restart() {
             .status,
         400
     );
+    // Equal revision, different state. A cache keyed only by revision leaks the bid.
+    assert!(shopper.get("/classic/item/poster").body.contains("$12.50"));
+    assert!(bidder.get("/classic/item/poster").body.contains("$13.50"));
+    let db = rusqlite::Connection::open(dir.join("bazaar.sqlite3")).unwrap();
+    assert_eq!(db.execute("UPDATE classic_sessions SET expires=0 WHERE json_extract(data, '$.bids.poster') IS NOT NULL", []).unwrap(), 1);
+    drop(db);
+    assert!(bidder.get("/classic/item/poster").body.contains("$12.50"));
     assert!(shopper.get("/classic/checkout").body.contains("$14.00"));
     assert!(guest.get("/classic/cart").body.contains("is empty"));
 
@@ -1527,6 +1564,7 @@ fn classic_shopping_survives_a_live_release_and_restart() {
     let release =
         format!("LISP/1 PUBLISH 1\n{theme}\n(ns classic)\n(defn home (data) \"New shop window\")");
     assert!(control(&dir, &release).starts_with("ok 2"));
+    assert!(guest.get("/classic").body.contains("New shop window"));
     assert!(shopper.get("/classic").body.contains("New shop window"));
     assert!(
         shopper

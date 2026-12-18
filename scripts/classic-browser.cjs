@@ -27,6 +27,15 @@ async function exercise(browser) {
   const capture = name => page.screenshot({ path: output + '/' + name + '.png' })
   const button = name => page.getByRole('button', { name, exact: true }).click()
   await open('')
+  // CSS background art can still be decoding when the load event fires.
+  await page.evaluate(async () => {
+    await Promise.all(['art.png', 'books.png'].map(async file => {
+      const image = new Image()
+      image.src = '/classic/' + file
+      await image.decode()
+    }))
+    await new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done)))
+  })
   // Logical pixels in the 2x reference. A single wrapped line moves the next block.
   for (const [selector, x, y] of [
     ['.tabs', 317, 10], ['.bar', 8, 63], ['.pokemon', 8, 110], ['.search', 8, 217],

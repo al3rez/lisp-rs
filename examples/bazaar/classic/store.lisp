@@ -12,23 +12,31 @@
   (str "<a href='" (if (= key "Welcome") "/classic" (str "/classic/search?dept=" key))
        "'" (if (= key active) " aria-current='page'" "") ">" label "</a>"))
 
+(defmacro tabs (active & entries)
+  `(str ,@(seq/map (fn (e) `(tab ,active ,(first e) ,(if (second e) (second e) (first e)))) entries)))
+
 (defn masthead (active)
   (str "<header><a class=badge href=/classic/help>Bazaar · 2000 replica<br>Mock shopping only</a>"
        "<nav aria-label=Stores class=tabs><div class=top>"
-       (tab active "Auctions" "Auctions") (tab active "Art" "Art &amp; Collectibles")
-       (tab active "zShops" "zShops") (tab active "Tools" "Tools &amp; Hardware")
-       (tab active "Garden" "Lawn &amp; Patio")
+       (tabs active ("Auctions") ("Art" "Art &amp; Collectibles") ("zShops")
+                    ("Tools" "Tools &amp; Hardware") ("Garden" "Lawn &amp; Patio"))
        "</div><div class=bottom>"
-       (tab active "Welcome" "Welcome") (tab active "Books" "Books") (tab active "Music" "Music")
-       (tab active "Video" "DVD &amp; Video") (tab active "Electronics" "Electronics")
-       (tab active "Software" "Software") (tab active "Toys" "Toys &amp; Video Games")
+       (tabs active ("Welcome") ("Books") ("Music") ("Video" "DVD &amp; Video")
+                    ("Electronics") ("Software") ("Toys" "Toys &amp; Video Games"))
        "</div></nav>" header))
+
+; Build both safe option labels once. Only the selection depends on the request.
+(defmacro options (selected & names)
+  `(str ,@(seq/map (fn (name)
+    (let ((start (str "<option value='" (html/escape name) "'"))
+          (end (str ">" (if (= name "") "All Products" (html/escape name)) "</option>")))
+      `(if (= ,selected ,name) ,(str start " selected" end) ,(str start end)))) names)))
 
 (defn search-box (q dept)
   (str "<section class=lookup><h2 class=art>Search</h2><form class=search action=/classic/search>"
        "<select name=dept aria-label=Department>"
-       (each '("" "Books" "Music" "Video" "Electronics" "Software" "Toys" "Games" "Tools" "Garden" "Auctions" "Art" "zShops")
-         (fn (d) (str "<option value='" d "'" (if (= d dept) " selected" "") ">" (if (= d "") "All Products" d) "</option>")))
+       (options dept "" "Books" "Music" "Video" "Electronics" "Software" "Toys"
+                     "Games" "Tools" "Garden" "Auctions" "Art" "zShops")
        "</select><div><input name=q aria-label=Keywords maxlength=128 value='" (html/escape q) "'><button class=art>Go!</button></div>"
        "Search of the Day:<br><a href='/classic/search?q=fleece'>fleece</a></form></section>"))
 

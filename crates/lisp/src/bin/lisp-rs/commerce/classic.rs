@@ -1,10 +1,11 @@
 //! Self-contained April 2000 exhibit. No merchant, Stripe or identity APIs.
 use super::{
-    Core, Ctx, Image, Json, Req, Resp, Result, Value, db, field, pages::money, random_token,
-    sha256, to_value,
+    Core, Ctx, Image, Json, PageKey, Req, Resp, Result, Value, db, field, pages::money,
+    random_token, sha256, to_value,
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::json;
+use sha2::{Digest, Sha256};
 use std::sync::{Arc, LazyLock};
 
 const COOKIE: &str = "bz_classic";
@@ -16,6 +17,19 @@ macro_rules! asset {
 }
 static ITEMS: LazyLock<Vec<Json>> = LazyLock::new(|| {
     serde_json::from_str(include_str!(asset!("catalog.json"))).expect("bundled classic catalog")
+});
+
+static SEARCH: LazyLock<Vec<String>> = LazyLock::new(|| {
+    ITEMS
+        .iter()
+        .map(|i| {
+            let text = format!(
+                "{} {} {} {} {}",
+                i["title"], i["maker"], i["format"], i["tags"], i["description"]
+            );
+            text.to_lowercase().replace('é', "e")
+        })
+        .collect()
 });
 
 pub(super) fn install(image: &mut Image) -> Result<()> {
@@ -195,7 +209,8 @@ fn page(core: &mut Core, req: &Req, path: &[&str], session: &Json) -> Result<Res
             let words = q.to_lowercase().replace('é', "e");
             let rows: Vec<_> = ITEMS
                 .iter()
-                .filter(|i| {
+                .zip(SEARCH.iter())
+                .filter(|(i, text)| {
                     let id = i["id"].as_str().unwrap();
                     match path[0] {
                         "wish" => session["wish"][id] == true,
@@ -204,17 +219,11 @@ fn page(core: &mut Core, req: &Req, path: &[&str], session: &Json) -> Result<Res
                             if !dept.is_empty() && !tagged(i, dept) {
                                 return false;
                             }
-                            let text = format!(
-                                "{} {} {} {} {}",
-                                i["title"], i["maker"], i["format"], i["tags"], i["description"]
-                            )
-                            .to_lowercase()
-                            .replace('é', "e");
                             words.split_whitespace().all(|word| text.contains(word))
                         }
                     }
                 })
-                .map(|i| {
+                .map(|(i, _)| {
                     let mut row = listing(i, session);
                     if path[0] == "search" && !department(dept).is_empty() && i["tags"][0] != dept {
                         row["from"] = dept.into();
@@ -326,26 +335,39 @@ pub(super) async fn route(req: Req, ctx: &Arc<Ctx>) -> Resp {
 // All reads and writes run on the same owner as the live Lisp image. A
 // revision is consumed by every mutation, including confirming a checkout.
 fn serve(core: &mut Core, ctx: &Ctx, req: &Req, token: Option<String>) -> Result<Resp> {
-    let parts: Vec<_> = req.path.trim_matches('/').split('/').skip(1).collect();
+    let parts = req.parts(1);
     let now = db::now();
-    let stored: Option<String> = core
-        .db
-        .query_row(
-            "SELECT data FROM classic_sessions WHERE token=?1 AND expires>?2",
-            params![token.as_deref().map(sha256), now],
-            |row| row.get(0),
-        )
-        .optional()?;
-    let mut session = match stored.as_deref() {
-        Some(data) => serde_json::from_str(data)?,
-        None => json!({
-            "rev":0, "cart":{}, "orders":[], "wish":{},
-            "bids":{}, "ratings":{}, "signed":false
-        }),
+    let stored: Option<String> = match &token {
+        Some(key) => core
+            .db
+            .prepare_cached("SELECT data FROM classic_sessions WHERE token=?1 AND expires>?2")?
+            .query_row(params![sha256(key), now], |row| row.get(0))
+            .optional()?,
+        None => None,
+    };
+    let session = || -> Result<Json> {
+        Ok(match stored.as_deref() {
+            Some(data) => serde_json::from_str(data)?,
+            None => json!({"rev":0, "cart":{}, "orders":[], "wish":{},
+                "bids":{}, "ratings":{}, "signed":false}),
+        })
     };
     if req.method != "POST" {
-        return page(core, req, &parts, &session);
+        // Check expiry first. Equal revisions can have different bids and wishlists.
+        let dept = req.query("dept");
+        let key = match &parts[..] {
+            [] | ["item", _] | ["search"] if req.query("q").is_empty() && dept.len() <= 40 => {
+                Some(PageKey::Classic(
+                    req.path.clone(),
+                    dept.to_owned(),
+                    stored.as_ref().map(|s| Sha256::digest(s).into()),
+                ))
+            }
+            _ => None,
+        };
+        return core.catalog_page(key, |c| page(c, req, &parts, &session()?));
     }
+    let mut session = session()?;
     let response = change(req, &parts, &mut session);
     if response.status != 303 {
         return Ok(response);

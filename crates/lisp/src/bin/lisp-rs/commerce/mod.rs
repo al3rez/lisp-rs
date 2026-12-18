@@ -21,10 +21,7 @@ use http_body_util::{BodyExt, Full, Limited};
 use hyper::{
     Request, Response,
     body::{Bytes, Incoming},
-    server::conn::http1,
-    service::service_fn,
 };
-use hyper_util::rt::{TokioIo, TokioTimer};
 use lisp_rs::{Image, Value};
 use pages::Nav;
 use rusqlite::{Connection, OpenFlags};
@@ -32,19 +29,13 @@ use serde_json::{Value as Json, json};
 use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
-    convert::Infallible,
     fs, io,
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     sync::{Arc, mpsc},
-    time::Duration,
 };
 use subtle::ConstantTimeEq;
-use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
-    net::{TcpListener, UnixListener},
-    sync::{Semaphore, oneshot},
-};
+use tokio::sync::{Semaphore, oneshot};
 
 use db::Result;
 
@@ -59,13 +50,6 @@ pub fn field<'a>(form: &'a [(String, String)], key: &str) -> &'a str {
     form.iter()
         .find(|(k, _)| k == key)
         .map_or("", |(_, v)| v.as_str())
-}
-
-pub fn fields<'a>(form: &'a [(String, String)], key: &str) -> Vec<&'a str> {
-    form.iter()
-        .filter(|(k, _)| k == key)
-        .map(|(_, v)| v.as_str())
-        .collect()
 }
 
 use super::{hex_encode, random_token, storage};
@@ -116,12 +100,26 @@ fn clean(text: &str, max: usize, multiline: bool) -> Option<String> {
 
 // ------------------------------------------------------------------ release
 
+#[derive(Hash, PartialEq, Eq)]
+enum PageKey {
+    Classic(String, String, Option<[u8; 32]>),
+    Store([u8; 32]),
+}
+
 struct Release {
     image: Image,
+    pages: HashMap<PageKey, Resp>,
+    design: bool,
     version: i64,
     themes: Vec<String>,
     accents: Vec<String>,
     arts: Vec<String>,
+}
+
+fn pure(image: &mut Image, name: &str, args: &[Value]) -> Result<Value> {
+    image
+        .call_restricted(name, args, &[])
+        .map_err(|e| e.to_string().into())
 }
 
 fn names(image: &Image, global: &str) -> Result<Vec<String>> {
@@ -156,13 +154,12 @@ fn build(source: &str, version: i64) -> Result<Release> {
                 .into(),
         );
     }
-    let ok = image
-        .call_restricted("user/check", &[], &[])
-        .map_err(|e| e.to_string())?;
-    if ok != Value::boolean(true) {
+    if pure(&mut image, "user/check", &[])? != Value::boolean(true) {
         return Err("release check did not return true".into());
     }
     Ok(Release {
+        pages: Default::default(),
+        design: image.lookup("user/design-api").and_then(Value::as_int) == Some(1),
         themes: names(&image, "user/themes")?,
         accents: names(&image, "user/accents")?,
         arts: names(&image, "user/arts")?,
@@ -183,7 +180,7 @@ pub struct Core {
 }
 
 fn to_value(json: &Json) -> Result<Value> {
-    Ok(Value::from_json(&json.to_string())?)
+    Ok(Value::from_json_value(json)?)
 }
 
 impl Core {
@@ -216,38 +213,46 @@ impl Core {
         })
     }
 
+    // Cache only deterministic catalog HTML, at most 8 MiB per release.
+    // A release swap drops every entry. Never replay cookies or redirects.
+    fn catalog_page(
+        &mut self,
+        key: Option<PageKey>,
+        render: impl FnOnce(&mut Self) -> Result<Resp>,
+    ) -> Result<Resp> {
+        let Some(key) = key else { return render(self) };
+        if let Some(hit) = self.release.pages.get(&key) {
+            return Ok(hit.clone());
+        }
+        let result = render(self)?;
+        if result.status == 200 && result.cookies.is_empty() && result.body.len() <= 65536 {
+            let pages = &mut self.release.pages;
+            if pages.len() == 128 {
+                pages.clear();
+            }
+            pages.insert(key, result.clone());
+        }
+        Ok(result)
+    }
+
     fn render(
         &mut self,
+        status: u16,
         view: &str,
         store: &Json,
         mut data: Json,
         cart: Option<&str>,
-    ) -> Result<String> {
+    ) -> Result<Resp> {
         let mut store = store.clone();
-        let count: i64 = match cart {
-            Some(c) => db::cart_lines(
-                &self.db,
-                &cart_key(c, store["id"].as_i64().unwrap_or(0)),
-                store["id"].as_i64().unwrap_or(0),
-            )?
-            .iter()
-            .map(|l| l.quantity)
-            .sum(),
+        let id = store["id"].as_i64().ok_or("missing store")?;
+        let count = match cart {
+            Some(c) => db::cart_count(&self.db, &cart_key(c, id), id)?,
             None => 0,
         };
         store["cart_count"] = count.into();
         store["release"] = self.release.version.into();
-        if matches!(view, "home" | "product" | "cart")
-            && self
-                .release
-                .image
-                .lookup("user/design-api")
-                .and_then(Value::as_int)
-                == Some(1)
-        {
-            let program = self
-                .programs
-                .get(&self.db, store["id"].as_i64().ok_or("missing store")?)?;
+        if self.release.design && matches!(view, "home" | "product" | "cart") {
+            let program = self.programs.get(&self.db, id)?;
             if view == "home" {
                 merchant::Program::catalog(program, &store, &mut data)?;
                 store["query"] = data["query"].clone();
@@ -257,7 +262,7 @@ impl Core {
             }
             store["banner_html"] = data["banner_html"].clone();
         }
-        self.render_page(view, &store, &data)
+        Ok(Resp::html(status, self.render_page(view, &store, &data)?))
     }
 
     fn render_page(&mut self, view: &str, store: &Json, data: &Json) -> Result<String> {
@@ -268,11 +273,7 @@ impl Core {
     }
 
     fn render_lisp(&mut self, name: &str, args: &[Value]) -> Result<String> {
-        let html = self
-            .release
-            .image
-            .call_restricted(name, args, &[])
-            .map_err(|e| e.to_string())?;
+        let html = pure(&mut self.release.image, name, args)?;
         let html = html.as_str().ok_or("render must return a string")?;
         if html.len() > MAX_PAGE {
             return Err("rendered page too large".into());
@@ -281,11 +282,7 @@ impl Core {
     }
 
     fn stylesheet(&mut self) -> Result<String> {
-        let css = self
-            .release
-            .image
-            .call_restricted("user/stylesheet", &[], &[])
-            .map_err(|e| e.to_string())?;
+        let css = pure(&mut self.release.image, "user/stylesheet", &[])?;
         Ok(css
             .as_str()
             .ok_or("stylesheet must return a string")?
@@ -311,11 +308,7 @@ impl Core {
         }
         let version = expected.checked_add(1).ok_or("release counter exhausted")?;
         let candidate = build(source, version)?;
-        if candidate
-            .image
-            .lookup("user/design-api")
-            .and_then(Value::as_int)
-            != Some(1)
+        if !candidate.design
             && self
                 .db
                 .prepare("SELECT 1 FROM designs LIMIT 1")?
@@ -485,7 +478,7 @@ struct Config {
     pending_grace: i64,
 }
 
-struct Ctx {
+pub(super) struct Ctx {
     owner: Owner,
     stripe: Option<stripe::Stripe>,
     mock: Option<Arc<mockpay::Mock>>,
@@ -507,11 +500,16 @@ struct Req {
 }
 
 impl Req {
+    fn parts(&self, skip: usize) -> Vec<&str> {
+        self.path.trim_matches('/').split('/').skip(skip).collect()
+    }
+
     fn query(&self, key: &str) -> &str {
         field(&self.query, key)
     }
 }
 
+#[derive(Clone)]
 pub struct Resp {
     status: u16,
     mime: &'static str,
@@ -722,7 +720,7 @@ async fn read(req: Request<Incoming>) -> std::result::Result<Req, Resp> {
     })
 }
 
-async fn handle(req: Request<Incoming>, ctx: Arc<Ctx>) -> Response<Full<Bytes>> {
+pub(super) async fn handle(req: Request<Incoming>, ctx: Arc<Ctx>) -> Response<Full<Bytes>> {
     let resp = match read(req).await {
         Ok(r) => route(r, &ctx).await,
         Err(resp) => resp,
@@ -734,8 +732,7 @@ async fn route(r: Req, ctx: &Arc<Ctx>) -> Resp {
     let post = r.method == "POST";
     // The mock Stripe API is authenticated by its secret key, like Stripe's.
     if let (Some(mock), Some(rest)) = (&ctx.mock, r.path.strip_prefix("/mock-stripe/")) {
-        let rest: Vec<String> = rest.split('/').map(String::from).collect();
-        let rest: Vec<&str> = rest.iter().map(String::as_str).collect();
+        let rest: Vec<_> = rest.split('/').collect();
         if rest.first() == Some(&"v1") {
             return mock.api(&r, &rest);
         }
@@ -743,14 +740,7 @@ async fn route(r: Req, ctx: &Arc<Ctx>) -> Resp {
     if post && r.path != "/webhooks/stripe" && r.origin.as_deref() != Some(ctx.origin()) {
         return Resp::text(403, "cross-origin form submission rejected");
     }
-    let owned: Vec<String> = r
-        .path
-        .trim_matches('/')
-        .split('/')
-        .map(String::from)
-        .collect();
-    let parts: Vec<&str> = owned.iter().map(String::as_str).collect();
-    match (post, parts.as_slice()) {
+    match (post, r.parts(0).as_slice()) {
         (false, [""]) => {
             ctx.with("landing", |c| {
                 Ok(Resp::html(200, pages::landing(&db::store_slugs(&c.db)?)))
@@ -779,17 +769,8 @@ async fn route(r: Req, ctx: &Arc<Ctx>) -> Resp {
             Some(mock) => mock.page(&r, id),
             None => Resp::not_found(),
         },
-        (_, ["admin", rest @ ..]) => {
-            let rest = rest.iter().map(|s| s.to_string()).collect();
-            admin::admin(r, rest, ctx).await
-        }
-        (_, ["s", slug, rest @ ..]) => {
-            let (slug, rest) = (
-                slug.to_string(),
-                rest.iter().map(|s| s.to_string()).collect(),
-            );
-            storefront::storefront(r, slug, rest, ctx).await
-        }
+        (_, ["admin", ..]) => admin::admin(r, ctx).await,
+        (_, ["s", _, ..]) => storefront::storefront(r, ctx).await,
         _ => Resp::not_found(),
     }
 }
@@ -876,81 +857,31 @@ pub fn serve(
         },
         hashing: Semaphore::new(2),
     });
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(4)
-        .enable_all()
-        .build()?;
-    runtime.block_on(listen(ctx, &dir, port))?;
+    super::server::serve(
+        super::server::Host::Bazaar(ctx),
+        &dir.join("control.sock"),
+        port,
+    )?;
     drop(lock);
     Ok(())
 }
 
-async fn listen(ctx: Arc<Ctx>, dir: &Path, port: u16) -> io::Result<()> {
-    let web = TcpListener::bind(("127.0.0.1", port)).await?;
-    let socket = dir.join("control.sock");
-    let _ = fs::remove_file(&socket);
-    let control = UnixListener::bind(&socket)?;
-    fs::set_permissions(&socket, fs::Permissions::from_mode(0o600))?;
-    println!("http://{}", web.local_addr()?);
-    eprintln!(
-        "event=start payments={:?} webhooks={}",
-        ctx.payments(),
-        ctx.stripe.as_ref().is_some_and(|s| s.has_webhook())
-    );
-    tokio::spawn(storefront::reconcile(ctx.clone()));
-    let connections = Arc::new(Semaphore::new(256));
-    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
-    let mut stop = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
-    loop {
-        tokio::select! {
-            _ = term.recv() => break,
-            _ = stop.recv() => break,
-            accepted = web.accept() => {
-                let Ok((stream, _)) = accepted else { continue };
-                let Ok(permit) = connections.clone().try_acquire_owned() else { continue };
-                let ctx = ctx.clone();
-                tokio::spawn(async move {
-                    let _permit = permit;
-                    let service = service_fn(move |req| {
-                        let ctx = ctx.clone();
-                        async move { Ok::<_, Infallible>(handle(req, ctx).await) }
-                    });
-                    let connection = http1::Builder::new()
-                        .timer(TokioTimer::new())
-                        .header_read_timeout(Duration::from_secs(10))
-                        .max_buf_size(32 * 1024)
-                        .serve_connection(TokioIo::new(stream), service);
-                    let _ = tokio::time::timeout(Duration::from_secs(120), connection).await;
-                });
-            }
-            accepted = control.accept() => {
-                let Ok((mut stream, _)) = accepted else { continue };
-                if !stream.peer_cred().is_ok_and(|c| c.uid() == rustix::process::geteuid().as_raw()) {
-                    continue;
-                }
-                let ctx = ctx.clone();
-                tokio::spawn(async move {
-                    let mut batch = String::new();
-                    {
-                        let mut limited = (&mut stream).take(1 << 20);
-                        let read = limited.read_to_string(&mut batch);
-                        if !matches!(tokio::time::timeout(Duration::from_secs(8), read).await, Ok(Ok(_))) {
-                            return;
-                        }
-                    }
-                    let reply = match ctx.owner.run(move |c| c.control(&batch).map_err(|e| e.to_string())).await {
-                        Some(Ok(v)) => format!("ok {v}\n"),
-                        Some(Err(e)) => format!("error {e}\n"),
-                        None => "error busy\n".into(),
-                    };
-                    let _ = stream.write_all(reply.as_bytes()).await;
-                    let _ = stream.shutdown().await;
-                });
-            }
-        }
+impl Ctx {
+    pub(super) fn start(self: &Arc<Self>) {
+        eprintln!(
+            "event=start payments={:?} webhooks={}",
+            self.payments(),
+            self.stripe.as_ref().is_some_and(|s| s.has_webhook())
+        );
+        tokio::spawn(storefront::reconcile(self.clone()));
     }
-    let _ = fs::remove_file(&socket);
-    Ok(())
+
+    pub(super) async fn control(&self, batch: String) -> std::result::Result<String, String> {
+        self.owner
+            .run(move |c| c.control(&batch).map_err(|e| e.to_string()))
+            .await
+            .unwrap_or_else(|| Err("busy".into()))
+    }
 }
 
 #[cfg(test)]

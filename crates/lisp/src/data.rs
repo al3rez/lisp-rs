@@ -13,15 +13,24 @@ impl Value {
             return Err("JSON input too large".into());
         }
         let mut input = serde_json::Deserializer::from_str(text);
+        let value = Self::decode(&mut input)?;
+        input.end().map_err(|e| e.to_string())?;
+        Ok(value)
+    }
+
+    /// Use the same bounded decoder for structured host data without a text round trip.
+    pub fn from_json_value(value: &Json) -> Output {
+        Self::decode(value)
+    }
+
+    fn decode<'de>(input: impl Deserializer<'de>) -> Output {
         let mut budget = MAX_WEIGHT;
-        let value = JsonInput {
+        JsonInput {
             depth: JSON_DEPTH,
             budget: &mut budget,
         }
-        .deserialize(&mut input)
-        .map_err(|e| e.to_string())?;
-        input.end().map_err(|e| e.to_string())?;
-        Ok(value)
+        .deserialize(input)
+        .map_err(|e| e.to_string())
     }
 
     pub fn to_json(&self) -> Result<String, String> {
@@ -192,23 +201,11 @@ fn render_node(out: &mut String, node: &Value, depth: usize) -> Result<(), Strin
                 return Err("missing HTML tag".into());
             };
             let tag = tag.as_symbol().ok_or("expected a tag symbol")?;
-            if !matches!(
-                tag,
-                "fragment"
-                    | "section"
-                    | "div"
-                    | "span"
-                    | "p"
-                    | "h1"
-                    | "h2"
-                    | "h3"
-                    | "strong"
-                    | "em"
-                    | "small"
-                    | "ul"
-                    | "li"
-                    | "mark"
-            ) {
+            const TAGS: &[&str] = &[
+                "fragment", "section", "div", "span", "p", "h1", "h2", "h3", "strong", "em",
+                "small", "ul", "li", "mark",
+            ];
+            if !TAGS.contains(&tag) {
                 return Err(format!("unsupported HTML tag {tag}"));
             }
             if tag != "fragment" {
@@ -275,8 +272,13 @@ pub const BUILTINS: &[(&str, Native)] = &[
         Ok(Value::string(&args::<1>(xs)?[0].to_json()?))
     }),
     ("html/escape", |xs| {
-        let mut out = String::new();
-        escape_into(&mut out, text(&args::<1>(xs)?[0])?, MAX_WEIGHT)?;
+        let [arg] = args(xs)?;
+        let input = text(arg)?;
+        if !input.contains(['&', '<', '>', '"', '\'']) {
+            return Ok(Value::new(arg.kind.clone()));
+        }
+        let mut out = String::with_capacity(input.len());
+        escape_into(&mut out, input, MAX_WEIGHT)?;
         Ok(Value::string(&out))
     }),
     ("html/render", |xs| {

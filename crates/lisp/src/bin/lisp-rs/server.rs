@@ -1,6 +1,7 @@
 //! All listeners stay local. I/O workers hand bounded, owned messages to a
 //! single image owner. No Lisp object, connection or transaction crosses tasks.
 use super::app::{self, App};
+use super::commerce;
 use super::metrics::Metrics;
 use super::tailnet::Tailnet;
 use http_body_util::{BodyExt, Full, Limited};
@@ -44,8 +45,19 @@ pub enum Access {
     Key(String),
     Tailnet(Tailnet),
 }
+pub enum Host {
+    Lisp(Mode, Access),
+    Bazaar(Arc<commerce::Ctx>),
+}
+
+#[derive(Clone)]
+enum Service {
+    Lisp(Queue, Arc<Access>, Interrupt),
+    Bazaar(Arc<commerce::Ctx>),
+}
+
 pub enum Mode {
-    Demo(Image),
+    Demo(Box<Image>),
     App(Box<App>),
 }
 pub struct Http {
@@ -77,24 +89,16 @@ impl Reply {
             .as_int()
             .filter(|s| matches!(*s, 200 | 201 | 400 | 403 | 404 | 409 | 422 | 500 | 503))
             .ok_or("invalid response status")? as u16;
+        let text = |error| body.as_str().map(String::from).ok_or(error);
         let (mime, body) = match kind.as_str() {
             Some("json") => ("application/json", body.to_json()?),
-            Some("css") => (
-                "text/css; charset=utf-8",
-                body.as_str().ok_or("expected CSS")?.into(),
-            ),
+            Some("css") => ("text/css; charset=utf-8", text("expected CSS")?),
             Some("javascript") => (
                 "text/javascript; charset=utf-8",
-                body.as_str().ok_or("expected JavaScript")?.into(),
+                text("expected JavaScript")?,
             ),
-            Some("html" | "editor") => (
-                "text/html; charset=utf-8",
-                body.as_str().ok_or("expected HTML string")?.into(),
-            ),
-            Some("text") => (
-                "text/plain; charset=utf-8",
-                body.as_str().ok_or("expected text string")?.into(),
-            ),
+            Some("html" | "editor") => ("text/html; charset=utf-8", text("expected HTML string")?),
+            Some("text") => ("text/plain; charset=utf-8", text("expected text string")?),
             _ => return Err("invalid response type".into()),
         };
         if body.len() > 1024 * 1024 {
@@ -183,24 +187,28 @@ impl Mode {
     }
 }
 
-pub fn serve(mode: Mode, path: &Path, port: u16, access: Access) -> io::Result<()> {
+pub fn serve(host: Host, path: &Path, port: u16) -> io::Result<()> {
     app::private_dir(
         path.parent()
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or(Path::new(".")),
     )?;
     // App owns the exclusive directory lock. Recover a stale socket after SIGKILL.
-    if matches!(mode, Mode::App(_))
+    if !matches!(host, Host::Lisp(Mode::Demo(_), _))
         && let Ok(meta) = path.symlink_metadata()
         && meta.file_type().is_socket()
     {
         fs::remove_file(path)?;
     }
     let runtime = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
+        .worker_threads(if matches!(host, Host::Bazaar(_)) {
+            4
+        } else {
+            2
+        })
         .enable_all()
         .build()?;
-    runtime.block_on(listen(mode, path, port, Arc::new(access)))
+    runtime.block_on(listen(host, path, port))
 }
 
 struct SocketGuard<'a>(&'a Path);
@@ -210,29 +218,43 @@ impl Drop for SocketGuard<'_> {
     }
 }
 
-async fn listen(mut mode: Mode, path: &Path, port: u16, access: Arc<Access>) -> io::Result<()> {
+async fn listen(host: Host, path: &Path, port: u16) -> io::Result<()> {
     let web = TcpListener::bind(("127.0.0.1", port)).await?;
     let control = UnixListener::bind(path)?;
     let _guard = SocketGuard(path);
     fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
-    let interrupt = match &mode {
-        Mode::Demo(image) => image.interrupt(),
-        Mode::App(app) => app.interrupt(),
+    let signals = [
+        signal(SignalKind::terminate())?,
+        signal(SignalKind::interrupt())?,
+    ];
+    println!("http://{}", web.local_addr()?);
+    io::stdout().flush()?;
+    let (mut mode, access) = match host {
+        Host::Bazaar(ctx) => {
+            ctx.start();
+            return accept(
+                web,
+                control,
+                Service::Bazaar(ctx),
+                Arc::new(Metrics::new(0)),
+                signals,
+            )
+            .await;
+        }
+        Host::Lisp(mode, access) => (mode, access),
     };
-    let metrics = Arc::new(Metrics::new(match &mode {
-        Mode::App(app) => app.version as u64,
-        Mode::Demo(_) => 0,
-    }));
+    let (interrupt, version) = match &mode {
+        Mode::Demo(image) => (image.interrupt(), 0),
+        Mode::App(app) => (app.interrupt(), app.version as u64),
+    };
+    let metrics = Arc::new(Metrics::new(version));
     let (sender, mut jobs) = mpsc::channel(32);
     let queue = Queue {
         sender,
         metrics: metrics.clone(),
     };
-    let term = signal(SignalKind::terminate())?;
-    let stop = signal(SignalKind::interrupt())?;
-    println!("http://{}", web.local_addr()?);
-    io::stdout().flush()?;
-    let network = tokio::spawn(accept(web, control, queue, access, interrupt, [term, stop]));
+    let service = Service::Lisp(queue, Arc::new(access), interrupt);
+    let network = tokio::spawn(accept(web, control, service, metrics.clone(), signals));
     while let Some(job) = jobs.recv().await {
         mode.dispatch(job, &metrics);
     }
@@ -242,13 +264,18 @@ async fn listen(mut mode: Mode, path: &Path, port: u16, access: Arc<Access>) -> 
 async fn accept(
     web: TcpListener,
     control: UnixListener,
-    queue: Queue,
-    access: Arc<Access>,
-    interrupt: Interrupt,
+    service: Service,
+    metrics: Arc<Metrics>,
     [mut term, mut stop]: [tokio::signal::unix::Signal; 2],
 ) -> io::Result<()> {
     let mut tasks = JoinSet::new();
-    let connections = Arc::new(Semaphore::new(64));
+    let bazaar = matches!(service, Service::Bazaar(_));
+    let connections = Arc::new(Semaphore::new(if bazaar { 256 } else { 64 }));
+    let lifetime = if bazaar {
+        Duration::from_secs(120)
+    } else {
+        IO_TIMEOUT
+    };
     let editors = Arc::new(Semaphore::new(4));
     let mut retry_web = tokio::time::Instant::now();
     let mut retry_control = retry_web;
@@ -264,20 +291,19 @@ async fn accept(
                 web.accept().await
             } => {
                 let Ok((stream, _)) = connection else {
-                    queue.metrics.accept_errors.inc();
+                    metrics.accept_errors.inc();
                     retry_web = tokio::time::Instant::now() + Duration::from_millis(100);
                     continue;
                 };
                 let Ok(permit) = connections.clone().try_acquire_owned() else {
-                    queue.metrics.saturated.inc();
+                    metrics.saturated.inc();
                     continue;
                 };
-                let queue = queue.clone();
-                let access = access.clone();
+                let service = service.clone();
+                let metrics = metrics.clone();
                 tasks.spawn(async move {
                     let _permit = permit;
-                    let metrics = queue.metrics.clone();
-                    match timeout(IO_TIMEOUT, connection_http(stream,queue,access)).await {
+                    match timeout(lifetime, connection_http(stream,service)).await {
                         Ok(Ok(())) => {}
                         Ok(Err(e)) if !e.is_timeout() => metrics.transport_errors.inc(),
                         _ => metrics.timeouts.inc(),
@@ -289,29 +315,31 @@ async fn accept(
                 control.accept().await
             } => {
                 let Ok((stream, _)) = connection else {
-                    queue.metrics.accept_errors.inc();
+                    metrics.accept_errors.inc();
                     retry_control = tokio::time::Instant::now() + Duration::from_millis(100);
                     continue;
                 };
                 let Ok(permit) = editors.clone().try_acquire_owned() else {
-                    queue.metrics.saturated.inc();
+                    metrics.saturated.inc();
                     continue;
                 };
                 if !stream.peer_cred().is_ok_and(|cred| cred.uid() == rustix::process::geteuid().as_raw()) {
                     continue;
                 }
-                let queue = queue.clone();
-                let interrupt = interrupt.clone();
+                let service = service.clone();
                 tasks.spawn(async move {
                     let _permit = permit;
-                    let _ = timeout(IO_TIMEOUT, control_batch(stream,queue,interrupt)).await;
+                    let _ = timeout(IO_TIMEOUT, control_batch(stream,service)).await;
                 });
             }
         }
     }
     drop(web);
     drop(control);
-    drop(queue);
+    drop(service);
+    if bazaar {
+        return Ok(());
+    }
     let _ = timeout(IO_TIMEOUT, async {
         while tasks.join_next().await.is_some() {}
     })
@@ -321,24 +349,29 @@ async fn accept(
 
 async fn connection_http(
     stream: tokio::net::TcpStream,
-    queue: Queue,
-    access: Arc<Access>,
+    service: Service,
 ) -> Result<(), hyper::Error> {
+    let bazaar = matches!(service, Service::Bazaar(_));
     let service = service_fn(move |req| {
-        let queue = queue.clone();
-        let access = access.clone();
+        let service = service.clone();
         async move {
-            let start = std::time::Instant::now();
-            let reply = handle(req, &queue, access).await;
-            queue.metrics.response(reply.status, start.elapsed());
-            Ok::<_, Infallible>(reply.response())
+            let response = match service {
+                Service::Bazaar(ctx) => commerce::handle(req, ctx).await,
+                Service::Lisp(queue, access, _) => {
+                    let start = std::time::Instant::now();
+                    let reply = handle(req, &queue, access).await;
+                    queue.metrics.response(reply.status, start.elapsed());
+                    reply.response()
+                }
+            };
+            Ok::<_, Infallible>(response)
         }
     });
     http1::Builder::new()
-        .keep_alive(false)
+        .keep_alive(bazaar)
         .timer(TokioTimer::new())
-        .header_read_timeout(Duration::from_secs(3))
-        .max_buf_size(16384)
+        .header_read_timeout(Duration::from_secs(if bazaar { 10 } else { 3 }))
+        .max_buf_size(if bazaar { 32768 } else { 16384 })
         .serve_connection(TokioIo::new(stream), service)
         .await
 }
@@ -433,38 +466,40 @@ async fn handle(req: Request<Incoming>, queue: &Queue, access: Arc<Access>) -> R
         .unwrap_or_else(|_| Reply::text(503, "shutting down"))
 }
 
-async fn control_batch(
-    mut stream: tokio::net::UnixStream,
-    queue: Queue,
-    interrupt: Interrupt,
-) -> io::Result<()> {
+async fn control_batch(mut stream: tokio::net::UnixStream, service: Service) -> io::Result<()> {
     let mut source = String::new();
     (&mut stream)
         .take(MAX_CONTROL + 1)
         .read_to_string(&mut source)
         .await?;
-    let (tx, rx) = oneshot::channel();
-    let reply = if source.len() as u64 > MAX_CONTROL {
-        "error batch too large".into()
-    } else if source.trim() == "LISP/1 CANCEL" {
-        // Bypass the queue so even a busy interpreter can be interrupted.
-        queue.metrics.interrupts.inc();
-        interrupt.cancel();
-        "ok interrupt requested".into()
-    } else if source.trim() == "LISP/1 METRICS" {
-        let depth = queue.sender.max_capacity() - queue.sender.capacity();
-        format!("ok {}", queue.metrics.render(depth).trim_end())
-    } else if !queue.push(Job::Control(source, tx)) {
-        "error busy".into()
-    } else {
-        match rx.await {
-            Ok(Ok(v)) => format!("ok {v}"),
-            Ok(Err(e)) => format!("error {e}"),
-            Err(_) => "error shutting down".into(),
-        }
+    let reply = match service {
+        _ if source.len() as u64 > MAX_CONTROL => Err("batch too large".into()),
+        Service::Bazaar(ctx) => ctx.control(source).await,
+        Service::Lisp(queue, _, interrupt) => match source.trim() {
+            "LISP/1 CANCEL" => {
+                queue.metrics.interrupts.inc();
+                interrupt.cancel();
+                Ok("interrupt requested".into())
+            }
+            "LISP/1 METRICS" => {
+                let depth = queue.sender.max_capacity() - queue.sender.capacity();
+                Ok(queue.metrics.render(depth).trim_end().to_owned())
+            }
+            _ => {
+                let (tx, rx) = oneshot::channel();
+                if queue.push(Job::Control(source, tx)) {
+                    rx.await.unwrap_or_else(|_| Err("shutting down".into()))
+                } else {
+                    Err("busy".into())
+                }
+            }
+        },
     };
-    stream.write_all(reply.as_bytes()).await?;
-    stream.write_all(b"\n").await?;
+    let message = match reply {
+        Ok(v) => format!("ok {v}\n"),
+        Err(e) => format!("error {e}\n"),
+    };
+    stream.write_all(message.as_bytes()).await?;
     stream.shutdown().await
 }
 

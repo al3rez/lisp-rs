@@ -277,3 +277,59 @@ fn composable_html_escapes_at_the_render_boundary() {
         "(4 9)"
     );
 }
+
+#[test]
+fn integer_calls_preserve_overflow_errors_and_rebinding() {
+    let mut image = Image::new();
+    eval(
+        &mut image,
+        "(defn step (x) (+ x 1)) (defn zero (x) (= x 0))",
+    );
+    let mut fork = image.clone();
+    for n in [0, -7, i64::MAX - 1] {
+        assert_eq!(
+            image.call("user/step", &[Value::int(n)]).unwrap(),
+            Value::int(n + 1)
+        );
+    }
+    assert_eq!(
+        image.call("user/zero", &[Value::string("0")]).unwrap(),
+        Value::boolean(false)
+    );
+    for (bad, message) in [
+        (Value::int(i64::MAX), "integer overflow"),
+        (Value::nil(), "expected integer"),
+    ] {
+        let e = image.call("user/step", &[bad]).unwrap_err().to_string();
+        assert!(e.contains(message) && e.contains("test.lisp"), "{e}");
+    }
+    image.register("core/+", |_| Ok(Value::int(8)));
+    assert_eq!(
+        image.call("user/step", &[Value::int(0)]).unwrap(),
+        Value::int(8)
+    );
+    assert_eq!(
+        fork.call("user/step", &[Value::int(0)]).unwrap(),
+        Value::int(1)
+    );
+    image.bind("core/+", Value::nil());
+    assert!(image.call("user/step", &[Value::int(1)]).is_err());
+}
+
+#[test]
+fn tail_loop_rechecks_the_closure_and_rotates_arguments() {
+    assert_eq!(
+        result(
+            "(defn rotate (n x y) (if (= n 0) (list x y)
+        (let ((left y) (right x)) (rotate (- n 1) left right)))) (rotate 10001 1 2)"
+        ),
+        "(2 1)"
+    );
+    assert_eq!(
+        result(
+            "(defn make (n) (fn (x) (if (= x 0) n (do (set! go (make (+ n 1))) (go (- x 1))))))
+        (def go (make 0)) (go 99)"
+        ),
+        "99"
+    );
+}

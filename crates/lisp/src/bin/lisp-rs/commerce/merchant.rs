@@ -1,7 +1,7 @@
 //! A closed, typed subset of Lisp for untrusted store programs. Validate
 //! both branches before compilation. There are no dynamic calls, loops,
 //! user-defined macros, mutation, raw markup, imports or host capabilities.
-use super::{Image, Json, Result, Value, db, slug_ok};
+use super::{Image, Json, Result, Value, db, pure, slug_ok};
 use rusqlite::OptionalExtension;
 use std::collections::HashSet;
 
@@ -72,21 +72,10 @@ fn expression(v: &Value, env: Env, depth: usize) -> Result<Type> {
     let check = |arg: &Value, t| require(arg, env, t, depth + 1);
     match (head.as_symbol().unwrap_or(""), args) {
         ("element", [tag, children @ ..]) => {
-            if !matches!(
-                tag.as_symbol(),
-                Some(
-                    "p" | "span"
-                        | "strong"
-                        | "em"
-                        | "small"
-                        | "mark"
-                        | "div"
-                        | "h2"
-                        | "h3"
-                        | "ul"
-                        | "li"
-                )
-            ) {
+            const TAGS: &[&str] = &[
+                "p", "span", "strong", "em", "small", "mark", "div", "h2", "h3", "ul", "li",
+            ];
+            if !tag.as_symbol().is_some_and(|t| TAGS.contains(&t)) {
                 return invalid(tag, "unsupported element");
             }
             for child in children {
@@ -280,14 +269,8 @@ impl Program {
         if !self.0.accepts(name, args.len()) {
             return Ok(Json::Null);
         }
-        let nodes = self
-            .0
-            .call_restricted(name, args, &[])
-            .map_err(|e| e.to_string())?;
-        let html = self
-            .0
-            .call_restricted("html/render", &[nodes], &[])
-            .map_err(|e| e.to_string())?;
+        let nodes = pure(&mut self.0, name, args)?;
+        let html = pure(&mut self.0, "html/render", &[nodes])?;
         let text = html.as_str().ok_or("expected rendered component")?;
         Ok(text.into())
     }
@@ -326,12 +309,7 @@ impl Program {
             if data["sorted"] != true
                 && let Some(live) = program.as_deref_mut()
                 && live.0.accepts("user/featured", 3)
-                && live
-                    .0
-                    .call_restricted("user/featured", &args(&p), &[])
-                    .map_err(|e| e.to_string())?
-                    .as_bool()
-                    == Some(true)
+                && pure(&mut live.0, "user/featured", &args(&p))?.as_bool() == Some(true)
             {
                 picks.push(p);
             } else {
@@ -360,14 +338,8 @@ impl Program {
     pub fn offer(&mut self, subtotal: i64, quantity: i64) -> Result<Offer> {
         let mut offer = Offer::default();
         if self.0.accepts("user/promotion", 2) {
-            let effects = self
-                .0
-                .call_restricted(
-                    "user/promotion",
-                    &[Value::int(subtotal), Value::int(quantity)],
-                    &[],
-                )
-                .map_err(|e| e.to_string())?;
+            let args = [Value::int(subtotal), Value::int(quantity)];
+            let effects = pure(&mut self.0, "user/promotion", &args)?;
             for effect in effects.as_list().ok_or("invalid promotion")? {
                 match (effect.as_int(), effect.as_bool()) {
                     (Some(p @ 1..=99), _) => offer.percent = p,

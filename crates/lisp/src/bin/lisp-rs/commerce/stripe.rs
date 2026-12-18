@@ -53,15 +53,7 @@ impl Stripe {
         Ok(value)
     }
 
-    fn post(
-        &self,
-        path: &str,
-        form: &[(String, String)],
-        key: Option<&str>,
-    ) -> reqwest::RequestBuilder {
-        let body = form_urlencoded::Serializer::new(String::new())
-            .extend_pairs(form)
-            .finish();
+    fn post(&self, path: &str, body: String, key: Option<&str>) -> reqwest::RequestBuilder {
         let mut request = self
             .client
             .post(format!("{}{path}", self.base))
@@ -73,8 +65,8 @@ impl Stripe {
         request
     }
 
-    pub async fn create_session(&self, form: &[(String, String)], key: &str) -> Result<Json> {
-        self.send(self.post("/v1/checkout/sessions", form, Some(key)))
+    pub async fn create_session(&self, body: String, key: &str) -> Result<Json> {
+        self.send(self.post("/v1/checkout/sessions", body, Some(key)))
             .await
     }
 
@@ -93,20 +85,20 @@ impl Stripe {
         if !valid_id(id, "cs_") {
             return Err("invalid session id".into());
         }
-        self.send(self.post(&format!("/v1/checkout/sessions/{id}/expire"), &[], None))
-            .await
+        self.send(self.post(
+            &format!("/v1/checkout/sessions/{id}/expire"),
+            String::new(),
+            None,
+        ))
+        .await
     }
 
     pub async fn refund(&self, intent: &str, key: &str) -> Result<Json> {
         if !valid_id(intent, "pi_") {
             return Err("invalid payment intent".into());
         }
-        self.send(self.post(
-            "/v1/refunds",
-            &[("payment_intent".into(), intent.into())],
-            Some(key),
-        ))
-        .await
+        self.send(self.post("/v1/refunds", format!("payment_intent={intent}"), Some(key)))
+            .await
     }
 
     pub fn has_webhook(&self) -> bool {

@@ -5,6 +5,13 @@ use crate::{
 };
 use std::rc::Rc;
 
+#[derive(Clone, Default)]
+pub(crate) struct Scratch {
+    stack: Vec<Value>,
+    frames: Vec<Frame>,
+}
+
+#[derive(Clone)]
 struct Frame {
     function: Rc<Closure>,
     base: usize,
@@ -59,13 +66,24 @@ impl Frame {
 pub(crate) fn run(
     tx: &mut Transaction,
     function: Rc<Closure>,
-    mut stack: Vec<Value>,
+    args: &[Value],
     at: &Span,
 ) -> Result<Value> {
-    let mut frames = vec![Frame::enter(function, &mut stack, 0, at)?];
+    let Scratch {
+        mut stack,
+        mut frames,
+    } = std::mem::take(&mut tx.image.scratch);
+    stack.extend_from_slice(args);
+    frames.push(Frame::enter(function, &mut stack, 0, at)?);
     loop {
         let mut e = match execute(tx, &mut frames, &mut stack) {
-            Ok(value) => return Ok(value),
+            Ok(value) => {
+                // Retain only small, empty buffers, never a value or a closure.
+                if stack.capacity() <= 4096 && frames.capacity() <= 128 {
+                    tx.image.scratch = Scratch { stack, frames };
+                }
+                return Ok(value);
+            }
             Err(e) => e,
         };
         if !e.fatal
@@ -113,9 +131,26 @@ fn execute(tx: &mut Transaction, frames: &mut Vec<Frame>, stack: &mut Vec<Value>
             Op::Constant(value) => stack.push(value.clone()),
             Op::Load(place) => stack.push(frame.load(stack, *place)),
             Op::StoreLocal(i) => stack[frame.base + i] = stack.pop().unwrap(),
-            Op::Global(slot) => {
+            Op::Global(slot, hint) => {
                 let i = slot.resolve(tx.image, at)?;
-                let value = tx.image.slots[i]
+                let binding = &tx.image.slots[i];
+                // Fuse load, literal and call without crossing an interrupt poll.
+                const COST: usize = 3 * size_of::<Value>();
+                if let Some((local, rhs)) = hint
+                    && let Some(op) = binding.integer
+                    && tx.fuel % 1024 > 3
+                    && tx.work >= COST
+                    && stack.len() <= 262_144 - 3
+                    && let Some(lhs) = stack[frame.base + local].as_int()
+                    && let Some(result) = op(lhs, *rhs)
+                {
+                    tx.fuel -= 3;
+                    tx.work -= COST;
+                    frame.ip += 3;
+                    stack.push(result);
+                    continue;
+                }
+                let value = binding
                     .value
                     .as_ref()
                     .ok_or_else(|| at.error(format!("unbound global {}", slot.name)))?;
@@ -197,6 +232,21 @@ fn execute(tx: &mut Transaction, frames: &mut Vec<Frame>, stack: &mut Vec<Value>
                         stack.push(result.checked(at)?);
                     }
                     Kind::Function(function) => {
+                        // Only loop on the actual closure. A redefined global or a
+                        // different capture of the same code must still enter normally.
+                        if *tail
+                            && Rc::ptr_eq(function, &frame.function)
+                            && !function.code.rest
+                            && *argc == function.code.arity
+                        {
+                            for i in 0..*argc {
+                                stack.swap(frame.base + i, pos + 1 + i);
+                            }
+                            stack.truncate(frame.base + *argc);
+                            stack.resize_with(frame.base + frame.function.code.locals, Value::nil);
+                            frame.ip = 0;
+                            continue;
+                        }
                         let function = function.clone();
                         if function.code.rest {
                             tx.charge(argc * size_of::<Value>(), at)?;

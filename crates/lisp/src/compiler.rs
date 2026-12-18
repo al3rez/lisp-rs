@@ -93,7 +93,9 @@ impl Compiler<'_, '_> {
     fn emit(&mut self, op: Op, at: &Span) {
         if self.tx.strict {
             match &op {
-                Op::Global(g) | Op::Set(g) => self.tx.references.push((g.index, false, at.clone())),
+                Op::Global(g, _) | Op::Set(g) => {
+                    self.tx.references.push((g.index, false, at.clone()))
+                }
                 Op::Transformer(g) => self.tx.references.push((g.index, true, at.clone())),
                 _ => {}
             }
@@ -158,7 +160,7 @@ impl Compiler<'_, '_> {
                 .checked_sub(1)
                 .ok_or_else(|| at.error("macro expansion limit exceeded"))?;
             self.tx.charge(form.weight, at)?;
-            let args = form.as_list().unwrap()[1..].to_vec();
+            let args = &form.as_list().unwrap()[1..];
             form = vm::run(self.tx, transformer, args, at).map_err(|mut e| {
                 e.trace
                     .push((format!("expansion of {qualified}").into(), at.clone()));
@@ -179,7 +181,7 @@ impl Compiler<'_, '_> {
                 if name == "core" && self.tx.image.standard_end != 0 {
                     return Err(at.error("core is reserved for the standard library"));
                 }
-                self.tx.ns = name.into();
+                self.tx.ns = name.to_owned().into();
                 return Ok(Value::symbol(name));
             }
             Some(op @ ("def" | "defonce" | "defmacro")) => {
@@ -211,7 +213,7 @@ impl Compiler<'_, '_> {
         self.scopes.push(Scope::new(&label));
         self.expr(expr, true, at)?;
         let code = self.finish(at)?;
-        let value = vm::run(self.tx, Closure::closed(code), vec![], at)?;
+        let value = vm::run(self.tx, Closure::closed(code), &[], at)?;
         if let Some(i) = def {
             self.tx.edit(i).value = Some(value.clone());
         }
@@ -286,7 +288,7 @@ impl Compiler<'_, '_> {
             Kind::Symbol(name) => {
                 let op = match self.resolve(name, at)? {
                     Some(p) => Op::Load(p),
-                    None => Op::Global(self.tx.global(name, at)?),
+                    None => Op::Global(self.tx.global(name, at)?, None),
                 };
                 self.emit(op, at);
             }
@@ -354,8 +356,20 @@ impl Compiler<'_, '_> {
                 return Err(at.error("definitions and ns require top level"));
             }
             _ => {
+                let start = self.current().code.ops.len();
                 for x in xs {
                     self.expr(x, false, at)?;
+                }
+                // Keep the ordinary instruction stream as the fallback for rebindings,
+                // non-integers, overflow, and exact budget errors.
+                if args.len() == 2
+                    && let [
+                        (Op::Global(_, hint), _),
+                        (Op::Load(Place::Local(i)), _),
+                        (Op::Constant(rhs), _),
+                    ] = &mut self.current().code.ops[start..]
+                {
+                    *hint = rhs.as_int().map(|n| (*i, n));
                 }
                 self.emit(
                     Op::Call {

@@ -65,12 +65,11 @@ fn random_token() -> io::Result<String> {
 
 fn read_source(path: &str) -> io::Result<String> {
     let mut text = String::new();
+    let mut read = |input: &mut dyn Read| input.take(1048577).read_to_string(&mut text);
     if path == "-" {
-        io::stdin().take(1048577).read_to_string(&mut text)?;
+        read(&mut io::stdin())?;
     } else {
-        fs::File::open(path)?
-            .take(1048577)
-            .read_to_string(&mut text)?;
+        read(&mut fs::File::open(path)?)?;
     }
     if text.len() > 1048576 {
         return Err(io::Error::other("source exceeds 1 MiB"));
@@ -89,10 +88,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         [cmd, file, socket] if cmd == "serve" => {
             image.eval(file, &read_source(file)?)?;
             server::serve(
-                server::Mode::Demo(image),
+                server::Host::Lisp(server::Mode::Demo(Box::new(image)), server::Access::Demo),
                 Path::new(socket),
                 0,
-                server::Access::Demo,
             )?;
         }
         #[cfg(unix)]
@@ -110,10 +108,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             };
             let (application, token) = app::App::open(file, path)?;
             server::serve(
-                server::Mode::App(Box::new(application)),
+                server::Host::Lisp(
+                    server::Mode::App(Box::new(application)),
+                    policy.map_or(server::Access::Key(token), server::Access::Tailnet),
+                ),
                 &path.join("control.sock"),
                 port,
-                policy.map_or(server::Access::Key(token), server::Access::Tailnet),
             )?;
         }
         #[cfg(unix)]
@@ -168,14 +168,12 @@ fn repl(image: &mut Image) -> Result<(), Box<dyn std::error::Error>> {
     let mut failed = false;
     loop {
         if interactive {
-            print!(
-                "{}",
-                if source.is_empty() {
-                    "user> "
-                } else {
-                    "....> "
-                }
-            );
+            let prompt = if source.is_empty() {
+                "user> "
+            } else {
+                "....> "
+            };
+            print!("{prompt}");
             io::stdout().flush()?;
         }
         let eof = stdin.read_line(&mut source)? == 0;

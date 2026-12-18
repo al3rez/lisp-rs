@@ -159,3 +159,19 @@ fn json_rejects_ambiguous_keys_and_limits_expansion() {
         assert_eq!(Value::from_json(&n.to_string()).unwrap(), Value::int(n));
     }
 }
+
+#[test]
+fn structured_json_and_text_agree_on_values_and_limits() {
+    let mut data = serde_json::json!({"items":[null,true,-1,"a < b",{"name":"café"}]});
+    assert_eq!(
+        Value::from_json_value(&data).unwrap(),
+        Value::from_json(&data.to_string()).unwrap()
+    );
+    for _ in 0..48 {
+        data = serde_json::Value::Array(vec![data]);
+    }
+    for bad in [data, serde_json::json!(0.5), serde_json::json!(u64::MAX)] {
+        assert!(Value::from_json_value(&bad).is_err());
+        assert!(Value::from_json(&bad.to_string()).is_err());
+    }
+}

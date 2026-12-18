@@ -145,15 +145,25 @@ pub fn check(db: &Connection) -> Result<()> {
     super::storage::check(db, SCHEMA)
 }
 
-pub fn live_release(db: &Connection) -> Result<(i64, String)> {
-    Ok(db.query_row(
-        "SELECT version, source FROM live JOIN releases USING(version) WHERE id=1",
-        [],
-        |r| Ok((r.get(0)?, r.get(1)?)),
-    )?)
+// Declarations keep each SQL statement next to its Rust argument and row
+// types. Bind parameters in argument order and reuse the owner's prepared SQL.
+macro_rules! read {
+    ($name:ident($db:ident $(, $arg:ident: $ty:ty)*) -> $out:ty,
+        $mode:ident $sql:expr, $row:expr) => {
+        pub fn $name($db: &Connection, $($arg: $ty),*) -> Result<$out> {
+            let mut stmt = $db.prepare_cached(&$sql)?;
+            read!(@$mode stmt, params![$($arg),*], $row)
+        }
+    };
+    (@one $q:ident, $args:expr, $row:expr) => { Ok($q.query_row($args, $row)?) };
+    (@optional $q:ident, $args:expr, $row:expr) => { Ok($q.query_row($args, $row).optional()?) };
+    (@many $q:ident, $args:expr, $row:expr) => {
+        Ok($q.query_map($args, $row)?.collect::<rusqlite::Result<_>>()?)
+    };
 }
 
-// ---------------------------------------------------------------- accounts
+read!(live_release(db) -> (i64, String),
+    one "SELECT version, source FROM live JOIN releases USING(version) WHERE id=1", |r| r.try_into());
 
 pub struct Session {
     pub store: i64,
@@ -161,19 +171,17 @@ pub struct Session {
 }
 
 pub fn session(db: &Connection, hashed: &str) -> Result<Option<Session>> {
-    Ok(db
-        .query_row(
-            "SELECT st.id, s.csrf FROM sessions s
-             JOIN stores st ON st.merchant = s.merchant
-             WHERE s.token=? AND s.expires>?",
-            params![hashed, now()],
-            |r| {
-                Ok(Session {
-                    store: r.get(0)?,
-                    csrf: r.get(1)?,
-                })
-            },
-        )
+    let mut stmt = db.prepare_cached(
+        "SELECT st.id, s.csrf FROM sessions s JOIN stores st ON st.merchant=s.merchant
+         WHERE s.token=? AND s.expires>?",
+    )?;
+    Ok(stmt
+        .query_row((hashed, now()), |r| {
+            Ok(Session {
+                store: r.get(0)?,
+                csrf: r.get(1)?,
+            })
+        })
         .optional()?)
 }
 
@@ -186,15 +194,8 @@ pub fn start_session(db: &Connection, merchant: i64, hashed: &str, csrf: &str) -
     Ok(())
 }
 
-pub fn password_hash(db: &Connection, email: &str) -> Result<Option<(i64, String)>> {
-    Ok(db
-        .query_row(
-            "SELECT id, password FROM merchants WHERE email=?",
-            [email],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .optional()?)
-}
+read!(password_hash(db, email: &str) -> Option<(i64, String)>,
+    optional "SELECT id, password FROM merchants WHERE email=?", |r| r.try_into());
 
 pub struct NewStore<'a> {
     pub email: &'a str,
@@ -262,7 +263,8 @@ fn store_where(db: &Connection, clause: &str, key: impl rusqlite::ToSql) -> Resu
                        FROM stores WHERE {clause}"
     );
     Ok(db
-        .query_row(&sql, [key], |r| {
+        .prepare_cached(&sql)?
+        .query_row([key], |r| {
             Ok(fields_json!(r,
                 id:i64, slug:String, name:String, headline:String, theme:String,
                 accent:String, shipping:i64, free_over:i64, published:bool,
@@ -330,27 +332,16 @@ fn product_row(db: &Connection, r: &rusqlite::Row) -> rusqlite::Result<Json> {
 
 const PRODUCTS: &str = "SELECT id,handle,title,description,art,status FROM products WHERE store=?";
 
-/// All products for the admin, or only active ones for the storefront.
-pub fn products(db: &Connection, store: i64, active_only: bool) -> Result<Vec<Json>> {
-    let sql = format!("{PRODUCTS} AND (?=0 OR status='active') ORDER BY created DESC,id DESC");
-    let mut q = db.prepare_cached(&sql)?;
-    let rows = q.query_map((store, active_only), |r| product_row(db, r))?;
-    Ok(rows.collect::<rusqlite::Result<_>>()?)
-}
+// All products for the admin, or only active ones for the storefront.
+read!(products(db, store: i64, active_only: bool) -> Vec<Json>,
+    many format!("{PRODUCTS} AND (?=0 OR status='active') ORDER BY created DESC,id DESC"),
+    |r| product_row(db, r));
 
-pub fn product(db: &Connection, store: i64, id: i64) -> Result<Option<Json>> {
-    let sql = format!("{PRODUCTS} AND id=?");
-    Ok(db
-        .query_row(&sql, (store, id), |r| product_row(db, r))
-        .optional()?)
-}
+read!(product(db, store: i64, id: i64) -> Option<Json>,
+    optional format!("{PRODUCTS} AND id=?"), |r| product_row(db, r));
 
-pub fn product_by_handle(db: &Connection, store: i64, handle: &str) -> Result<Option<Json>> {
-    let sql = format!("{PRODUCTS} AND handle=? AND status='active'");
-    Ok(db
-        .query_row(&sql, (store, handle), |r| product_row(db, r))
-        .optional()?)
-}
+read!(product_by_handle(db, store: i64, handle: &str) -> Option<Json>,
+    optional format!("{PRODUCTS} AND handle=? AND status='active'"), |r| product_row(db, r));
 
 pub struct ProductInput {
     pub title: String,
@@ -456,13 +447,8 @@ pub fn ensure_cart(db: &Connection, token: &str, store: i64) -> Result<()> {
     Ok(())
 }
 
-pub fn cart_store(db: &Connection, token: &str) -> Result<Option<i64>> {
-    Ok(db
-        .query_row("SELECT store FROM carts WHERE token=?", [token], |r| {
-            r.get(0)
-        })
-        .optional()?)
-}
+read!(cart_store(db, token: &str) -> Option<i64>,
+    optional "SELECT store FROM carts WHERE token=?", |r| r.get(0));
 
 /// Add to a cart only if the variant belongs to an active product of this store.
 pub fn add_to_cart(
@@ -523,26 +509,20 @@ pub struct Line {
     pub stock: Option<i64>,
 }
 
-pub fn cart_lines(db: &Connection, token: &str, store: i64) -> Result<Vec<Line>> {
-    let mut q = db.prepare(
-        "SELECT v.id, p.title || CASE WHEN v.name='' THEN '' ELSE ' — ' || v.name END,
-                v.price, c.quantity, v.stock,p.handle,p.art
-         FROM cart_items c JOIN variants v ON v.id=c.variant JOIN products p ON p.id=v.product
-         WHERE c.cart=? AND p.store=? AND p.status='active' ORDER BY p.title, v.position",
-    )?;
-    let rows = q.query_map(params![token, store], |r| {
-        Ok(Line {
-            variant: r.get(0)?,
-            title: r.get(1)?,
-            price: r.get(2)?,
-            quantity: r.get(3)?,
-            stock: r.get(4)?,
-            handle: r.get(5)?,
-            art: r.get(6)?,
-        })
-    })?;
-    Ok(rows.collect::<rusqlite::Result<_>>()?)
-}
+read!(cart_lines(db, token: &str, store: i64) -> Vec<Line>,
+many "SELECT v.id, p.title || CASE WHEN v.name='' THEN '' ELSE ' — ' || v.name END,
+                 v.price, c.quantity, v.stock,p.handle,p.art
+          FROM cart_items c JOIN variants v ON v.id=c.variant JOIN products p ON p.id=v.product
+          WHERE c.cart=? AND p.store=? AND p.status='active' ORDER BY p.title, v.position",
+|row| {
+    let (variant, title, price, quantity, stock, handle, art) = row.try_into()?;
+    Ok(Line {variant, title, price, quantity, stock, handle, art})
+});
+
+read!(cart_count(db, token: &str, store: i64) -> i64,
+    one "SELECT COALESCE(SUM(c.quantity),0) FROM cart_items c
+         JOIN variants v ON v.id=c.variant JOIN products p ON p.id=v.product
+         WHERE c.cart=? AND p.store=? AND p.status='active'", |r| r.get(0));
 
 pub fn shipping_for(store: &Json, subtotal: i64) -> i64 {
     let free = store["free_over"].as_i64().unwrap_or(0);
@@ -730,34 +710,23 @@ pub fn mark_paid(
     Ok(Ok(true))
 }
 
-pub fn mark_refunded(db: &Connection, order: i64) -> Result<bool> {
-    Ok(db.execute(
-        "UPDATE orders SET status='refunded' WHERE id=? AND status='paid'",
-        [order],
-    )? == 1)
+// A replay or a transition from an ineligible state changes no rows.
+macro_rules! transition {
+    ($name:ident($($arg:ident: $ty:ty),+), $sql:literal, $($binding:expr),+) => {
+        pub fn $name(db: &Connection, $($arg: $ty),+) -> Result<bool> {
+            Ok(db.prepare_cached($sql)?.execute(params![$($binding),+])? == 1)
+        }
+    };
 }
 
-pub fn mark_refunded_by_intent(db: &Connection, intent: &str) -> Result<bool> {
-    Ok(db.execute(
-        "UPDATE orders SET status='refunded' WHERE payment_intent=? AND status='paid'",
-        [intent],
-    )? == 1)
-}
-
-pub fn fulfil(db: &Connection, store: i64, order: i64, tracking: &str) -> Result<bool> {
-    Ok(db.execute(
-        "UPDATE orders SET fulfillment='fulfilled', tracking=?
-         WHERE id=? AND store=? AND status='paid'",
-        params![tracking, order, store],
-    )? == 1)
-}
-
-pub fn first_event(db: &Connection, id: &str) -> Result<bool> {
-    Ok(db.execute(
-        "INSERT OR IGNORE INTO events VALUES(?,?)",
-        params![id, now()],
-    )? == 1)
-}
+transition!(mark_refunded(order: i64),
+    "UPDATE orders SET status='refunded' WHERE id=? AND status='paid'", order);
+transition!(mark_refunded_by_intent(intent: &str),
+    "UPDATE orders SET status='refunded' WHERE payment_intent=? AND status='paid'", intent);
+transition!(fulfil(store: i64, order: i64, tracking: &str),
+    "UPDATE orders SET fulfillment='fulfilled', tracking=? WHERE id=? AND store=? AND status='paid'",
+    tracking, order, store);
+transition!(first_event(id: &str), "INSERT OR IGNORE INTO events VALUES(?,?)", id, now());
 
 fn order_json(db: &Connection, r: &rusqlite::Row) -> rusqlite::Result<Json> {
     let id: i64 = r.get(0)?;
@@ -785,34 +754,15 @@ fn order_json(db: &Connection, r: &rusqlite::Row) -> rusqlite::Result<Json> {
 const ORDER_COLUMNS: &str = "id,number,token,status,fulfillment,tracking,subtotal,shipping,total,
     email,ship_to,session,payment_intent,created,expires,store,savings";
 
-pub fn order_by_token(db: &Connection, token: &str) -> Result<Option<Json>> {
-    Ok(db
-        .query_row(
-            &format!("SELECT {ORDER_COLUMNS} FROM orders WHERE token=?"),
-            [token],
-            |r| order_json(db, r),
-        )
-        .optional()?)
-}
+read!(order_by_token(db, token: &str) -> Option<Json>,
+    optional format!("SELECT {ORDER_COLUMNS} FROM orders WHERE token=?"), |r| order_json(db, r));
 
-pub fn order(db: &Connection, store: i64, id: i64) -> Result<Option<Json>> {
-    Ok(db
-        .query_row(
-            &format!("SELECT {ORDER_COLUMNS} FROM orders WHERE store=? AND id=?"),
-            params![store, id],
-            |r| order_json(db, r),
-        )
-        .optional()?)
-}
+read!(order(db, store: i64, id: i64) -> Option<Json>,
+    optional format!("SELECT {ORDER_COLUMNS} FROM orders WHERE store=? AND id=?"), |r| order_json(db, r));
 
-pub fn orders(db: &Connection, store: i64, limit: i64) -> Result<Vec<Json>> {
-    let mut q = db.prepare(&format!(
-        "SELECT {ORDER_COLUMNS} FROM orders WHERE store=? AND status!='expired'
-         ORDER BY id DESC LIMIT ?"
-    ))?;
-    let rows = q.query_map(params![store, limit], |r| order_json(db, r))?;
-    Ok(rows.collect::<rusqlite::Result<_>>()?)
-}
+read!(orders(db, store: i64, limit: i64) -> Vec<Json>,
+    many format!("SELECT {ORDER_COLUMNS} FROM orders WHERE store=? AND status!='expired'
+                  ORDER BY id DESC LIMIT ?"), |r| order_json(db, r));
 
 /// Pending orders older than `age` seconds, oldest first.
 pub fn stale_pending(db: &Connection, age: i64) -> Result<Vec<(i64, Option<String>, i64)>> {
@@ -831,29 +781,18 @@ pub struct Summary {
     pub products: i64,
 }
 
-pub fn summary(db: &Connection, store: i64) -> Result<Summary> {
-    Ok(db.query_row(
-        "SELECT
+read!(summary(db, store: i64) -> Summary,
+one "SELECT
             (SELECT COUNT(*) FROM orders WHERE store=?1 AND status='paid'),
             (SELECT COALESCE(SUM(total),0) FROM orders WHERE store=?1 AND status='paid'),
             (SELECT COUNT(*) FROM orders WHERE store=?1 AND status='paid'
                 AND fulfillment='unfulfilled'),
             (SELECT COUNT(*) FROM products WHERE store=?1 AND status!='archived')",
-        [store],
-        |r| {
-            Ok(Summary {
-                paid_orders: r.get(0)?,
-                revenue: r.get(1)?,
-                to_fulfil: r.get(2)?,
-                products: r.get(3)?,
-            })
-        },
-    )?)
-}
+|row| {
+    let (paid_orders, revenue, to_fulfil, products) = row.try_into()?;
+    Ok(Summary {paid_orders, revenue, to_fulfil, products})
+});
 
-pub fn store_slugs(db: &Connection) -> Result<Vec<(String, String)>> {
-    let mut q =
-        db.prepare("SELECT slug, name FROM stores WHERE published=1 ORDER BY id DESC LIMIT 24")?;
-    let rows = q.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
-    Ok(rows.collect::<rusqlite::Result<_>>()?)
-}
+read!(store_slugs(db) -> Vec<(String, String)>,
+    many "SELECT slug, name FROM stores WHERE published=1 ORDER BY id DESC LIMIT 24",
+    |r| r.try_into());

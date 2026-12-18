@@ -11,7 +11,10 @@ requests without losing its data.
   a REPL submission and a macro body, uses one compiler and one VM. Resolve lexical
   references to local or capture indices. Emit branches and explicit tail calls.
   The VM owns its frames, replaces the current frame for a tail call, and retains
-  instruction spans for errors. Baseline throughput and reload latency come before
+  instruction spans for errors. The compiler marks local/integer operations so the
+  VM can fuse a load, literal and call when the original primitive is still bound.
+  The original instructions handle overflow, host overrides and budget boundaries.
+  Self-tail calls test closure identity on every iteration. Baseline throughput and reload latency come before
   native code. Add Cranelift only for measured hot functions, keyed by code version.
 - **Use safe tagged Rust values.** Integers are checked i64s. Strings, symbols,
   immutable lists, prototypes and closures use single-threaded reference counting.
@@ -91,3 +94,18 @@ The browser example packages the editor, styles, JavaScript and Lisp together.
 A merchant submits data only. The Lisp route generator, catalog validation and
 page templates execute inside the image. Operations and remaining release
 limitations are in [OPERATIONS.md](OPERATIONS.md).
+
+## Shared application host
+
+Demo, durable image and Bazaar use one HTTP and Unix socket listener loop.
+Each keeps its access policy, timeouts and owner queue. The image owner retains
+only small, empty VM stacks between calls. Bazaar owns a bounded catalog cache
+per release (128 entries of up to 64 KiB each). Publishing or rolling back
+replaces the cache together with the image.
+
+Classic checks session expiry before lookup and hashes the complete session.
+Merchant keys include the route, query, cart and saved items plus SQLite's
+connection change count and external data version. A write can therefore cause
+a miss even on unrelated stores. Free-text search, cart pages, account pages,
+orders, editor drafts and mutations bypass the cache. Browser cache policy is
+unchanged.

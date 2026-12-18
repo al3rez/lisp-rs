@@ -112,3 +112,41 @@ and restoration time and verify both with a full restore. Review authentication
 and access boundaries for the store. The current design has one shared
 merchant credential and trusts all Lisp developers. Multi-tenant hosting,
 checkout and payment processing are outside the tested application.
+
+## Storefront and VM comparison, 2026-12-18
+
+On the same Mac, the baseline binary matched the previously installed Bazaar
+binary (commit `60ab888`). Run `python3 scripts/bench-shop.py BASELINE CANDIDATE`
+with both release binaries on the same machine. The script starts a disposable
+instance per sample and compares the SHA-256 digest of each client's complete
+sequence of response bodies. All requests returned the expected status and
+all digests matched. The table shows medians of three samples, in requests/s.
+
+| Eight local HTTP clients | Baseline | Candidate | Ratio |
+| --- | ---: | ---: | ---: |
+| Classic browsing | 19,665 | 56,782 | 2.89× |
+| Classic browsing with cart | 19,402 | 44,793 | 2.31× |
+| Six-product merchant | 19,034 | 56,352 | 2.96× |
+| Uncached keyword searches | 14,054 | 32,913 | 2.34× |
+
+Each worker warms the routes, then runs 80 cycles over persistent connections.
+The cart workload creates eight separate sessions with identical contents before
+timing. The result depends on catalog reuse. The slowest candidate cart sample
+was 43,766 requests/s and the fastest was 52,940. Writes, remote latency and
+payment processing are outside these rates.
+
+In 11 alternating runs of the image benchmark, median time per host call went
+from 194 to 87 ns and 1,000 tail calls from 72.816 to 23.886 µs. Recompiling a
+definition was effectively unchanged at 1.941 and 1.924 µs.
+
+The local gate passed 69 tests per profile, recovery, both demos, the separate
+4,000-request soak with 200 publications, Clippy, formatting and dependency audit.
+Chrome checked the merchant and Classic flows. It visited 50 homepage destinations,
+verified 11 department tabs and decoded 34 listing and detail photos. Private
+Tailscale checks also verified all six Fieldwork photos and identical Classic
+homepage pixels after waiting for the background artwork to decode. Payments
+remained simulated.
+
+Counting Rust, Lisp, CSS and HTML under `crates/lisp/src` and `examples/bazaar`
+gives 10,539 lines at `fa9d5d1`, 10,331 at `60ab888` and 10,236 now. The count
+excludes separate test suites, benchmarks and tooling. The 50% goal is still open.

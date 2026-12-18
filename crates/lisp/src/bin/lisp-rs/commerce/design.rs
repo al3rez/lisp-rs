@@ -179,12 +179,7 @@ impl Editor<'_> {
 }
 
 pub fn page(c: &mut Core, nav: &Nav, r: &Req) -> Result<Resp> {
-    if c.release
-        .image
-        .lookup("user/design-api")
-        .and_then(|v| v.as_int())
-        != Some(1)
-    {
+    if !c.release.design {
         return Ok(Resp::text(
             409,
             "Publish a theme that supports the visual editor first.",

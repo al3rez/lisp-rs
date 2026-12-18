@@ -38,12 +38,18 @@ fn divide(xs: &[Value]) -> Output {
     ))
 }
 fn join(xs: &[Value]) -> Output {
-    let mut s = String::new();
+    use std::fmt::Write;
+    let bytes = xs
+        .iter()
+        .filter_map(Value::as_str)
+        .map(str::len)
+        .sum::<usize>();
+    let mut s = String::with_capacity(bytes.min(crate::value::MAX_WEIGHT));
     for x in xs {
         if let Some(text) = x.as_str() {
             s.push_str(text);
         } else {
-            s.push_str(&x.to_string());
+            write!(s, "{x}").unwrap();
         }
         if s.len() > crate::value::MAX_WEIGHT {
             return Err("string size limit exceeded".into());

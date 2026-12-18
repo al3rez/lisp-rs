@@ -11,7 +11,7 @@ pub enum Op {
     Constant(Value),
     Load(Place),
     StoreLocal(usize),
-    Global(crate::Global),
+    Global(crate::Global, Option<(usize, i64)>),
     Transformer(crate::Global),
     Set(crate::Global),
     Closure(Rc<Code>),

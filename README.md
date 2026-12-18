@@ -183,11 +183,20 @@ test, recovery drill, both shell demos and cargo-audit. The optional browser and
 Linux checks are described in [operations](OPERATIONS.md). See the
 [local verification record](VERIFICATION.md) for scope and measurements.
 
-Benchmarks print local mean times for host calls, tail recursion and full
+The image benchmarks print local mean times for host calls, tail recursion and full
 definition replacement. They exclude network I/O. VM runs have a shared budget
 of 10 million instructions and 1,024 macro expansions per submission. The
 reader, compiler, values and call stack also have depth limits. Large allocations,
 expensive native calls and generated code can still exhaust resources.
+
+For HTTP throughput, save a baseline release binary, rebuild, then run
+`python3 scripts/bench-shop.py /path/to/baseline target/release/lisp-rs`.
+The comparison uses temporary mock stores, eight independent keep-alive clients
+and three alternating runs per binary. It checks status codes and response
+body hashes. A warm browsing cycle covers every Classic product, searches and
+the cart. Separate workloads cover merchant pages and searches that bypass
+the page cache. These measurements exclude payment processing and network latency
+outside localhost.
 
 ## Bazaar store builder
 

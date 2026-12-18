@@ -319,6 +319,28 @@ pub struct ProductForm<'a> {
     pub error: Option<&'a str>,
 }
 
+fn choice(name: &str, list: &[String], current: &str) -> String {
+    let mut out = String::new();
+    for v in list {
+        let _ = write!(
+            out,
+            "<label class=swatch><input type=radio name={name} value=\"{0}\"{1}><span>{0}</span></label>",
+            e(v),
+            if v == current { " checked" } else { "" }
+        );
+    }
+    out
+}
+
+pub(super) fn submitted_variants(form: &[(String, String)]) -> [Vec<&str>; 4] {
+    ["vid", "vname", "vprice", "vstock"].map(|key| {
+        form.iter()
+            .filter(|(k, _)| k == key)
+            .map(|(_, v)| v.as_str())
+            .collect()
+    })
+}
+
 pub fn product_form(nav: &Nav, f: &ProductForm) -> String {
     let value = |key: &str| -> String {
         match (f.form, f.product) {
@@ -328,23 +350,13 @@ pub fn product_form(nav: &Nav, f: &ProductForm) -> String {
         }
     };
     let art = value("art");
-    let status = match value("status").as_str() {
-        "" => "active".to_string(),
-        s => s.to_string(),
-    };
-    let mut arts = String::new();
-    for a in f.arts {
-        let _ = write!(
-            arts,
-            "<label class=swatch><input type=radio name=art value=\"{0}\"{1}><span>{0}</span></label>",
-            e(a),
-            if *a == art || (art.is_empty() && *a == f.arts[0]) {
-                " checked"
-            } else {
-                ""
-            }
-        );
-    }
+    let arts = choice(
+        "art",
+        f.arts,
+        if art.is_empty() { &f.arts[0] } else { &art },
+    );
+    let status = value("status");
+    let status = if status.is_empty() { "active" } else { &status };
     let mut statuses = String::new();
     for (v, label) in [
         ("active", "Active, visible in store"),
@@ -358,24 +370,22 @@ pub fn product_form(nav: &Nav, f: &ProductForm) -> String {
         );
     }
     // Variant rows: submitted values, saved variants, or one blank default.
-    let mut variants: Vec<(String, String, String, String)> = match (f.form, f.product) {
-        (Some(form), _) => {
-            let all = |k: &str| super::fields(form, k);
-            let (ids, names, prices, stocks) =
-                (all("vid"), all("vname"), all("vprice"), all("vstock"));
-            (0..names.len())
-                .map(|i| {
-                    let at = |v: &Vec<&str>| v.get(i).copied().unwrap_or("").to_string();
-                    (at(&ids), at(&names), at(&prices), at(&stocks))
-                })
-                .collect()
-        }
-        (None, Some(p)) => p["variants"]
-            .as_array()
+    let mut variants: Vec<[String; 4]> = if let Some(form) = f.form {
+        let columns = submitted_variants(form);
+        (0..columns[1].len())
+            .map(|i| {
+                columns
+                    .each_ref()
+                    .map(|col| col.get(i).copied().unwrap_or("").to_owned())
+            })
+            .collect()
+    } else {
+        f.product
+            .and_then(|p| p["variants"].as_array())
             .into_iter()
             .flatten()
             .map(|v| {
-                (
+                [
                     n(v, "id").to_string(),
                     s(v, "name").into(),
                     dollars(n(v, "price")),
@@ -383,20 +393,16 @@ pub fn product_form(nav: &Nav, f: &ProductForm) -> String {
                         .as_i64()
                         .map(|x| x.to_string())
                         .unwrap_or_default(),
-                )
+                ]
             })
-            .collect(),
-        _ => vec![],
+            .collect()
     };
-    if variants.is_empty() {
-        variants.push((String::new(), String::new(), String::new(), String::new()));
-    }
-    let rows_wanted = (variants.len() + 2).min(super::db::MAX_VARIANTS);
-    while variants.len() < rows_wanted {
-        variants.push((String::new(), String::new(), String::new(), String::new()));
+    let wanted = (variants.len().max(1) + 2).min(super::db::MAX_VARIANTS);
+    if wanted > variants.len() {
+        variants.resize_with(wanted, Default::default);
     }
     let mut rows = String::new();
-    for (i, (id, name, price, stock)) in variants.iter().enumerate() {
+    for (i, [id, name, price, stock]) in variants.iter().enumerate() {
         let _ = write!(
             rows,
             "<tr><td><input type=hidden name=vid value=\"{}\"><input name=vname aria-label=\"Option name\" \
@@ -538,18 +544,6 @@ pub fn settings(
     flash: Option<&str>,
 ) -> String {
     let store = nav.store;
-    let choice = |name: &str, list: &[String], current: &str| {
-        let mut out = String::new();
-        for v in list {
-            let _ = write!(
-                out,
-                "<label class=swatch><input type=radio name={name} value=\"{0}\"{1}><span>{0}</span></label>",
-                e(v),
-                if v == current { " checked" } else { "" }
-            );
-        }
-        out
-    };
     admin(
         nav,
         "Settings",

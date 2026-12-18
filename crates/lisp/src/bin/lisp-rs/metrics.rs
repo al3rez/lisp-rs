@@ -52,24 +52,46 @@ impl Histogram {
     }
 }
 
-#[derive(Default)]
-pub struct Metrics {
-    start: std::sync::OnceLock<Instant>,
-    pub version: AtomicU64,
-    pub published: Counter,
-    pub rejected: Counter,
-    pub publication_time: Histogram,
-    pub saturated: Counter,
-    pub queue_full: Counter,
-    pub transport_errors: Counter,
-    pub timeouts: Counter,
-    pub accept_errors: Counter,
-    pub db_errors: Counter,
-    pub interrupts: Counter,
-    pub probes_failed: Counter,
-    responses: [Counter; 3],
-    unauthorized: Counter,
-    latency: Histogram,
+macro_rules! counters {
+    ($($field:ident => $name:ident, $help:literal;)*) => {
+        #[derive(Default)]
+        pub struct Metrics {
+            start: std::sync::OnceLock<Instant>,
+            pub version: AtomicU64,
+            pub publication_time: Histogram,
+            responses: [Counter; 3],
+            latency: Histogram,
+            $(pub $field: Counter,)*
+        }
+
+        impl Metrics {
+            fn counters(&self, out: &mut String) {
+                $(sample(out, "counter", stringify!($name), $help, self.$field.get());)*
+            }
+        }
+    };
+}
+
+counters! {
+    published => releases_total, "Successful publications including rollbacks.";
+    rejected => release_failures_total, "Rejected or failed publications and rollbacks.";
+    saturated => connections_refused_total, "Connections dropped at the HTTP or control concurrency limit.";
+    queue_full => queue_overflows_total, "Jobs refused by the bounded queue.";
+    unauthorized => http_unauthorized_total, "HTTP requests rejected for invalid or missing credentials.";
+    transport_errors => http_transport_errors_total, "HTTP protocol or transport errors.";
+    timeouts => http_timeouts_total, "HTTP header or connection deadline expirations.";
+    accept_errors => accept_errors_total, "HTTP and control listener accept failures.";
+    db_errors => db_errors_total, "SQLite or storage failures reported during image operations.";
+    interrupts => interrupts_total, "Cancellation requests from the owner socket.";
+    probes_failed => probe_failures_total, "Failed readiness checks in the image owner.";
+}
+
+fn sample(out: &mut String, kind: &str, name: &str, help: &str, value: u64) {
+    writeln!(
+        out,
+        "# HELP lisp_{name} {help}\n# TYPE lisp_{name} {kind}\nlisp_{name} {value}"
+    )
+    .unwrap();
 }
 
 impl Metrics {
@@ -96,98 +118,28 @@ impl Metrics {
 
     pub fn render(&self, depth: usize) -> String {
         let mut out = String::with_capacity(4800);
-        for (name, kind, help, value) in [
-            (
-                "uptime_seconds",
-                "gauge",
-                "Seconds since the network service started.",
-                self.start.get_or_init(Instant::now).elapsed().as_secs(),
-            ),
-            (
-                "release_version",
-                "gauge",
-                "Current committed release, or zero in development mode.",
-                self.version.load(Relaxed),
-            ),
-            (
-                "queue_depth",
-                "gauge",
-                "Image jobs waiting for dispatch.",
-                depth as u64,
-            ),
-            (
-                "releases_total",
-                "counter",
-                "Successful publications including rollbacks.",
-                self.published.get(),
-            ),
-            (
-                "release_failures_total",
-                "counter",
-                "Rejected or failed publications and rollbacks.",
-                self.rejected.get(),
-            ),
-            (
-                "connections_refused_total",
-                "counter",
-                "Connections dropped at the HTTP or control concurrency limit.",
-                self.saturated.get(),
-            ),
-            (
-                "queue_overflows_total",
-                "counter",
-                "Jobs refused by the bounded queue.",
-                self.queue_full.get(),
-            ),
-            (
-                "http_unauthorized_total",
-                "counter",
-                "HTTP requests rejected for invalid or missing credentials.",
-                self.unauthorized.get(),
-            ),
-            (
-                "http_transport_errors_total",
-                "counter",
-                "HTTP protocol or transport errors.",
-                self.transport_errors.get(),
-            ),
-            (
-                "http_timeouts_total",
-                "counter",
-                "HTTP header or connection deadline expirations.",
-                self.timeouts.get(),
-            ),
-            (
-                "accept_errors_total",
-                "counter",
-                "HTTP and control listener accept failures.",
-                self.accept_errors.get(),
-            ),
-            (
-                "db_errors_total",
-                "counter",
-                "SQLite or storage failures reported during image operations.",
-                self.db_errors.get(),
-            ),
-            (
-                "interrupts_total",
-                "counter",
-                "Cancellation requests from the owner socket.",
-                self.interrupts.get(),
-            ),
-            (
-                "probe_failures_total",
-                "counter",
-                "Failed readiness checks in the image owner.",
-                self.probes_failed.get(),
-            ),
-        ] {
-            writeln!(
-                out,
-                "# HELP lisp_{name} {help}\n# TYPE lisp_{name} {kind}\nlisp_{name} {value}"
-            )
-            .unwrap();
-        }
+        sample(
+            &mut out,
+            "gauge",
+            "uptime_seconds",
+            "Seconds since the network service started.",
+            self.start.get_or_init(Instant::now).elapsed().as_secs(),
+        );
+        sample(
+            &mut out,
+            "gauge",
+            "release_version",
+            "Current committed release, or zero in development mode.",
+            self.version.load(Relaxed),
+        );
+        sample(
+            &mut out,
+            "gauge",
+            "queue_depth",
+            "Image jobs waiting for dispatch.",
+            depth as u64,
+        );
+        self.counters(&mut out);
         writeln!(out, "# HELP lisp_http_responses_total Completed handler responses by status class.\n# TYPE lisp_http_responses_total counter").unwrap();
         for (counter, class) in self.responses.iter().zip(["2xx", "4xx", "5xx"]) {
             writeln!(

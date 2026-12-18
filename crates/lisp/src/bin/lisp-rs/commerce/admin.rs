@@ -1,7 +1,6 @@
 //! Authenticated merchant actions. Resolve the store from the session on every request.
 use super::{
-    Ctx, Json, Nav, Req, Resp, Result, clean, db, design, field, fields, pages, same, slug_ok,
-    slugify,
+    Ctx, Json, Nav, Req, Resp, Result, clean, db, design, field, pages, same, slug_ok, slugify,
 };
 use std::sync::Arc;
 
@@ -44,12 +43,7 @@ fn product_input(
     if !matches!(status, "active" | "draft" | "archived") {
         return Err("Choose a status.".into());
     }
-    let (ids, names, prices, stocks) = (
-        fields(form, "vid"),
-        fields(form, "vname"),
-        fields(form, "vprice"),
-        fields(form, "vstock"),
-    );
+    let [ids, names, prices, stocks] = pages::submitted_variants(form);
     if names.len() > db::MAX_VARIANTS || prices.len() != names.len() {
         return Err("Too many options.".into());
     }
@@ -121,14 +115,11 @@ fn settings_input(form: &[(String, String)], release: &super::Release) -> Option
     })
 }
 
-pub(super) async fn admin(r: Req, rest: Vec<String>, ctx: &Arc<Ctx>) -> Resp {
+pub(super) async fn admin(r: Req, ctx: &Arc<Ctx>) -> Resp {
     let token = ctx.get_cookie(&r, "bz_session");
     let post = r.method == "POST";
     // Refunds call Stripe outside the owner, so handle them separately.
-    if let (true, [orders, id, action]) = (post, rest.as_slice())
-        && orders == "orders"
-        && action == "refund"
-    {
+    if let (true, ["orders", id, "refund"]) = (post, r.parts(1).as_slice()) {
         let order = id.parse().unwrap_or(0);
         return refund(r, token, order, ctx).await;
     }
@@ -143,14 +134,14 @@ pub(super) async fn admin(r: Req, rest: Vec<String>, ctx: &Arc<Ctx>) -> Resp {
                 "This form expired. Go back, refresh and try again.",
             ));
         }
+        let rest = r.parts(1);
         let nav = Nav {
             store: &store,
             csrf: &session.csrf,
-            section: rest.first().map_or("home", |s| s.as_str()),
+            section: rest.first().copied().unwrap_or("home"),
         };
         let id = store["id"].as_i64().unwrap_or(0);
         let m = flash(r.query("m"));
-        let rest: Vec<&str> = rest.iter().map(String::as_str).collect();
         Ok(match (post, rest.as_slice()) {
             (false, [] | [""]) => {
                 let home = pages::Home {

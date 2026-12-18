@@ -221,6 +221,7 @@ async function noOverflow(page, label) {
       for (const total of await s.locator('td.num').all()) {
         assert(await total.evaluate(el => el.scrollWidth <= el.clientWidth), 'price clipped');
       }
+      assert.match(await s.locator('input[name=review]').inputValue(), /^[a-f0-9]{64}$/);
       await s.click('button:has-text("Check out")');
       await s.waitForURL(/\/mock-stripe\/pay\/|checkout\.stripe\.com/);
       if (s.url().includes('/mock-stripe/pay/')) {

@@ -11,6 +11,7 @@ import http.client
 import json
 import os
 from pathlib import Path
+import re
 import secrets
 import shutil
 import socket
@@ -137,14 +138,55 @@ def running(binary, work, renderer, visitor):
                     and worker.get("renders", 0) > 0, "wrong or unused renderer")
         else:
             require(worker.get("mode", "embedded") == "embedded", "unexpected renderer")
-        yield status
+        yield status, port
     finally:
         if proc.poll() is None:
             proc.terminate()
         proc.wait(timeout=10)
 
 
-def rehearse(source, binary, previous, renderer, previous_renderer):
+def checkout_theme(work, binary, renderer, visitor, theme):
+    # This copy is disposable. Add one guest cart without submitting an order.
+    with closing(sqlite3.connect(work / "bazaar.sqlite3")) as db, db:
+        product = db.execute("""SELECT s.id,s.slug,v.id FROM stores s
+            JOIN products p ON p.store=s.id JOIN variants v ON v.product=p.id
+            WHERE s.published=1 AND p.status='active' ORDER BY v.id LIMIT 1""").fetchone()
+        require(product, "checkout rehearsal requires a published product")
+        store, slug, variant = product
+        token = secrets.token_hex(32)
+        cart = f"{token}:{store}"
+        db.execute("INSERT INTO carts VALUES(?,?,?)", (cart, store, int(time.time())))
+        db.execute("INSERT INTO cart_items VALUES(?,?,1)", (cart, variant))
+        prior = db.execute("SELECT source FROM releases JOIN live USING(version)").fetchone()[0]
+    secure = json.loads((work / "bazaar.json").read_text())["public_url"].startswith("https://")
+    cookie = ("__Host-" if secure else "") + "bz_cart=" + token
+
+    def check(port):
+        with closing(http.client.HTTPConnection("127.0.0.1", port, timeout=6)) as conn:
+            conn.request("GET", f"/s/{slug}/cart", headers={"Cookie": cookie})
+            response = conn.getresponse()
+            body = response.read()
+            require(response.status == 200 and re.search(rb'name=review value="[0-9a-f]{64}"', body),
+                    "missing basket review in the published checkout")
+
+    with running(binary, work, renderer, visitor) as (before, port):
+        version = before["version"]
+        require(control(binary, work, "publish", str(version), theme) == version + 1, "publish failed")
+        check(port)
+    with running(binary, work, renderer, visitor) as (after, port):
+        require(after["version"] == version + 1, "published checkout lost after restart")
+        check(port)
+        require(control(binary, work, "rollback", str(version + 1), str(version)) == version + 2, "rollback failed")
+        require(control(binary, work, "probe") == dict(ready=True, version=version + 2), "rollback probe failed")
+    with reader(work / "bazaar.sqlite3") as db:
+        require(db.execute("SELECT source FROM releases JOIN live USING(version)").fetchone() == (prior,),
+                "rollback did not restore the prior theme")
+        require(db.execute("SELECT variant,quantity FROM cart_items WHERE cart=?", (cart,)).fetchall() == [(variant, 1)],
+                "checkout rehearsal changed the basket")
+    print("Checkout theme publish, reviewed basket, restart and rollback passed")
+
+
+def rehearse(source, binary, previous, renderer, previous_renderer, theme=None):
     os.umask(0o077)
     with tempfile.TemporaryDirectory(prefix="bz-check-", dir="/tmp") as tmp:
         baseline = Path(tmp) / "before"
@@ -152,20 +194,22 @@ def rehearse(source, binary, previous, renderer, previous_renderer):
         copy_store(source, baseline)
         visitor = seed_visitor(baseline)
         copy_store(baseline, candidate)
-        with running(binary, candidate, renderer, visitor) as status:
+        with running(binary, candidate, renderer, visitor) as (status, _):
             require(status.get("engine_source") == "lisp-rattle", "unexpected engine")
             receipt = control(binary, candidate, "snapshot", "migration")
             snapshot = candidate / "snapshot-migration.sqlite3"
             require(hashlib.sha256(snapshot.read_bytes()).hexdigest() == receipt["sha256"], "snapshot hash mismatch")
         compare(baseline, candidate)
-        with running(binary, candidate, renderer, visitor) as reopened:
+        with running(binary, candidate, renderer, visitor) as (reopened, _):
             for observed in (status, reopened):
-                for field in ("pid", "renders", "restarts", "classic_views", "classic_changes", "merchant_views", "merchant_checks", "search_batches", "search_requests", "cart_checks", "payment_checks"):
+                for field in ("pid", "renders", "restarts", "classic_views", "classic_changes", "merchant_views", "merchant_checks", "search_batches", "search_requests", "cart_checks", "checkout_checks", "payment_checks"):
                     observed.get("renderer", {}).pop(field, None)
             require(status == reopened, "candidate status changed after restart")
         compare(baseline, candidate)
+        if theme:
+            checkout_theme(candidate, binary, renderer, visitor, theme)
         if previous:
-            with running(previous, baseline, previous_renderer, visitor) as prior:
+            with running(previous, baseline, previous_renderer, visitor) as (prior, _):
                 for key in ["stores", "products", "version", "paid_orders", "pending_orders"]:
                     require(status[key] == prior[key], f"rollback mismatch for {key}")
             print("Previous host reopened the pre-upgrade copy")
@@ -180,7 +224,8 @@ if __name__ == "__main__":
     parser.add_argument("--previous", type=Path)
     parser.add_argument("--renderer", type=Path, default=os.getenv("LISP_RATTLE_RENDERER"))
     parser.add_argument("--previous-renderer", type=Path)
+    parser.add_argument("--checkout-theme", type=Path, help="publish and roll back a checkout theme on the copy")
     args = parser.parse_args()
     if args.previous_renderer and not args.previous:
         parser.error("--previous-renderer requires --previous")
-    rehearse(args.source.resolve(), args.binary.resolve(), args.previous, args.renderer, args.previous_renderer)
+    rehearse(args.source.resolve(), args.binary.resolve(), args.previous, args.renderer, args.previous_renderer, args.checkout_theme)

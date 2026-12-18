@@ -7,6 +7,7 @@ import http.client
 import json
 import os
 from pathlib import Path
+import re
 import select
 import shutil
 import signal
@@ -64,7 +65,9 @@ def exercise(work, args):
         _, buyer, _ = request("/s/kiln/cart/add", post="variant=1&quantity=1")
         request("/s/kiln/cart", buyer, "q1=2")
         request("/s/kiln/cart", buyer, "q1=1")
-        pay = request("/s/kiln/checkout", buyer, "")[2]
+        cart_page = request("/s/kiln/cart", buyer)[0]
+        review = re.search(rb'name=review value="([a-f0-9]{64})"', cart_page)[1].decode()
+        pay = request("/s/kiln/checkout", buyer, "total=1200&review=" + review)[2]
         assert pay.startswith(origin + "/mock-stripe/pay/")
         request("/s/kiln/checkout", buyer, "", 409)
         address = urllib.parse.urlencode(dict(email="test@example.org", name="Buyer", line1="1 Main St",
@@ -90,7 +93,7 @@ def exercise(work, args):
             assert renderer["classic_views"] > 0 and renderer["search_requests"] > 0
             if event == "checkpoint":
                 assert renderer["classic_changes"] == 2 and renderer["payment_checks"] >= 1
-                assert renderer["cart_checks"] == 4
+                assert renderer["cart_checks"] == 4 and renderer["checkout_checks"] == 1
                 assert renderer["merchant_views"] > 0 and renderer["merchant_checks"] > 0
             pids.append(renderer["pid"])
         else:

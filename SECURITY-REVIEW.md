@@ -31,8 +31,10 @@ deployment and the pinned endurance run unchanged.
 ## Native worker review
 
 A separate local AI reviewer inspected `ecedfd2` on 2026-12-19. It identified
-two medium-priority gaps and one missing recovery test. The changes in
-`7a35b0f` were tested by the author. A fresh independent review remains open.
+two medium-priority gaps and one missing recovery test. After author-run
+regressions, the reviewer rechecked the source at `7a35b0f` and confirmed
+that all three findings were addressed. This review covered the changes
+listed below. It did not include operational testing or external certification.
 
 | Finding | Change and evidence |
 | --- | --- |
@@ -43,6 +45,10 @@ two medium-priority gaps and one missing recovery test. The changes in
 The worker and host run the same transition source. Agreement detects a
 transport or execution discrepancy. A shared business logic error could
 still pass both checks. The worker remains trusted to generate HTML.
+When using a wrapper, the upgrade rehearsal checks the launcher digest.
+The live verification separately checked the executable inside the running
+container. The truncated-reply test exercises a worker disconnect before
+persistence. It does not interrupt SQLite itself during commit.
 
 ## What the reviewer receives
 

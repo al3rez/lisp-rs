@@ -190,6 +190,10 @@ impl Disk {
         if self.uncertain {
             return Err("uncertain commit, reopen the image".into());
         }
+        self.check_files()
+    }
+
+    fn check_files(&self) -> Fallible<()> {
         let dir = fs::symlink_metadata(&self.root)?;
         let lock = self.lock.metadata()?;
         if !private(&dir, self.uid) || (dir.dev(), dir.ino()) != (lock.dev(), lock.ino()) {
@@ -263,6 +267,11 @@ impl Disk {
         data: &str,
     ) -> Fallible<()> {
         self.guard()?;
+        if let Some((current, _, _, _)) = self.current {
+            if current.checked_add(1) != Some(v) {
+                return Err("unexpected publication version".into());
+            }
+        }
         let mut bank = format!("{}\n{source}", source.len());
         for prior in previous
             .into_iter()
@@ -299,8 +308,11 @@ impl Disk {
         self.lock.sync_all()?;
         let (a, b) = self.stamps(v)?;
         self.current = Some((v, check, a, b));
+        // A failure here leaves the session on the old version. Only a
+        // fresh open can reconcile that session with the committed files.
+        self.check_files()?;
         self.uncertain = false;
-        self.guard()
+        Ok(())
     }
 
     pub fn verify(&self, state: &str) -> Fallible<()> {

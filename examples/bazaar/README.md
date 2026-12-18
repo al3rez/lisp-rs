@@ -13,6 +13,9 @@ defines the list of themes, colours and artworks the admin offers. It is
 published to the running server and rolled back without a restart. Carts,
 orders and sessions are untouched.
 
+The [April 2000 replica](classic/README.md) at `/classic` is a separate shopping
+demo with a sample catalog and simulated checkout.
+
 ## Run locally
 
 ```sh

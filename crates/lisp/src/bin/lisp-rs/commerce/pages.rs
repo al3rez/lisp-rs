@@ -159,7 +159,7 @@ pub fn landing(stores: &[(String, String)]) -> String {
             r#"<div class=marketplace>
         <header class=pub><a class=logo href=/>Bazaar</a><nav>
         <a href=/login>Log in</a><a class=button href=/signup>Open a store</a></nav></header>
-        <main>{spotlight}{directory}<p class=muted>Demo stores · Test payments only</p></main></div>"#
+        <main>{spotlight}{directory}<p><a href=/classic>Explore the April 2000 shopping demo</a></p><p class=muted>Demo stores · Test payments only</p></main></div>"#
         ),
     )
 }

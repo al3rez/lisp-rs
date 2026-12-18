@@ -1,0 +1,209 @@
+/* Logical coordinates are half the pixels of the April 7 scan.
+   Only the original artwork uses sprite coordinates. */
+:root { font-size:clamp(.8px, .09920635vw, 2px); --blue:#069; --gold:#c60; --sans:Verdana,Arial,sans-serif }
+* { box-sizing:border-box }
+body { background:white; color:black; margin:auto; max-width:1008rem; padding:0 8rem; font:16rem/19rem "Times New Roman",serif }
+a { color:#039 }
+a:hover { color:#c30 }
+a:focus-visible, button:focus-visible { outline:2px solid #e66a00; outline-offset:1px }
+h1,h2,h3,p,ul { margin:0 }
+.art,.tabs,.account,.bar,.saga,.news li::before,.more::before,.news li strong::before {
+ background:url(/classic/art.png) no-repeat var(--x) var(--y)/1008rem 725rem;
+}
+.art,.tabs a,.account a,.bar a,.saga a { display:block; text-indent:-9999em; overflow:hidden }
+header { height:91rem; position:relative }
+.badge { position:absolute; top:13rem; left:5rem; color:#45657a; font:10.66rem/15rem var(--sans); text-decoration:none }
+.tabs { position:absolute; width:374rem; height:53rem; left:309rem; top:10rem; --x:-317rem; --y:-10rem }
+.tabs div,.account,.bar,.saga { display:grid }
+.top { margin-left:62rem; height:27rem; grid-template-columns:53rem 65rem 42rem 59rem 48rem }
+.bottom { height:26rem; grid-template-columns:55rem 39rem 39rem 42rem 67rem 56rem 75rem }
+.account { position:absolute; top:0; left:708rem; --x:-716rem; --y:0; grid-template-columns:41rem 44rem; grid-template-rows:21rem 18rem }
+.account a:last-child,.saga a:first-child { grid-column:1/-1 }
+.bar { position:absolute; top:63rem; width:100%; height:28rem; grid-template-columns:repeat(5,118rem); justify-content:center; background-color:var(--blue); --x:-8rem; --y:-63rem }
+header nav a:hover,.saga a:hover { box-shadow:inset 0 -3rem #f90 }
+.date { font:10.66rem/13rem var(--sans); text-align:right; padding:7rem 7rem 0 0; height:19rem }
+.columns { display:grid; grid-template-columns:171rem minmax(0,1fr) 174rem; padding-right:2rem }
+.pokemon { height:68rem; padding:3rem 4rem; border:1rem solid #cc9; margin-bottom:19rem }
+.pokemon span { float:left; width:40rem; height:38rem; --x:-13rem; --y:-114rem; margin-right:4rem }
+.left h2 { height:20rem; --x:-8rem; --y:-197rem }
+.search { background:#fc6; padding:4rem 4rem 3rem; border:1rem solid #8d98ab; border-top:0; height:92rem; font:10.67rem/13rem var(--sans); margin-bottom:18.5rem }
+.search select { display:block; width:126rem; height:17rem; font:11rem var(--sans); border:0; border-radius:3rem; background:white; appearance:none; text-indent:9rem; padding:0 }
+.lookup form { position:relative }
+.store .search::after { content:""; position:absolute; top:4rem; left:116rem; width:14rem; height:17rem; pointer-events:none; background:url(/classic/art.png) -125rem -221rem/1008rem 725rem no-repeat }
+.search input { border:2rem inset #eee; width:111rem; height:21rem; font:12rem var(--sans) }
+.search button { display:inline-block; width:23rem; height:23rem; --x:-127rem; --y:-239rem; padding:0; border:0; cursor:pointer; margin-left:3rem; vertical-align:middle }
+.search div { display:flex; align-items:center; margin:1rem 0 15rem }
+.browse h2 { --y:-327.5rem }
+.browse ul { border:1rem solid #8d98ab; border-top:0; font:bold 13.333rem/16rem var(--sans); padding:7rem 4rem 0 21rem; color:#039 }
+.browse li { padding-bottom:6.65rem }
+.browse li::marker { font-size:13rem }
+.feature { padding:8rem 3rem 0 8rem; letter-spacing:-.02rem }
+.auction,.library,.news { font:13.333rem/16rem var(--sans) }
+.auction { font-weight:bold; letter-spacing:-.09rem; height:33rem; padding:1rem 0 0 25rem }
+.auction span { float:left; width:23rem; height:23rem; margin:-1rem 0 0 -25rem; --x:-187rem; --y:-118rem }
+.smile { margin:29rem auto 0; width:157rem; height:35rem; --x:-426rem; --y:-180rem }
+.library { margin:26rem 0 0; height:32rem; padding-top:1rem }
+.library span { float:left; width:28rem; height:32rem; --x:-188rem; --y:-241rem; margin:-1rem 4rem 0 1rem }
+.saga { width:202rem; height:204rem; --x:-403rem; --y:-283rem; grid-template-columns:67rem 67rem 68rem; grid-template-rows:155rem 49rem; margin:10rem auto 19rem }
+.feature h2 { font:bold 16rem/19rem var(--sans); color:var(--gold) }
+.feature p { margin:19rem 0 16rem }
+.lawn { width:124rem; height:23rem; --x:-187rem; --y:-693rem; margin-bottom:3rem }
+.news { margin-top:11rem; align-self:start; padding-bottom:12rem; box-shadow:inset 0 0 0 1rem #9ab4e4 }
+.news .art { --x:-824rem }
+.whats { height:51rem; --y:-121rem }
+.sign { height:50rem; text-align:center }
+.sign b,.feature h2 { color:var(--gold) }
+.releases { height:26rem; --y:-222rem }
+.news ul { list-style:none; padding:2rem 4rem 0 25rem }
+.news li { position:relative; margin-bottom:5.5rem }
+.news li::before,.more::before,.news li strong::before { content:""; display:inline-block }
+.news li::before { position:absolute; left:-23rem; top:calc(50% - 10rem); width:20rem; height:20rem; --x:-826rem }
+.book { --y:-248rem }
+.cd { --y:-269rem }
+.vhs { --y:-299rem }
+.toy { --y:-336rem }
+.dvd { --y:-664rem }
+.more { font-weight:bold; display:block; margin:9rem 0 4rem 13rem; letter-spacing:-.2rem }
+.more::before { width:10rem; height:12rem; margin-right:5rem; --x:-837rem; --y:-374rem }
+.movers { --y:-392rem; height:27rem }
+.movers + b { margin-left:2rem }
+.movers ~ ul { padding-top:1rem }
+.movers ~ ul li { margin-bottom:3rem }
+.movers ~ ul li::before { top:18rem }
+.news li strong { display:block; color:#3c0; line-height:19rem }
+.news li strong::before { width:15rem; height:13rem; --x:-829rem; --y:-436rem; margin:0 5rem 0 -20rem }
+.news b.more { letter-spacing:0; margin:4rem 2rem }
+footer { border-top:1rem solid #999; margin-top:30rem; text-align:center; font:12rem/20rem var(--sans); padding:12rem }
+/* Catalog and order pages */
+.inside { display:grid; grid-template-columns:171rem minmax(0,1fr); gap:20rem; margin-top:19rem }
+.inside main h1,.inside main h2 { color:#c60; font:bold 18rem/24rem var(--sans); margin:4rem 0 12rem }
+.inside main h2 { font-size:15rem }
+.inside p,.detail p { margin:16rem 0 }
+.inside main li { line-height:1.4 }
+main button,.detail button,.proceed { font:bold 11rem/14rem var(--sans); border:2rem outset #ddd; background:#ccc; color:black; padding:3rem 9rem; cursor:pointer; margin:2rem 0; text-decoration:none }
+main button:active,.detail button:active { border-style:inset }
+.proceed { background:#fc6; float:right; font-size:13rem }
+.inside table { width:100%; border-collapse:collapse; font:13rem var(--sans) }
+.inside th { background:#eeeecb; text-align:left }
+.inside th,.inside td { padding:7rem; border-bottom:1rem solid #aaa }
+.inside td:last-child,.inside th:last-child { text-align:right }
+td input,main select { font:13rem var(--sans); width:50rem }
+.notice { background:#def; border:1rem solid #8baad0; padding:15rem; font:14rem/19rem var(--sans) }
+.card { text-align:center; margin:25rem auto; padding:32rem 10rem; width:90%; border:10rem double #fc6; background:#069; color:white; font:italic bold 36rem/52rem Georgia,serif }
+.result { display:grid; grid-template-columns:100rem 1fr 175rem; gap:12rem; border-top:1rem solid #aaa; font:13rem/18rem var(--sans); padding:15rem 0 }
+.result h3 { font:bold 17rem/21rem Georgia,serif }
+.result p { margin:8rem 0 }
+.result button { width:100% }
+em { color:#c00; font-style:normal; font-weight:bold }
+.cover { display:flex; flex-direction:column; align-items:center; justify-content:space-between; width:96rem; height:142rem; color:#fff1cb; background:#19384d; border:1rem solid #124c94; border-left:5rem ridge #52788e; padding:8rem 4rem; text-align:center; font:bold 13rem/14rem Georgia,serif; text-decoration:none; overflow:hidden; overflow-wrap:anywhere }
+.cover span { text-transform:uppercase; font:9rem/11rem var(--sans); color:white; border-bottom:1rem solid #ccc; padding-bottom:6rem }
+.cover:hover { outline:2rem solid #f90; color:white }
+.cover-hearts,.oldlogo { display:block; overflow:hidden; text-indent:-999em; border:0; background:url(/classic/books.png) -174rem -133rem/809rem 736rem no-repeat }
+.cover-hearts span { display:none }
+.cover-wide,.cover-standard,.cover-force,.cover-figures,.cover-score,.cover-novel,.cover-poster { background:#131313; color:#fc6; border-color:#754b12 }
+.cover-pika { background:#86430b }
+.cover-pika::after,.cover-wide::after,.cover-standard::after,.cover-force::after,.cover-figures::after { content:""; flex:none; background:url(/classic/art.png) no-repeat -210rem -160rem/504rem 362.5rem; width:82rem; height:58rem }
+.cover-pika::after { width:40rem; height:38rem; background-size:1008rem 725rem; background-position:-13rem -114rem }
+.right { text-align:right; font:bold 13.33rem/16rem var(--sans) }
+/* 809 x 736 book page */
+.product { font-size:clamp(1px,.1236094vw,2px) }
+.product body { max-width:809rem; padding:0 3rem 0 6rem }
+.bookhead { height:89rem }
+.bookhead .badge { font-size:9.5rem; top:4rem }
+.oldlogo { position:absolute; left:105rem; width:130rem; height:29rem; background-position:-111rem -1rem }
+.tools { position:absolute; right:113rem; top:6rem; font:bold 9rem/16rem var(--sans); text-transform:uppercase; word-spacing:5rem }
+.tools a,.booktabs a,.bookbar a { text-decoration:none; color:inherit }
+.tools a:last-child { padding:2rem 7rem; background:#eeeecb; border:2rem outset #999; border-radius:8rem }
+.booktabs,.bookbar { display:flex; justify-content:center; align-items:stretch; text-align:center; text-transform:uppercase; position:absolute; width:100%; font:bold 9.5rem/11rem "Arial Narrow",Arial,sans-serif }
+.booktabs { height:24rem; bottom:28rem; color:#454545 }
+.booktabs a { display:grid; align-items:center; padding:4rem 8rem 0; border:1rem solid #333; border-bottom:none; border-radius:10rem 10rem 0 0; background:#efefce }
+.booktabs a:nth-child(2),.booktabs a:hover { background:#363; color:#fc6 }
+.bookbar { height:28rem; bottom:0; background:#363; color:#fff; letter-spacing:.45rem }
+.bookbar a { display:grid; align-items:center; padding:0 13rem; border-left:1rem solid #476e25 }
+.bookbar a:hover,.tools a:hover { text-decoration:underline }
+.detail { display:grid; grid-template-columns:155rem minmax(0,1fr); gap:8rem }
+.detail aside { background:#eeeecb; font:13.33rem/16rem "Times New Roman",serif }
+.detail aside>b:first-child { display:block; text-align:center; font:bold 12rem var(--sans) }
+.detail nav { margin:15rem 0 3rem 29rem; font:13.33rem/16rem var(--sans) }
+.detail nav a,.detail nav b { display:block; padding:5rem 0 }
+.detail nav b { background:white }
+.detail .search { padding:2rem; background:none; border:none; font-size:0; line-height:0; height:70rem }
+.detail .search a,.detail .lookup h2 { display:none }
+.detail .search select { appearance:auto; height:20rem; width:100rem; border:2rem inset #ddd; border-radius:0; font:13rem Arial }
+.detail .search input { width:117rem }
+.detail .search button { background:#eeeecb; text-indent:0; width:26rem; font:10rem Arial; border:2rem outset #ddd; height:19rem }
+.detail a { color:#00c }
+.detail a:hover { color:#c30 }
+.detail h1 { font:bold 17rem/21rem "Times New Roman",serif }
+.info { margin:1rem 0 0; font:13.33rem/16rem var(--sans) }
+.info .cover { margin:3rem 5rem 3rem; float:left; color:#fc6 }
+.info .spec { clear:left }
+.info small { font-size:10rem; line-height:12rem }
+.info .stars { font-size:14rem; color:#db8400 }
+.buy { float:right; width:190rem; text-align:center; margin:6rem 6rem 0 }
+.buy>div { padding:1rem 0 3rem; background:#9cf; border:1rem solid #8d9eda; margin-bottom:4rem }
+.buy p { margin:4rem 0 }
+.buy button { font-size:10rem; padding:1rem 12rem }
+.buy>div button { padding:7rem 14rem }
+#reviews { clear:both; border-top:1rem solid #888; padding-top:8rem; margin-bottom:34rem }
+.detail h2 { color:#c60; font:bold 19rem/23rem "Times New Roman",serif; margin:13rem 0 17rem }
+.detail ul { padding-left:40rem; margin-bottom:17rem; line-height:20rem }
+/* Small viewports retain the same links in reading order. */
+@media (max-width:808px) {
+ :root,.product { font-size:1px }
+ body,.product body { max-width:100%; padding:0 8px }
+ header,.bookhead { height:auto; padding-top:44px }
+ .badge,.bookhead .badge { top:7px; left:0; font-size:10px; line-height:14px }
+ .tabs,.bar,.account,.bookbar,.booktabs,.tools { display:flex; position:static; width:auto; height:auto; background:none; flex-wrap:wrap; justify-content:center; margin:0 }
+ .tabs div { display:contents }
+ .account,.tools { position:absolute; top:5px; left:auto; right:0; display:flex; font-size:0; word-spacing:0 }
+ .tabs a,.account a,.bar a,.tools a,.bookbar a,.booktabs a,.tools a:last-child { font:bold 11px/16px Arial,sans-serif; padding:6px; text-indent:0; color:#222; text-decoration:none; border:1px solid #a3a392; background:#efefce; border-radius:6px 6px 0 0; text-transform:none }
+ .bar,.bookbar { background:#069 }
+ .bookbar { background:#363 }
+ .bar a,.bookbar a { background:transparent; border:0; color:white }
+ .oldlogo { display:none }
+ .date { margin-bottom:5px }
+ .columns,.inside,.detail { display:grid; grid-template-columns:minmax(0,1fr); gap:14px; padding:0 }
+ .left { display:contents }
+ .columns .feature,.inside main { grid-row:2; padding:0 }
+ .lookup { grid-row:1; display:flex; background:#fc6; align-items:center }
+ .lookup h2 { width:70px; --y:-197rem; background-color:#069; margin:0 }
+ .search { display:flex; align-items:center; height:auto; border:0; margin:0; flex:1; min-width:0; font-size:0; line-height:0 }
+ .store .search::after { display:none }
+ .search select { appearance:auto; width:32%; height:30px; font-size:13px }
+ .search div { flex:1; min-width:0; margin:0 0 0 3px }
+ .search input { width:calc(100% - 30px); height:30px; font-size:16px }
+ .search button { flex:none }
+ .search a,.search br { display:none }
+ .auction,.library { height:auto; line-height:19px }
+ .smile { margin-top:15px }
+ .library { margin-top:16px; min-height:32px }
+ .saga { margin:14px auto }
+ .news { width:174px; margin:0 auto; grid-row:4 }
+ .browse ul { columns:2; column-gap:25px }
+ .browse h2 { background-color:#069 }
+ .pokemon { height:auto; min-height:50px; margin:0 }
+ .result { grid-template-columns:96px 1fr }
+ .result>div:last-child { grid-column:1/-1; display:flex; gap:5px }
+ .detail main { grid-row:1 }
+ .detail aside { padding:10px }
+ .detail nav { margin:5px }
+ .detail .lookup { display:block; background:transparent }
+ .detail .search { height:auto }
+ .buy { margin:2px 0 8px 6px }
+ .detail .info .cover { float:left; margin:0 8px 6px 0 }
+ .detail .spec { clear:both }
+ main button,.detail button { min-height:32px }
+ .inside th,.inside td { padding:4px; overflow-wrap:anywhere }
+ .proceed { float:none; display:inline-block; padding:10px }
+}
+@media (max-width:520px) {
+ .buy { float:none; width:100%; margin:8px 0 }
+ .buy p { display:none }
+ .lookup h2 { display:none }
+ .account a,.tools a,.tools a:last-child { padding:6px 4px; font-size:10px }
+ .tools a:last-child { display:none }
+ .result { grid-template-columns:96px minmax(0,1fr) }
+ .inside table { font-size:12px }
+ .inside td button { display:block }
+}

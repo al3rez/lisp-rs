@@ -1459,3 +1459,107 @@ fn catalog_discovery_limits_visibility_and_remembers_saved_pieces() {
     drop(app);
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn classic_shopping_survives_a_live_release_and_restart() {
+    let fake = stripe_double();
+    let (dir, port) = setup("classic", &fake);
+    let app = start(&dir, THEME, port);
+    let mut shopper = Browser::new(&app.base);
+    let mut guest = Browser::new(&app.base);
+    let home = shopper.get("/classic");
+    assert_eq!(home.status, 200);
+    assert!(home.body.contains("Friday, April 7, 2000"));
+    assert!(home.body.contains("Always Two There Are"));
+    assert!(shopper.cookies.is_empty());
+    let results = shopper.get("/classic/search?dept=Books&q=Star+Wars");
+    assert!(results.body.contains("/classic/item/novel"));
+    assert!(!results.body.contains("/classic/item/force"));
+    let escaped = shopper.get("/classic/search?q=%27%3E%3Cscript%3E");
+    assert!(!escaped.body.contains("<script>"));
+    assert!(escaped.body.contains("&lt;script&gt;"));
+    assert_eq!(shopper.get("/classic/item/missing").status, 404);
+    assert_eq!(
+        shopper
+            .send("POST", "/classic/add", "id=hearts", None)
+            .status,
+        403
+    );
+    assert_eq!(
+        shopper.post("/classic/add", &[("id", "poster")]).status,
+        404
+    );
+    assert_eq!(
+        shopper
+            .post("/classic/add", &[("id", "hearts"), ("price", "1")])
+            .location(),
+        "/classic/cart"
+    );
+    assert_eq!(
+        shopper
+            .post("/classic/quantity", &[("id", "hearts"), ("quantity", "-2")])
+            .status,
+        400
+    );
+    assert!(shopper.get("/classic/checkout").body.contains("$14.00"));
+    assert!(guest.get("/classic/cart").body.contains("is empty"));
+
+    let theme = fs::read_to_string(THEME).unwrap();
+    let release =
+        format!("LISP/1 PUBLISH 1\n{theme}\n(ns classic)\n(defn home (data) \"New shop window\")");
+    assert!(control(&dir, &release).starts_with("ok 2"));
+    assert!(shopper.get("/classic").body.contains("New shop window"));
+    assert!(
+        shopper
+            .get("/classic/cart")
+            .body
+            .contains("Hearts in Atlantis")
+    );
+    assert!(control(&dir, "LISP/1 ROLLBACK 2 1").starts_with("ok 3"));
+    assert!(
+        shopper
+            .get("/classic")
+            .body
+            .contains("Always Two There Are")
+    );
+    shopper.post("/classic/quantity", &[("id", "hearts"), ("quantity", "2")]);
+    assert_eq!(
+        shopper.post("/classic/place", &[("revision", "1")]).status,
+        409
+    );
+    assert!(shopper.get("/classic/checkout").body.contains("$28.00"));
+    let receipt = shopper.post("/classic/place", &[("revision", "2")]);
+    assert_eq!(receipt.location(), "/classic/order/1003");
+    assert_eq!(
+        shopper.post("/classic/place", &[("revision", "2")]).status,
+        409
+    );
+    assert_eq!(guest.get(receipt.location()).status, 404);
+    assert!(shopper.get("/classic/cart").body.contains("is empty"));
+    shopper.post("/classic/save", &[("id", "pika")]);
+    shopper.post("/classic/bid", &[("id", "poster")]);
+    shopper.post("/classic/rate", &[("id", "hearts"), ("stars", "4")]);
+    drop(app);
+    let app = start(&dir, "-", port);
+    assert!(
+        shopper
+            .get("/classic/account")
+            .body
+            .contains(receipt.location())
+    );
+    assert!(shopper.get(receipt.location()).body.contains("$28.00"));
+    assert!(shopper.get("/classic/wish").body.contains("Pikachu"));
+    assert!(shopper.get("/classic/item/poster").body.contains("$13.50"));
+    assert!(
+        shopper
+            .get("/classic/community")
+            .body
+            .contains("Your rating: 4/5")
+    );
+    assert!(guest.get("/classic/item/poster").body.contains("$12.50"));
+    let status: Value =
+        serde_json::from_str(control(&dir, "LISP/1 STATUS").strip_prefix("ok ").unwrap()).unwrap();
+    assert_eq!(status["paid_orders"], 0);
+    drop(app);
+    fs::remove_dir_all(dir).unwrap();
+}

@@ -8,6 +8,7 @@
 mod accounts;
 mod admin;
 mod catalog;
+mod classic;
 mod db;
 mod design;
 mod merchant;
@@ -158,6 +159,7 @@ fn names(image: &Image, global: &str) -> Result<Vec<String>> {
 
 fn build(source: &str, version: i64) -> Result<Release> {
     let mut image = Image::new();
+    classic::install(&mut image)?;
     image
         .eval_strict(&format!("<release:{version}>"), source)
         .map_err(|e| e.to_string())?;
@@ -222,6 +224,7 @@ impl Core {
         db.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA foreign_keys=ON;")?;
         db::upgrade(&mut db)?;
         db::check(&db)?;
+        classic::init(&db)?;
         let mode: String = db.query_row("PRAGMA journal_mode=WAL", [], |r| r.get(0))?;
         if mode != "wal" {
             return Err("SQLite WAL unavailable".into());
@@ -797,6 +800,7 @@ async fn route(r: Req, ctx: &Arc<Ctx>) -> Resp {
             })
             .await
         }
+        (_, ["classic", ..]) => classic::route(r, ctx).await,
         (false, ["healthz"]) => Resp::text(200, "ok"),
         (false, ["favicon.ico"]) => Resp::text(204, ""),
         (false, ["assets", "fieldwork.webp"]) => Resp::webp(include_bytes!(

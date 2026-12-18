@@ -622,12 +622,70 @@ the host gate at `e846a02` as evidence for building the host at `078eead`.
   the same snapshot digest in the [documented example](lisp-rattle/README.md#durable-applications-and-the-owner-socket).
 - A disposable Bazaar using this native worker passed the renderer fault
   suite with mock payments, including cart retention, rejected price and
-  settlement mismatches, refund retry and worker restart. The deployed
-  private store remains on the separately verified `29f9de4` host and
+  settlement mismatches, refund retry and worker restart. At that point the
+  private store was on the separately verified `29f9de4` host and
   worker. Its SQLite database does not use the new directory format.
 
 The short integration run using the `e846a02` host and `078eead` worker passed
 869 requests, 17 mock orders, 17 forced worker stops, nine host restarts
 and a final snapshot check in 55.55 seconds. This is separate from the
-48-hour run of the deployed pair. Local test logs are under
+48-hour run of that earlier pair. Local test logs are under
 `target/rt-lab/native-durable`.
+
+## Native merchant carts
+
+On 2026-12-19 the private mock Bazaar switched to host and native worker
+`0c845e8`. The storefront remained on Lisp release 6. This release adds
+`cart/2` to the worker handshake. The Rust host still owns HTTP, credentials,
+SQLite and the simulated provider. The native worker checks additions,
+edits, remaining receipt units and paid deductions. Readiness exercises
+all four operations with fixed data. The host reports `cart_checks` separately
+from readiness. The two compilers share cart source, so agreement cannot
+establish the business rules independently.
+
+| Artifact | SHA-256 |
+| --- | --- |
+| Rattle CLI and verifier output | `cb6460b9b557ca00cbf624c50e0be96c8286b4b0ea1375b7f69c90f214ef9440` |
+| macOS arm64 host | `2f396e400a15c7e8aee070e9afc7b686c435c67b025433cb5c71544be4bfb51d` |
+| Linux x86-64 host | `7e113100efebdedc465d8ce98d4c644c5b66ae1eea8e39c5c620105695a483df` |
+
+The same tree passed 18 native engine tests, five external client tests,
+the standalone fixtures and 60 compiled preview tests. A flaky socket test
+had closed immediately after sending without confirming that the server
+accepted the command. The revised test reads the first reply byte before
+disconnecting, then verifies the committed edit across a restart. It passed
+three additional runs on macOS and a native run with a full 4 MiB tmpfs.
+The shared socket client builds under Cargo again.
+
+The Mac host passed 42 minimal, 101 debug and 101 release tests, formatting,
+Clippy, dependency audit and a separate 16,000-request soak with 800
+publications. The offline Linux host passed 101 release tests, TLS and
+disk exhaustion checks. All eight Linux commerce tests passed again with
+the native worker. A disposable store completed 873 requests, 17 purchases,
+17 worker kills, nine host restarts and a final snapshot check in 55.61
+seconds. Chrome checked 50 homepage destinations, 11 tabs, 34 photos,
+eight viewport widths and two merchant mock purchases.
+
+The [fault tests](lisp-rattle/renderer_test.py) supplied incorrect worker
+responses for all four cart actions. An incorrect paid deduction left the
+order pending, preserved the cart and left the event ID available for retry.
+After removal and re-addition, successful settlement and duplicate delivery
+preserved the new item. Separate database tests interrupted a multi-line
+update, reopened a reduced cart, repeated the legacy upgrade and checked
+stock restoration after expiry. The [review record](SECURITY-REVIEW.md#merchant-cart-review-2026-12-19)
+describes the historical limits.
+
+Before activation both builds opened disposable store copies. The live
+store had zero pending orders. A backup was captured and its digest checked.
+After activation all 31 sampled pages matched their previous hashes. All
+17 existing tables matched the snapshot, including four orders. The new
+`cart_deductions` table was empty. Live verification also checked the worker
+digest inside its read-only network-disabled container, all 34 JPEGs, 11
+department tabs, six Fieldwork products and 32 concurrent searches in eight
+worker calls. No live cart mutation or purchase was needed.
+
+At 06:23 Bangkok time on 2026-12-19 the deployed pair started a separate
+48-hour synthetic run. The first checkpoint passed. Its result remains
+pending. Local logs are under `target/rt-lab/native-cart`. Require a final
+`pass` event in `long.log`, the pinned build and test launcher digests,
+and zero in `long.exit`. Earlier runs in other directories use other builds.

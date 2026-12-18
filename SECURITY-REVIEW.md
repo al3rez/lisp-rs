@@ -179,3 +179,16 @@ backup. Someone who controls the operator account could replace both the
 backup and the digest or publish arbitrary Lisp directly. Use an external
 process supervisor and independent storage for backups. No public admission
 layer, remote authorization or cross-machine fencing was tested for this CLI.
+
+## Merchant cart review, 2026-12-19
+
+The independent local AI review of `d801e43` found that removing items,
+adding them again and then settling an earlier checkout could consume the
+later additions. Follow-up review of `ee4c07d` found the same problem for
+legacy pending orders that had already been reduced at upgrade time.
+The reviewer confirmed the fixes through `0c845e8` by source inspection.
+The new fixtures cover removal, partial reduction, re-addition, reopening,
+a second upgrade, duplicate settlement and expiry. The legacy limitation
+and deployment procedure are in the [worker guide](lisp-rattle/README.md).
+The local review covers those findings only. External certification remains
+outstanding.

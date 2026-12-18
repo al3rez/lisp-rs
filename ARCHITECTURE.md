@@ -101,6 +101,15 @@ before publication or stock reservation. This costs a second execution of
 the shared rules on those paths. Regular merchant views use the worker's
 result directly. A worker never receives the SQLite file or a payment key.
 
+The shared [cart module](lisp-rattle/src/cart.rt) computes the complete
+next cart from ordered integer pairs. The host compares the worker output,
+then writes the changed rows in one transaction. During a pending checkout,
+reductions can lower the original units that remain in the cart. Increases
+cannot raise that number. The host persists this limit separately from the
+immutable receipt and reserved inventory. Settlement consumes only the
+remaining original units. Expiry returns the full stock reservation.
+Both operations remove the temporary limits in the same transaction.
+
 For an attached checkout the host finds the pending order by session ID.
 Shared Rattle rules classify authenticated events and project the provider
 record into amounts, status fields and two validity flags. The worker and
@@ -175,6 +184,6 @@ replaces the cache together with the image.
 Classic checks session expiry before lookup and hashes the complete session.
 Merchant keys include the route, query, cart and saved items plus SQLite's
 connection change count and external data version. A write can therefore cause
-a miss even on unrelated stores. Free-text search, cart pages, account pages,
+a miss even on unrelated stores. Free-text search, account pages,
 orders, editor drafts and mutations bypass the cache. Browser cache policy is
 unchanged.

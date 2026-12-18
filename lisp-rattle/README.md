@@ -189,7 +189,8 @@ page data over a private socket pair, including the data needed to display
 orders. It receives no inherited environment or database credentials.
 
 Each release loads its catalog once. The host requires matching
-`classic/2`, `merchant/1`, `search/1` and `payments/1` capabilities, stylesheet and theme options before switching.
+`classic/2`, `merchant/1`, `search/1`, `payments/1` and `cart/2` capabilities,
+stylesheet and theme options before switching.
 Deploy the host and worker as a pair. Earlier workers fail the handshake.
 
 For Classic, the worker takes path segments, ordered fields and one visitor's
@@ -221,6 +222,33 @@ and checkout require agreement with the host's independent execution of
 the shared functions. A quote includes subtotal, savings, shipping and each
 discounted unit price. Disagreement fails before reservation. Shared logic
 bugs can still affect both executions.
+
+Merchant cart additions, form edits, pending-checkout reductions and paid
+receipt deductions use [shared transitions](src/cart.rt). The native
+worker receives only sorted pairs of variant IDs and quantities. For each
+operation the host requires an exact match on the resulting rows before
+committing. The same transaction covers every changed line, the pending
+deductions and any change in payment status. A bad worker response retires
+that process. Payment events remain retryable. `cart_checks` counts matched
+calculations, including unchanged results. A single transaction may perform
+multiple checks. Readiness probes cover all four actions separately and
+leave that counter unchanged.
+
+Adding more units of an existing variant works at the 50-line limit.
+The maximum quantity per line is 99. Invalid quantities or ambiguous
+duplicate controls reject the entire form with HTTP 422. Zero in an
+edit removes that line. A remove button takes precedence over its valid
+quantity field.
+
+The additive `cart_deductions` table tracks original units that remain in
+a pending checkout after a cart reduction. Re-adding units cannot increase
+the deduction. Payment and expiry clear the tracking rows. The receipt
+and reservation quantities remain unchanged. A legacy store can recover
+reductions still visible in its cart at startup. If a shopper had already
+removed and re-added units before the upgrade, old records cannot distinguish
+them. Drain pending checkouts before upgrading or rolling back to an older
+host that does not read deductions. Keep a verified snapshot of the previous
+store alongside its original host and worker.
 
 The host authenticates checkout responses, identifies the pending order
 and checks that the refund history is complete and belongs to the original

@@ -224,3 +224,29 @@ tests separately. This was a source review with no third-party certification.
 
 The Rattle proof applies to the contracted budget operation. The gateway,
 storage protocol, application code and payment logic rely on tests and review.
+
+## Checkout and stock review 2026-12-19
+
+The separate local reviewer identified two issues at `96d1287`. A merchant
+could load stock of one, wait for the last unit to be reserved, then save
+an unrelated title change and silently put the unit back on sale. Also,
+a nonempty checkout with an unsupported media type could be treated as
+an empty legacy submission. The reviewer inspected `64fcc70` and found
+both corrected for private mock use. This was a source review.
+
+The [commerce regression](crates/lisp/tests/commerce.rs) covers stale forms
+during a hold, after cancellation and after payment. The product revision
+covers ordered variants and stock. Validation failures preserve the revision.
+A conflict returns the latest saved values and HTTP 409. The checkout form
+includes a digest of the visible items and totals. This is optimistic
+concurrency control. It is not a credential or proof of consent. Old clients
+can still submit an empty body or a total without the digest. A public
+checkout would need a defined compatibility cutoff before requiring review
+for every purchase. All paths recalculate prices and check inventory.
+
+The [worker fault suite](lisp-rattle/renderer_test.py) submits malformed
+forms and simulates a wrong unit price, variant ID and reserved count.
+Each mismatch left the order count, next order number and available stock
+unchanged. The readiness probe also rejected an incorrect reservation.
+Native and Cargo builds share planning logic. Agreement checks are useful
+for transport and execution errors but cannot rule out a shared logic error.

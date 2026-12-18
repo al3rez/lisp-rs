@@ -118,6 +118,16 @@ immutable receipt and reserved inventory. Settlement consumes only the
 remaining original units. Expiry returns the full stock reservation.
 Both operations remove the temporary limits in the same transaction.
 
+The [checkout plan](lisp-rattle/src/checkout.rt) prices the basket and
+decides how many units of each variant to reserve. The worker and host
+compare every unit price, variant ID, reserved quantity and refusal before
+the host allocates an order number. The transaction covers the cart read,
+all inventory updates and the pending receipt. Browser checkout compares
+the reviewed basket with the recalculated offer, including product identity
+and quantity. The product editor independently checks its displayed stock
+and product revision in the save transaction. A stale edit cannot replenish
+a reservation or undo a cancellation.
+
 For an attached checkout the host finds the pending order by session ID.
 Shared Rattle rules classify authenticated events and project the provider
 record into amounts, status fields and two validity flags. The worker and

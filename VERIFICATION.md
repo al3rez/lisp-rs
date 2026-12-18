@@ -736,3 +736,45 @@ verified `cb6460b9…` executable and had networking disabled. The standalone
 editor has its own image format. No live database migration or cutover
 occurred during the editor tests. The [long run above](#native-merchant-carts)
 still applies only to the deployed pair.
+
+## Native checkout and inventory
+
+On 2026-12-19 the private Tailscale Bazaar switched to the host and worker
+from `64fcc7074dc7a205d53f3c9d4954355ea5205fb7`. The owner published
+`examples/bazaar/theme.lisp` from release 6 to release 7. Its source matched
+the committed file. This keeps the Rust HTTP and SQLite host and mock
+payments. The native worker plans checkout stock and pricing. SQLite
+applies the approved reservation atomically.
+
+| Artifact | SHA-256 |
+| --- | --- |
+| Native Rattle CLI and verifier output | `96e3139fc8a1adadf45a483fa03af0dab3c46f9b7ced4c6f9c97f656ca801e56` |
+| macOS host | `b306f5c61b57480a1f177dfa690a4da210cff79b060cf5760bec25416ec63054` |
+| Linux host | `98227a31a303f648a5faea76548eb1b50964eb645b792405641cb53f2fe221c8` |
+
+- The native engine, external clients, session, checkout, storage and
+  FastCGI fixtures passed. The portable preview passed 60 compiled tests
+  and the fixtures. The Mac gate passed formatting, Clippy, 42 minimal,
+  102 debug and 102 release tests, dependency audit, and 16,000 requests
+  with 800 publications. Linux passed 102 release tests, TLS and disk
+  exhaustion checks. All nine commerce tests passed again with the native
+  worker on Linux. See the [review findings](SECURITY-REVIEW.md#checkout-and-stock-review-2026-12-19).
+- Disposable Chrome tests covered 50 destinations, all 11 department tabs,
+  34 photos, eight viewport widths and two mock purchases with basket
+  reviews. A separate 71.32-second test completed 2,064 requests, 61 mock
+  orders, 61 worker kills, 31 host restarts and a snapshot check.
+- On private copies the new pair opened the prior release, published the
+  new theme, retained a reviewed cart across restart and rolled back.
+  The old pair reopened the original copy. The live snapshot digest was
+  checked before activation. After activation all 16 non-release tables
+  matched it. Only release 7 and the live pointer changed. HTTP responses
+  for 31 sampled pages matched before and after the binary and theme
+  changes. Live HTTPS checks verified all 34 JPEGs, 11 active tabs and six
+  merchant products. Eight simultaneous clients performed 32 searches in
+  eight worker calls. No purchase or cart edit was made on the live store.
+- At 06:55 Bangkok time on 2026-12-19 the deployed binaries began a fresh
+  48-hour run with a synthetic store. Its first checkpoint included one
+  reviewed checkout and one worker kill. Results remain pending. Check
+  `target/rt-lab/reserve/long.log` for a final pass with build `64fcc70`
+  and the test launcher digest recorded in `smoke.json`, and require zero
+  in `long.exit`. Earlier runs use different binaries.

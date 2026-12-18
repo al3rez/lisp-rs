@@ -254,7 +254,7 @@ page data over a private socket pair, including the data needed to display
 orders. It receives no inherited environment or database credentials.
 
 Each release loads its catalog once. The host requires matching
-`classic/2`, `merchant/1`, `search/1`, `payments/1` and `cart/2` capabilities,
+`classic/2`, `merchant/1`, `search/1`, `payments/1`, `cart/2` and `checkout/1` capabilities,
 stylesheet and theme options before switching.
 Deploy the host and worker as a pair. Earlier workers fail the handshake.
 
@@ -299,6 +299,33 @@ calculations, including unchanged results. A single transaction may perform
 multiple checks. Readiness probes cover all four actions separately and
 leave that counter unchanged.
 
+The `merchant/checkout` command receives the merchant design, store,
+inventory rows (variant, price, units, nullable stock) and expected total.
+The worker recalculates discounted prices and shipping. It proposes an
+exact reservation per variant, or reports the reason to refuse. Unlimited
+stock reserves zero. A mismatch aborts the transaction before any order
+or stock change. `checkout_checks` counts matching plans including refusals.
+Those checks also count toward `merchant_checks`. Readiness tries both a
+reservation and a shortage without incrementing shopper counters.
+
+Existing databases keep their published theme across binary upgrades.
+Publish [the updated theme](../examples/bazaar/theme.lisp) to include a
+basket review field on checkout. Test publication, restart and rollback
+on a disposable mock store copy with a published product first.
+
+```sh
+python3 scripts/check-bazaar-upgrade.py "$store" --binary "$host" \
+    --renderer "$launcher" --checkout-theme examples/bazaar/theme.lisp
+```
+
+A changed basket returns 409 with a fresh summary. Empty and total-only
+legacy POSTs remain supported and cannot detect equal-total substitutions.
+The review digest detects changes for the shipped form. Authorization still
+depends on the cart cookie and origin check. The server always recomputes
+the order from stored data. Invalid, duplicate or unsupported submissions
+fail before reservation. Existing-product edits need the current revision
+including variant stock. Refresh a form opened before the upgrade.
+
 Adding more units of an existing variant works at the 50-line limit.
 The maximum quantity per line is 99. Invalid quantities or ambiguous
 duplicate controls reject the entire form with HTTP 422. Zero in an
@@ -327,7 +354,7 @@ Only real reconciliations increment `payment_checks`. This counter includes
 pending responses and is independent of the number of completed orders.
 
 `merchant_views` counts successful uncached merchant catalog, product and
-cart pages. `merchant_checks` counts matching quotes and draft calculations.
+cart pages. `merchant_checks` counts matching quotes, checkout plans and draft calculations.
 Match the hash with the binary produced by the native gate. A process ID
 alone cannot distinguish the portable preview from a native build.
 

@@ -49,6 +49,7 @@ grep -qi "script-src 'self'" result
 expect 200 GET /editor.js
 expect 200 GET /store.css
 expect 401 POST /edit '{}'
+grep -qi '^WWW-Authenticate: Bearer' result
 expect 403 PUT /products '{}'
 expect 403 GET /owner.sock
 body='{"expected":null,"next":{"sku":"m","title":"Mint","cents":305}}'

@@ -18,6 +18,7 @@ EOF
 "$bin" examples/bazaar/theme.lisp >/dev/null
 python3 lisp-rattle/session_test.py "$bin"
 python3 lisp-rattle/durable_test.py "$bin"
+python3 lisp-rattle/web_test.py "$bin"
 if [[ -n ${LISP_RATTLE_HOST:-} ]]; then
     python3 lisp-rattle/renderer_test.py "$LISP_RATTLE_HOST" "$bin"
 fi

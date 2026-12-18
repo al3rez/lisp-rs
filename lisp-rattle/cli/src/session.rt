@@ -143,7 +143,7 @@ impl Session {
             path: path.as_str().ok_or("expected path")?.into(),
             body: body.to_json()?,
         };
-        self.request(request, |response| {
+        self.request(request, site, |response| {
             Ok(Value::list(vec![
                 Value::int(i64::from(response.status)),
                 Value::string(response.mime),
@@ -164,6 +164,7 @@ impl Session {
     pub fn request<T>(
         &mut self,
         request: app::Http,
+        site: Option<&crate::web::Site>,
         encode: impl FnOnce(app::Response) -> Fallible<T>,
     ) -> Fallible<T> {
         let (response, update) =
@@ -171,7 +172,12 @@ impl Session {
         let output = encode(response)?;
         if let Some((image, data)) = update {
             if let Some(disk) = &mut self.disk {
-                disk.save(&data)?;
+                if let Err(error) = disk.save(&data) {
+                    if let Some(site) = site {
+                        site.metrics.db_errors.inc();
+                    }
+                    return Err(error);
+                }
             }
             self.image = image;
         }

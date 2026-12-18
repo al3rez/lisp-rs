@@ -142,7 +142,7 @@ pub fn serve(seed: &str, dir: &str) -> Fallible<()> {
                         error(503, "storage unavailable")
                     } else {
                         session
-                            .request(request, Ok)
+                            .request(request, Some(&site), Ok)
                             .unwrap_or_else(|_| error(500, "handler failed"))
                     }
                 };

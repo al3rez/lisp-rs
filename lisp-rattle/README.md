@@ -99,3 +99,29 @@ target/rt-lab/syntax-venv/bin/python lisp-rattle/grammar.py
 ```
 
 Tree-sitter locates function boundaries. AnTT receives the original bytes for the module and each located function body. This check excludes macro expansion, resolution, type and borrow checking, code generation and proofs.
+
+## Rendering in the durable store
+
+Build the host with `cargo build --release --locked` at the repository root.
+Run this integration gate on the Linux builder before selecting the renderer.
+
+```sh
+LISP_RATTLE_HOST="$PWD/target/release/lisp-rs" ./lisp-rattle/native.sh
+```
+
+Set `LISP_RATTLE_RENDERER` to the absolute path of the verified
+`lisp-rattle/bazel-bin/cli/lisp_rattle_cli` when starting Bazaar. Leave it
+unset for embedded rendering. Use a trusted, immutable local executable.
+The worker runs as the store owner, so a separate process provides crash
+containment but no privilege isolation. It receives theme code, assets and
+page data over a private socket pair, including the data needed to display
+orders. It receives no inherited environment or database credentials.
+
+Each release starts a fresh worker. The host checks the stylesheet and
+theme options against its own compilation before switching. Only pure
+page renders and probes can be retried after a disconnect. A failed worker
+restart fails the request. The host retains exclusive responsibility for
+persistence, authentication, checkout and payment processing. Inspect
+`status` for the process ID, executable SHA-256, render count and restarts.
+Match the hash with the binary produced by the native gate. A process ID
+alone cannot distinguish the portable preview from a native build.

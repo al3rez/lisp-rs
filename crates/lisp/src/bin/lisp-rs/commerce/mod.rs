@@ -37,6 +37,7 @@ mod page_data;
 mod pages;
 #[path = "../../../../../../lisp-rattle/src/payments.rt"]
 mod payments;
+mod renderer;
 #[path = "../../../../../../lisp-rattle/src/classic.rt"]
 mod shopping;
 mod storefront;
@@ -95,6 +96,7 @@ struct Release {
     theme: assets::Asset,
     design_css: assets::Asset,
     program: theme::Theme,
+    renderer: Option<renderer::Renderer>,
     pages: HashMap<PageKey, Resp>,
     version: i64,
 }
@@ -103,11 +105,27 @@ fn build(source: &str, version: i64) -> Result<Release> {
     let mut image = Image::new();
     assets::install(&mut image);
     classic::install(&mut image)?;
+    let external = std::env::var_os("LISP_RATTLE_RENDERER").map(|path| (path, image.clone()));
     let draft = theme::Draft::compile(image, source, version)?;
     let theme = assets::Asset::css("theme.css", draft.css.clone());
     let design_css = assets::Asset::css("/admin/design.css", format!("{}\n{}", draft.css, include_str!("design.css")));
+    let stylesheet = external.as_ref().map(|_| draft.css.clone());
     let program = draft.finish(&theme.url, &design_css.url)?;
-    Ok(Release { theme, design_css, program, pages: Default::default(), version })
+    let renderer = if let Some((path, bindings)) = external {
+        let expected = json!([version, stylesheet, program.design, program.themes, program.accents, program.arts]);
+        Some(renderer::Renderer::configure(
+            path.into(),
+            &bindings,
+            source,
+            version,
+            &theme.url,
+            &design_css.url,
+            expected,
+        )?)
+    } else {
+        None
+    };
+    Ok(Release { theme, design_css, program, renderer, pages: Default::default(), version })
 }
 
 // ------------------------------------------------------------------ core
@@ -190,7 +208,10 @@ impl Core {
     }
 
     fn render_lisp(&mut self, name: &str, args: &[Value]) -> Result<String> {
-        Ok(self.release.program.render(name, args)?)
+        match self.release.renderer.as_mut() {
+            Some(renderer) => renderer.render(name, args),
+            None => Ok(self.release.program.render(name, args)?),
+        }
     }
 
     fn admin(&self, token: &Option<String>) -> Result<Option<(db::Session, Json)>> {
@@ -232,6 +253,9 @@ impl Core {
         use storage::Command::*;
         match storage::command(batch)? {
             Probe => {
+                if let Some(renderer) = self.release.renderer.as_mut() {
+                    renderer.probe()?;
+                }
                 storage::check_volume(&self.dir)?;
                 db::check(&self.db)?;
                 mockpay::validate(&self.db)?;
@@ -244,6 +268,7 @@ impl Core {
                 Ok(json!({
                     "version": self.release.version,
                     "engine_source": "lisp-rattle",
+                    "renderer": self.release.renderer.as_ref().map_or_else(||json!({"mode":"embedded"}),renderer::Renderer::status),
                     "compiler": "rustc",
                     "build": option_env!("LISP_BUILD_REVISION"),
                     "stores": count("SELECT COUNT(*) FROM stores")?,

@@ -14,6 +14,7 @@ macro_rules! asset {
         concat!("../../../../../../examples/bazaar/classic/", $name)
     };
 }
+pub(super) const SOURCE: &str = include_str!(asset!("store.lisp"));
 const ITEMS: &str = include_str!(asset!("catalog.json"));
 thread_local! {
     static CATALOG: Catalog = Catalog::load(ITEMS).expect("bundled classic catalog");
@@ -30,7 +31,7 @@ pub(super) fn install(image: &mut Image) -> Result<()> {
     ] {
         image.bind(key, Value::string(html));
     }
-    image.eval_strict("classic.lisp", include_str!(asset!("store.lisp"))).map_err(|e| e.to_string())?;
+    image.eval_strict("classic.lisp", SOURCE).map_err(|e| e.to_string())?;
     Ok(())
 }
 

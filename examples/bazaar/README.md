@@ -245,3 +245,18 @@ These are needed before taking real customers' money:
 - Discount codes, taxes, shipping zones, product images, a custom domain per
   store and more than one staff account per store.
 - Hosting on more than one machine, and an outside security review.
+
+### Rehearsing a mock store upgrade
+
+From the repository root, use a quiescent mock instance or a consistent
+backup, especially when the payment ledger is still a separate database.
+
+```sh
+python3 scripts/check-bazaar-upgrade.py "$instance" --binary target/release/lisp-rs --previous "$old_binary"
+```
+
+This starts loopback servers on disposable copies, compares the original
+columns and payment records, checks a new snapshot and restarts the candidate.
+The previous host only opens its original schema. Keep the original binary
+and a complete backup before upgrading. Restoring that backup discards later
+writes. Never point an older binary at an upgraded database.

@@ -1,0 +1,164 @@
+//! Optional local worker behind a private socket pair. The executable is
+//! selected by the operator. A missing worker never switches compilers.
+use super::storage::checksum;
+use super::{Image, Json, Result, Value, classic, json};
+use std::{
+    io::{Read, Write},
+    os::{fd::OwnedFd, unix::net::UnixStream},
+    path::PathBuf,
+    process::{Child, Command, Stdio},
+    sync::OnceLock,
+    time::{Duration, Instant},
+};
+
+const MAX: usize = 4 * 1024 * 1024;
+
+// Keep one immutable binary across publications, snapshots and worker restarts.
+static PIN: OnceLock<String> = OnceLock::new();
+
+struct Worker {
+    child: Child,
+    io: UnixStream,
+}
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+impl Worker {
+    fn exchange(&mut self, request: &str) -> Result<String> {
+        fail_if!(request.len() >= MAX, "renderer request too large");
+        let end = Instant::now() + Duration::from_secs(3);
+        let remaining = || end.saturating_duration_since(Instant::now());
+        for mut bytes in [request.as_bytes(), b"\n"] {
+            while !bytes.is_empty() {
+                self.io.set_write_timeout(Some(remaining()))?;
+                let n = self.io.write(bytes)?;
+                fail_if!(n == 0, "renderer closed");
+                bytes = &bytes[n..];
+            }
+        }
+        let mut response = Vec::new();
+        let mut buf = [0; 16384];
+        loop {
+            self.io.set_read_timeout(Some(remaining()))?;
+            let n = self.io.read(&mut buf)?;
+            fail_if!(n == 0 || response.len() + n > MAX, "renderer closed or sent an oversized response");
+            response.extend_from_slice(&buf[..n]);
+            if buf[..n].contains(&b'\n') {
+                fail_if!(buf[n - 1] != b'\n', "unexpected bytes after renderer response");
+                return Ok(String::from_utf8(response)?);
+            }
+        }
+    }
+}
+
+pub(super) struct Renderer {
+    path: PathBuf,
+    release: String,
+    expected: Json,
+    worker: Option<Worker>,
+    rendered: u64,
+    restarts: u64,
+    digest: String,
+}
+
+impl Renderer {
+    pub fn configure(
+        path: PathBuf,
+        image: &Image,
+        source: &str,
+        version: i64,
+        css: &str,
+        design: &str,
+        expected: Json,
+    ) -> Result<Self> {
+        fail_if!(!path.is_absolute(), "LISP_RATTLE_RENDERER needs an absolute executable path");
+        let mut bindings = std::collections::BTreeMap::new();
+        for key in [
+            "assets/hero",
+            "assets/wares",
+            "classic/photos",
+            "classic/css-url",
+            "classic/art-url",
+            "classic/bookhead",
+            "classic/header",
+            "classic/browse",
+            "classic/feature",
+            "classic/news",
+        ] {
+            bindings.insert(key.to_owned(), image.lookup(key).ok_or("missing renderer asset")?.clone());
+        }
+        let release = Value::list(vec![
+            Value::int(version),
+            Value::string(source),
+            Value::string(classic::SOURCE),
+            Value::object(bindings),
+            Value::string(css),
+            Value::string(design),
+        ])
+        .to_json()?;
+        fail_if!(!path.is_file(), "expected a regular renderer executable");
+        let digest = checksum(&path)?;
+        fail_if!(*PIN.get_or_init(|| digest.clone()) != digest, "renderer executable changed, restart the host");
+        let mut renderer = Self { digest, path, release, expected, worker: None, rendered: 0, restarts: 0 };
+        renderer.start()?;
+        Ok(renderer)
+    }
+
+    fn start(&mut self) -> Result<()> {
+        let (local, peer) = UnixStream::pair()?;
+        let child = Command::new(&self.path)
+            .arg("renderer")
+            .env_clear()
+            .current_dir("/")
+            .stdin(OwnedFd::from(peer.try_clone()?))
+            .stdout(OwnedFd::from(peer))
+            .stderr(Stdio::null())
+            .spawn()?;
+        let mut worker = Worker { child, io: local };
+        let ready: Json = serde_json::from_str(&worker.exchange(&self.release)?)?;
+        fail_if!(ready != self.expected, "renderer release mismatch");
+        self.worker = Some(worker);
+        Ok(())
+    }
+
+    fn call(&mut self, payload: &str) -> Result<String> {
+        // A render has no writes. Recover a broken connection once with
+        // the same release. Never replay an application or payment command.
+        if let Some(worker) = self.worker.as_mut() {
+            if let Ok(response) = worker.exchange(payload) {
+                return Ok(serde_json::from_str(&response)?);
+            }
+            self.worker = None;
+        }
+        fail_if!(checksum(&self.path)? != self.digest, "renderer executable changed during a release");
+        self.start()?;
+        self.restarts = self.restarts.saturating_add(1);
+        let mut worker = self.worker.take().ok_or("renderer did not start")?;
+        let response = worker.exchange(payload)?;
+        self.worker = Some(worker);
+        Ok(serde_json::from_str(&response)?)
+    }
+
+    pub fn probe(&mut self) -> Result<()> {
+        fail_if!(self.call(r#"["probe",[]]"#)? != "ready", "renderer not ready");
+        Ok(())
+    }
+
+    pub fn render(&mut self, name: &str, args: &[Value]) -> Result<String> {
+        let request = Value::list(vec![Value::string(name), Value::list(args.to_vec())]).to_json()?;
+        let html = self.call(&request)?;
+        fail_if!(html.len() > 2 * 1024 * 1024, "rendered page too large");
+        self.rendered = self.rendered.saturating_add(1);
+        Ok(html)
+    }
+
+    pub fn status(&self) -> Json {
+        json!({"mode":"process","pid":self.worker.as_ref().map(|w| w.child.id()),
+               "renders":self.rendered,"restarts":self.restarts,"sha256":self.digest})
+    }
+}

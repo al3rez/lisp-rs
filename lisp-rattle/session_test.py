@@ -154,3 +154,17 @@ assert rows[2][1]["status"] == "open" and rows[3][1]["payment_status"] == "paid"
 assert rows[3][1] == rows[5][1] and rows[10][1]["status"] == "expired"
 assert [r[0] for r in rows if len(r) == 3 and r[0]] == ["checkout.session.completed", "checkout.session.expired"]
 print("Hosted mock checkout, decline, payment replay, deadline and event checks passed")
+
+theme = Path("examples/bazaar/theme.lisp").read_text()
+setup = [9, theme, "(ns classic) (defn render (view data) (str view header))",
+         {"classic/header": " keeps its release"}, "theme.css", "/admin/design.css"]
+render = ["user/render", ["home", store, {"products": [item]}]]
+requests = [setup, ["probe", []], render, ["classic/render", ["demo", {}]],
+            ["user/check", []], setup, render]
+result = subprocess.run([binary, "renderer"], input="".join(json.dumps(c) + "\n" for c in requests),
+                        capture_output=True, text=True, timeout=30, check=True)
+rows = [json.loads(line) for line in result.stdout.splitlines()]
+assert rows[0][0] == 9 and len(rows[0][1]) > 100 and rows[1] == "ready", result.stderr
+assert rows[2] == home.rstrip("\n") and rows[3] == "demo keeps its release", result.stderr
+assert rows[4:6] == [["error"], ["error"]] and rows[6] == rows[2]
+print("Renderer handshake, restricted entry points, output parity and immutable release passed")

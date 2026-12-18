@@ -95,20 +95,22 @@ pub fn serve(source: String) -> Fallible<()> {
     commands(|line| session.run(line))
 }
 
-fn commands(mut run: impl FnMut(&str) -> Fallible<String>) -> Fallible<()> {
+fn commands(run: impl FnMut(&str) -> Fallible<String>) -> Fallible<()> {
+    lines(SOURCE_LIMIT, run)
+}
+
+pub fn lines(limit: usize, mut run: impl FnMut(&str) -> Fallible<String>) -> Fallible<()> {
     let stdin = io::stdin();
     let mut input = stdin.lock();
     let mut line = String::new();
     loop {
         line.clear();
-        let n = (&mut input)
-            .take((SOURCE_LIMIT + 1) as u64)
-            .read_line(&mut line)?;
+        let n = (&mut input).take((limit + 1) as u64).read_line(&mut line)?;
         if n == 0 {
             return Ok(());
         }
-        if n > SOURCE_LIMIT {
-            return Err("command exceeds 1 MiB".into());
+        if n > limit {
+            return Err("command exceeds input limit".into());
         }
         match run(&line) {
             Ok(value) => println!("{value}"),

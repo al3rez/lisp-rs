@@ -1,0 +1,152 @@
+#!/usr/bin/env python3
+"""Exercise an offline upgrade on private SQLite copies of a mock Bazaar.
+
+No requests go to the source instance. Both copies use loopback, and the
+original mock processor remains separate for the rollback rehearsal.
+"""
+import argparse
+from contextlib import closing, contextmanager
+import hashlib
+import http.client
+import json
+import os
+from pathlib import Path
+import shutil
+import socket
+import sqlite3
+import subprocess
+import tempfile
+import time
+
+
+def require(ok, message):
+    if not ok:
+        raise RuntimeError(message)
+
+
+def reader(file):
+    return closing(sqlite3.connect(file.resolve().as_uri() + "?mode=ro", uri=True, timeout=3))
+
+
+def copy_store(source, work):
+    settings = json.loads((source / "bazaar.json").read_text())
+    require(settings.get("payments") == "mock", "only mock stores can be rehearsed")
+    require(not (source / "stripe.key").exists(), "refusing a store with live provider credentials")
+    work.mkdir(mode=0o700)
+    for name in ["bazaar.json", "mock-stripe.key", "mock-webhook.secret"]:
+        path = source / name
+        require(path.is_file() and not path.is_symlink(), f"invalid {name}")
+        shutil.copyfile(path, work / name)
+    for name in ["bazaar.sqlite3", "mock-stripe.sqlite3"]:
+        if name.startswith("mock") and not (source / name).exists():
+            continue
+        require(not (source / name).is_symlink(), "symlinked database")
+        with reader(source / name) as db, closing(sqlite3.connect(work / name)) as backup:
+            db.backup(backup)
+            check_db(backup)
+
+
+def check_db(db):
+    require(db.execute("pragma integrity_check").fetchall() == [("ok",)], "SQLite integrity check failed")
+    require(not db.execute("pragma foreign_key_check").fetchall(), "broken database references")
+
+
+def digest(db, table, columns):
+    h = hashlib.sha256()
+    for row in db.execute(f'SELECT {columns} FROM "{table}" ORDER BY {columns}'):
+        h.update(repr(row).encode())
+        h.update(b"\n")
+    return h.digest()
+
+
+def compare(before, after):
+    with reader(before / "bazaar.sqlite3") as old, reader(after / "bazaar.sqlite3") as new:
+        check_db(new)
+        require(new.execute("pragma user_version").fetchone() == (3,), "expected schema 3")
+        for (table,) in old.execute("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"):
+            require(table.replace("_", "").isalnum(), "unexpected table name")
+            columns = ",".join('"' + col[1].replace('"', '""') + '"' for col in old.execute(f'pragma table_info("{table}")'))
+            require(digest(old, table, columns) == digest(new, table, columns), f"{table} changed")
+        if old.execute("pragma user_version").fetchone()[0] < 3:
+            with reader(before / "mock-stripe.sqlite3") as ledger:
+                for name, columns in [("sessions", "id,idem,intent,body"), ("refunds", "id,idem,intent")]:
+                    require(digest(ledger, name, columns) == digest(new, "mock_" + name, columns),
+                            f"payment {name} changed")
+
+
+def control(binary, work, action, *args):
+    return json.loads(subprocess.check_output([binary, action, work, *args], timeout=20))
+
+
+def pages(port):
+    for path, marker in [("/healthz", "ok"), ("/classic", "April 7, 2000"),
+                         ("/classic/search?dept=Electronics", "dept=Electronics' aria-current='page'"),
+                         ("/", "<html")]:
+        with closing(http.client.HTTPConnection("127.0.0.1", port, timeout=6)) as conn:
+            conn.request("GET", path)
+            response = conn.getresponse()
+            body = response.read().decode()
+            require(response.status == 200 and marker in body, f"invalid {path}")
+
+
+@contextmanager
+def running(binary, work):
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        port = listener.getsockname()[1]
+    proc = subprocess.Popen([binary, "bazaar", "-", work, str(port)], stdin=subprocess.DEVNULL,
+                            stdout=subprocess.DEVNULL)
+    try:
+        deadline = time.monotonic() + 12
+        while proc.poll() is None and time.monotonic() < deadline:
+            try:
+                with socket.create_connection(("127.0.0.1", port), timeout=0.3):
+                    break
+            except OSError:
+                time.sleep(0.05)
+        else:
+            raise RuntimeError(f"candidate did not start, exit {proc.poll()}")
+        require(control(binary, work, "probe")["ready"], "store is not ready")
+        pages(port)
+        yield control(binary, work, "status")
+    finally:
+        if proc.poll() is None:
+            proc.terminate()
+        proc.wait(timeout=10)
+
+
+def rehearse(source, binary, previous):
+    os.umask(0o077)
+    with tempfile.TemporaryDirectory(prefix="bz-check-", dir="/tmp") as tmp:
+        baseline = Path(tmp) / "before"
+        candidate = Path(tmp) / "next"
+        copy_store(source, baseline)
+        copy_store(baseline, candidate)
+        with running(binary, candidate) as status:
+            require(status.get("engine_source") == "lisp-rattle", "unexpected engine")
+            receipt = control(binary, candidate, "snapshot", "migration")
+            snapshot = candidate / "snapshot-migration.sqlite3"
+            require(hashlib.sha256(snapshot.read_bytes()).hexdigest() == receipt["sha256"], "snapshot hash mismatch")
+        compare(baseline, candidate)
+        with running(binary, candidate) as reopened:
+            for observed in (status, reopened):
+                for field in ("pid", "renders", "restarts"):
+                    observed.get("renderer", {}).pop(field, None)
+            require(status == reopened, "candidate status changed after restart")
+        compare(baseline, candidate)
+        if previous:
+            with running(previous, baseline) as prior:
+                for key in ["stores", "products", "version", "paid_orders", "pending_orders"]:
+                    require(status[key] == prior[key], f"rollback mismatch for {key}")
+            print("Previous host reopened the pre-upgrade copy")
+        print("Migration, imported ledger, snapshot and restart passed",
+              {k: status[k] for k in ("version", "stores", "products", "paid_orders", "pending_orders", "build")})
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("source", type=Path)
+    parser.add_argument("--binary", type=Path, default=Path("target/release/lisp-rs"))
+    parser.add_argument("--previous", type=Path)
+    args = parser.parse_args()
+    rehearse(args.source.resolve(), args.binary.resolve(), args.previous)

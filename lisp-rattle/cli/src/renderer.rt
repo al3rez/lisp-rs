@@ -1,0 +1,68 @@
+//! One immutable release per worker. The host switches workers only after
+//! compilation, the release check and metadata comparison all succeed.
+use crate::{Fallible, Image, Value, session};
+use lisp_rattle::theme::{Draft, Theme};
+
+fn load(input: &Value) -> Fallible<(Theme, String)> {
+    let [version, source, classic, bindings, css, design] =
+        input.as_list().ok_or("expected release")?
+    else {
+        return Err("invalid release".into());
+    };
+    let mut image = Image::new();
+    for (name, value) in bindings.as_object().ok_or("expected asset bindings")? {
+        if !(name.starts_with("classic/") || name.starts_with("assets/")) {
+            return Err("unexpected asset name".into());
+        }
+        image.bind(name, value.clone());
+    }
+    image.eval_strict(
+        "classic.lisp",
+        classic.as_str().ok_or("expected classic source")?,
+    )?;
+    let draft = Draft::compile(
+        image,
+        source.as_str().ok_or("expected source")?,
+        version.as_int().ok_or("expected version")?,
+    )?;
+    let stylesheet = draft.css.clone();
+    let theme = draft.finish(
+        css.as_str().ok_or("expected stylesheet URL")?,
+        design.as_str().ok_or("expected editor URL")?,
+    )?;
+    let names = |items: &[String]| Value::list(items.iter().map(|s| Value::string(s)).collect());
+    let ready = Value::list(vec![
+        version.clone(),
+        Value::string(&stylesheet),
+        Value::boolean(theme.design),
+        names(&theme.themes),
+        names(&theme.accents),
+        names(&theme.arts),
+    ])
+    .to_json()?;
+    Ok((theme, ready))
+}
+
+pub fn serve() -> Fallible<()> {
+    let mut live: Option<Theme> = None;
+    session::lines(4 * 1024 * 1024, |line| {
+        let request = Value::from_json(line)?;
+        let Some(theme) = live.as_mut() else {
+            let (theme, ready) = load(&request)?;
+            live = Some(theme);
+            return Ok(ready);
+        };
+        let Some([entry, args]) = request.as_list() else {
+            return Err("expected renderer request".into());
+        };
+        let name = entry.as_str().ok_or("expected entry point")?;
+        let args = args.as_list().ok_or("expected arguments")?;
+        match (name, args.len()) {
+            ("probe", 0) => Ok("\"ready\"".into()),
+            ("classic/render", 2) | ("user/render", 3) => {
+                Ok(Value::string(&theme.render(name, args)?).to_json()?)
+            }
+            _ => Err("unknown renderer request".into()),
+        }
+    })
+}

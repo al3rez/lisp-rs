@@ -1,0 +1,87 @@
+"""Test the real host/renderer protocol with an isolated store and no real payments."""
+import hashlib
+import http.client
+import json
+import os
+from pathlib import Path
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import select
+
+host, worker = [Path(p).resolve() for p in sys.argv[1:]]
+theme = Path("examples/bazaar/theme.lisp").resolve()
+
+
+def control(*args):
+    return json.loads(subprocess.check_output([host, args[0], directory, *args[1:]], timeout=12))
+
+
+def request(path, cookie="", body=None):
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+    try:
+        conn.request("POST" if body else "GET", path, body=body, headers={
+            "Origin": origin, "Content-Type": "application/x-www-form-urlencoded", "Cookie": cookie,
+        })
+        reply = conn.getresponse()
+        assert reply.status == (303 if body else 200), reply.status
+        return reply.read(), reply.getheader("Set-Cookie", "").split(";")[0]
+    finally:
+        conn.close()
+
+
+with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
+    directory = Path(tmp)
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    origin = f"http://127.0.0.1:{port}"
+    (directory / "bazaar.json").write_text(json.dumps({"public_url": origin, "payments": "mock"}))
+    executable = directory / "renderer"
+    shutil.copy2(worker, executable)
+    app = subprocess.Popen([host, "bazaar", theme, directory, str(port)],
+                           env=dict(os.environ, LISP_RATTLE_RENDERER=str(executable)),
+                           stdout=subprocess.PIPE, text=True)
+    try:
+        assert select.select([app.stdout], [], [], 15)[0], "host startup timeout"
+        assert app.stdout.readline().strip() == origin
+        initial = control("status")["renderer"]
+        assert initial["mode"] == "process" and initial["pid"] > 1
+        assert initial["sha256"] == hashlib.sha256(worker.read_bytes()).hexdigest()
+        _, cookie = request("/classic/add", body="id=hearts")
+        assert cookie
+        cart, _ = request("/classic/cart", cookie)
+        assert b"Hearts in Atlantis" in cart
+        assert control("status")["renderer"]["renders"] > 0
+        os.kill(initial["pid"], signal.SIGKILL)
+        assert request("/classic/cart", cookie)[0] == cart
+        alive = control("status")["renderer"]
+        assert alive["pid"] != initial["pid"] and alive["restarts"] == 1
+        assert control("probe") == {"version": 1, "ready": True}
+        bad = directory / "failed.lisp"
+        bad.write_text(theme.read_text() + "\n(defn check () false)")
+        assert subprocess.run([host, "publish", directory, "1", bad], timeout=10).returncode != 0
+        assert control("status")["renderer"]["pid"] == alive["pid"]
+        original = executable.rename(directory / "pinned")
+        executable.write_text("#!/bin/sh\ntouch " + str(directory / "unexpected") + "\nexit 1\n")
+        executable.chmod(0o700)
+        assert subprocess.run([host, "publish", directory, "1", theme], timeout=10).returncode != 0
+        assert control("status")["renderer"]["pid"] == alive["pid"]
+        os.kill(alive["pid"], signal.SIGKILL)
+        assert subprocess.run([host, "probe", directory], timeout=10).returncode != 0
+        assert not (directory / "unexpected").exists()
+        original.replace(executable)
+        assert control("probe") == {"version": 1, "ready": True}
+        assert request("/classic/cart", cookie)[0] == cart
+        assert control("publish", "1", theme) == 2
+        assert control("status")["renderer"]["pid"] != alive["pid"]
+        assert request("/classic/cart", cookie)[0] == cart
+        assert control("rollback", "2", "1") == 3
+        assert request("/classic/cart", cookie)[0] == cart
+        print("Isolated renderer restart, rejection, publication and rollback preserved the cart")
+    finally:
+        app.terminate()
+        app.wait(timeout=12)

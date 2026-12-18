@@ -1,0 +1,7 @@
+module(name = "lisp_rattle")
+
+bazel_dep(name = "rattle")
+local_path_override(
+    module_name = "rattle",
+    path = "../target/rt-lab/upstream/rattle",
+)

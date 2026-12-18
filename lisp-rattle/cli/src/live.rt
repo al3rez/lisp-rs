@@ -1,0 +1,150 @@
+//! Private demonstration host. Only the owner thread executes Lisp. Each
+//! listener has one IO thread and at most one outstanding request.
+use crate::{SOURCE_LIMIT, console::read, metrics::Metrics};
+use lisp_rattle::{Image, Value};
+use std::{
+    fs,
+    io::{self, BufRead, BufReader, Read, Write},
+    net::{TcpListener, TcpStream},
+    os::unix::{
+        fs::{MetadataExt, PermissionsExt},
+        net::{UnixListener, UnixStream},
+    },
+    path::Path,
+    sync::mpsc::{SyncSender, sync_channel},
+    thread,
+    time::{Duration, Instant},
+};
+
+enum Action {
+    Request(String),
+    Reload(String),
+}
+
+type Answer = Result<String, String>;
+type Job = (Action, SyncSender<Answer>);
+
+fn submit(queue: &SyncSender<Job>, action: Action) -> io::Result<Answer> {
+    let (send, answer) = sync_channel(1);
+    queue
+        .send((action, send))
+        .map_err(|_| io::Error::other("owner stopped"))?;
+    answer.recv().map_err(|_| io::Error::other("owner stopped"))
+}
+
+fn timeout() -> Option<Duration> {
+    Some(Duration::from_secs(3))
+}
+
+fn reply(mut client: TcpStream, status: &str, body: &str) -> io::Result<()> {
+    write!(
+        client,
+        "HTTP/1.1 {status}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n\r\n{body}",
+        body.len()
+    )
+}
+
+fn request(client: TcpStream, queue: &SyncSender<Job>) -> io::Result<()> {
+    client.set_read_timeout(timeout())?;
+    client.set_write_timeout(timeout())?;
+    let mut header = String::new();
+    let mut input = BufReader::new(&client).take(16_384);
+    loop {
+        let n = input.read_line(&mut header)?;
+        if n == 0 || !header.ends_with("\r\n") {
+            return reply(client, "400 Bad Request", "invalid headers");
+        }
+        if n == 2 {
+            break;
+        }
+    }
+    let mut fields = header.lines().next().unwrap_or("").split(' ');
+    if fields.next() != Some("GET") {
+        return reply(client, "405 Method Not Allowed", "GET only");
+    }
+    let target = fields.next().unwrap_or("");
+    if !target.starts_with('/')
+        || target.len() > 4096
+        || !matches!(fields.next(), Some("HTTP/1.1" | "HTTP/1.0"))
+        || fields.next().is_some()
+    {
+        return reply(client, "400 Bad Request", "invalid request");
+    }
+    let path = target.split('?').next().unwrap_or("/");
+    match submit(queue, Action::Request(path.to_owned()))? {
+        Ok(body) => reply(client, "200 OK", &body),
+        Err(_) => reply(client, "500 Internal Server Error", "handler failed"),
+    }
+}
+
+fn edit(mut peer: UnixStream, queue: &SyncSender<Job>) -> io::Result<()> {
+    peer.set_read_timeout(timeout())?;
+    peer.set_write_timeout(timeout())?;
+    let source = read(&peer, SOURCE_LIMIT)?;
+    match submit(queue, Action::Reload(source))? {
+        Ok(result) => writeln!(peer, "ok {result}"),
+        Err(problem) => writeln!(peer, "err {problem}"),
+    }
+}
+
+pub fn serve(mut image: Image, path: &str) -> io::Result<()> {
+    let parent = Path::new(path)
+        .parent()
+        .ok_or_else(|| io::Error::other("missing socket directory"))?;
+    let dir = fs::symlink_metadata(parent)?;
+    if !dir.is_dir() || dir.mode() & 0o077 != 0 {
+        return Err(io::Error::other("socket directory must be private (0700)"));
+    }
+    let web = TcpListener::bind("127.0.0.1:0")?;
+    let address = web.local_addr()?;
+    // Never remove an existing socket. Check directory owner against the
+    // freshly bound socket before accepting any command.
+    let control = UnixListener::bind(path)?;
+    if fs::symlink_metadata(path)?.uid() != dir.uid() {
+        return Err(io::Error::other("socket directory owner mismatch"));
+    }
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+    let (queue, jobs) = sync_channel::<Job>(2);
+    let http = queue.clone();
+    let _web = thread::Builder::new().spawn(move || {
+        for client in web.incoming().flatten() {
+            let _ = request(client, &http);
+        }
+    })?;
+    let _control = thread::Builder::new().spawn(move || {
+        for peer in control.incoming().flatten() {
+            let _ = edit(peer, &queue);
+        }
+    })?;
+    println!("http://{address}");
+    io::stdout().flush()?;
+    let metrics = Metrics::new(0);
+    while let Ok((action, answer)) = jobs.recv() {
+        let start = Instant::now();
+        let request = matches!(&action, Action::Request(_));
+        let result = match action {
+            Action::Request(path) => image.call("user/handle", &[Value::string(&path)]).map(|v| {
+                v.as_str()
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| v.to_string())
+            }),
+            Action::Reload(source) if source.trim() == "LISP/1 METRICS" => {
+                let _ = answer.send(Ok(metrics.render(0).trim_end().to_owned()));
+                continue;
+            }
+            Action::Reload(source) => image.eval("<socket>", &source).map(|v| v.to_string()),
+        };
+        if request {
+            metrics.response(if result.is_ok() { 200 } else { 500 }, start.elapsed());
+        } else {
+            metrics.publication_time.observe(start.elapsed());
+            if result.is_ok() {
+                metrics.published.inc();
+            } else {
+                metrics.rejected.inc();
+            }
+        }
+        let _ = answer.send(result.map_err(|problem| problem.to_string()));
+    }
+    Err(io::Error::other("listeners stopped"))
+}

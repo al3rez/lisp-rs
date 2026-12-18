@@ -198,7 +198,7 @@ impl Replica {
                 }
             }
         }
-        reply
+        reply.into()
     }
 
     pub fn control(&mut self, batch: &str, metrics: &Metrics) -> Result<String> {

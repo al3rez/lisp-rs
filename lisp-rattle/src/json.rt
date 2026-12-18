@@ -1,0 +1,211 @@
+//! Bounded JSON for the image. Charge each decoded value and key before
+//! retaining it, even if a later key would replace it. Numbers are exact i64.
+use crate::{Kind, Value, value::MAX_WEIGHT};
+use std::{collections::BTreeMap, fmt::Write};
+
+pub(crate) const DEPTH: usize = 48;
+type Fallible<T> = Result<T, String>;
+
+pub(crate) fn charge(remaining: &mut usize, amount: usize) -> Fallible<()> {
+    *remaining = crate::budget::debit(*remaining, amount).ok_or("JSON value too large")?;
+    Ok(())
+}
+
+impl Value {
+    pub fn from_json(text: &str) -> Fallible<Self> {
+        fail_if!(text.len() > MAX_WEIGHT, "JSON input too large");
+        let mut parser = Parser { rest: text, remaining: MAX_WEIGHT };
+        let value = parser.value(DEPTH)?;
+        parser.space();
+        fail_if!(!parser.rest.is_empty(), "trailing JSON input");
+        Ok(value)
+    }
+
+    pub fn to_json(&self) -> Fallible<String> {
+        fail_if!(self.weight > MAX_WEIGHT, "JSON value too large");
+        let mut out = String::new();
+        encode(self, DEPTH, &mut out)?;
+        Ok(out)
+    }
+}
+
+struct Parser<'a> {
+    rest: &'a str,
+    remaining: usize,
+}
+
+impl Parser<'_> {
+    fn space(&mut self) {
+        self.rest = self.rest.trim_start_matches([' ', '\r', '\n', '\t']);
+    }
+
+    fn eat(&mut self, literal: &str) -> bool {
+        if let Some(rest) = self.rest.strip_prefix(literal) {
+            self.rest = rest;
+            return true;
+        }
+        false
+    }
+
+    fn value(&mut self, depth: usize) -> Fallible<Value> {
+        let next = crate::budget::debit(depth, 1).ok_or("JSON nesting limit exceeded")?;
+        charge(&mut self.remaining, size_of::<Value>())?;
+        self.space();
+        if self.eat("null") {
+            Ok(Value::nil())
+        } else if self.eat("false") {
+            Ok(Value::boolean(false))
+        } else if self.eat("true") {
+            Ok(Value::boolean(true))
+        } else if self.eat("[") {
+            let mut list = Vec::new();
+            self.space();
+            if !self.eat("]") {
+                loop {
+                    list.push(self.value(next)?);
+                    self.space();
+                    if self.eat("]") {
+                        break;
+                    }
+                    fail_if!(!self.eat(","), "expected comma or closing bracket");
+                }
+            }
+            Ok(Value::list(list))
+        } else if self.eat("{") {
+            let mut map = BTreeMap::new();
+            self.space();
+            if !self.eat("}") {
+                loop {
+                    self.space();
+                    let key = self.string()?;
+                    fail_if!(map.contains_key(&key), "duplicate object key");
+                    self.space();
+                    fail_if!(!self.eat(":"), "expected colon after key");
+                    map.insert(key, self.value(next)?);
+                    self.space();
+                    if self.eat("}") {
+                        break;
+                    }
+                    fail_if!(!self.eat(","), "expected comma or closing brace");
+                }
+            }
+            Ok(Value::object(map))
+        } else if self.rest.starts_with('"') {
+            Ok(Value::string(&self.string()?))
+        } else {
+            let original = self.rest;
+            self.eat("-");
+            let n = self.rest.bytes().take_while(|b| b.is_ascii_digit()).count();
+            fail_if!(n == 0 || (n > 1 && self.rest.starts_with('0')), "invalid JSON integer");
+            self.rest = &self.rest[n..];
+            let number = &original[..original.len() - self.rest.len()];
+            // Keep the same signed-integer subset as the structured host adapter.
+            fail_if!(number == "-0", "negative zero is not a signed integer");
+            Ok(Value::int(number.parse().map_err(|_| "integer outside i64 range")?))
+        }
+    }
+
+    fn quad(&mut self) -> Fallible<u32> {
+        let digits = self.rest.get(..4).ok_or("short Unicode escape")?;
+        fail_if!(!digits.bytes().all(|b| b.is_ascii_hexdigit()), "invalid Unicode escape");
+        self.rest = &self.rest[4..];
+        u32::from_str_radix(digits, 16).map_err(|_| "invalid Unicode escape".into())
+    }
+
+    fn unicode(&mut self) -> Fallible<char> {
+        let mut code = self.quad()?;
+        if (0xd800..=0xdbff).contains(&code) {
+            fail_if!(!self.eat("\\u"), "missing low surrogate");
+            let low = self.quad()?;
+            fail_if!(!(0xdc00..=0xdfff).contains(&low), "invalid low surrogate");
+            code = 0x10000 + (code - 0xd800) * 1024 + low - 0xdc00;
+        }
+        char::from_u32(code).ok_or_else(|| "invalid Unicode scalar".into())
+    }
+
+    fn string(&mut self) -> Fallible<String> {
+        fail_if!(!self.eat("\""), "expected JSON string");
+        let mut out = String::new();
+        loop {
+            // ASCII delimiters are always UTF-8 boundaries.
+            let n =
+                self.rest.bytes().position(|b| b < 32 || b == b'"' || b == b'\\').ok_or("unterminated JSON string")?;
+            charge(&mut self.remaining, n)?;
+            out.push_str(&self.rest[..n]);
+            self.rest = &self.rest[n..];
+            if self.eat("\"") {
+                return Ok(out);
+            }
+            fail_if!(!self.eat("\\"), "unescaped control character");
+            let escaped = self.rest.chars().next().ok_or("missing escape")?;
+            self.rest = &self.rest[escaped.len_utf8()..];
+            let c = match escaped {
+                '"' | '/' | '\\' => escaped,
+                'n' => '\n',
+                'r' => '\r',
+                't' => '\t',
+                'b' => '\x08',
+                'f' => '\x0c',
+                'u' => self.unicode()?,
+                _ => return Err("invalid JSON escape".into()),
+            };
+            charge(&mut self.remaining, c.len_utf8())?;
+            out.push(c);
+        }
+    }
+}
+
+fn quote(text: &str, out: &mut String) -> Fallible<()> {
+    out.push('"');
+    for c in text.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\x08' => out.push_str("\\b"),
+            '\x0c' => out.push_str("\\f"),
+            c if c < ' ' => write!(out, "\\u{:04x}", c as u32).map_err(|_| "JSON encoding failed")?,
+            _ => out.push(c),
+        }
+        fail_if!(out.len() > MAX_WEIGHT, "JSON output too large");
+    }
+    out.push('"');
+    Ok(())
+}
+
+fn encode(value: &Value, depth: usize, out: &mut String) -> Fallible<()> {
+    let next = crate::budget::debit(depth, 1).ok_or("JSON nesting limit exceeded")?;
+    match &value.kind {
+        Kind::Nil => out.push_str("null"),
+        Kind::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+        Kind::Int(n) => out.push_str(&n.to_string()),
+        Kind::Str(s) => quote(s, out)?,
+        Kind::List(items) => {
+            out.push('[');
+            for (i, item) in items.iter().enumerate() {
+                if i != 0 {
+                    out.push(',');
+                }
+                encode(item, next, out)?;
+            }
+            out.push(']');
+        }
+        Kind::Object(map) => {
+            out.push('{');
+            for (i, (key, item)) in map.iter().enumerate() {
+                if i != 0 {
+                    out.push(',');
+                }
+                quote(key, out)?;
+                out.push(':');
+                encode(item, next, out)?;
+            }
+            out.push('}');
+        }
+        _ => return Err("cannot encode a function or symbol as JSON".into()),
+    }
+    fail_if!(out.len() > MAX_WEIGHT, "JSON output too large");
+    Ok(())
+}

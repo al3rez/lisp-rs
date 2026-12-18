@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 use std::{
     collections::HashMap,
     fs,
-    io::{BufRead, BufReader, Read, Write},
+    io::{BufRead, BufReader, Read, Seek, Write},
     net::{Shutdown, TcpListener, TcpStream},
     os::unix::{fs::DirBuilderExt, fs::PermissionsExt, net::UnixStream},
     path::{Path, PathBuf},
@@ -212,27 +212,41 @@ impl Drop for Instance {
 }
 
 fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
+    // The URL must be fixed before launch and reused across restarts. Avoid
+    // competing with ephemeral client ports or other cases in this process.
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    for _ in 0..128 {
+        let offset = (std::process::id() * 32 + NEXT.fetch_add(1, Ordering::Relaxed)) % 12000;
+        let port = 20000 + offset as u16;
+        if TcpListener::bind(("127.0.0.1", port)).is_ok() {
+            return port;
+        }
+    }
+    panic!("no available local test port")
 }
 
 fn start(dir: &Path, theme: &str, port: u16) -> Instance {
+    let mut log = tempfile::tempfile().unwrap();
     let mut child = Command::new(BIN)
         .args(["bazaar", theme])
         .arg(dir)
         .arg(port.to_string())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(log.try_clone().unwrap())
         .spawn()
         .unwrap();
     let mut line = String::new();
     BufReader::new(child.stdout.take().unwrap())
         .read_line(&mut line)
         .unwrap();
-    assert_eq!(line.trim(), format!("http://127.0.0.1:{port}"), "startup");
+    if line.trim() != format!("http://127.0.0.1:{port}") {
+        let _ = child.kill();
+        let status = child.wait().unwrap();
+        log.rewind().unwrap();
+        let error = std::io::read_to_string(log).unwrap();
+        panic!("startup on {port} returned {line:?} ({status}) {error}");
+    }
     Instance {
         child,
         base: line.trim().into(),
@@ -1500,10 +1514,7 @@ fn store_designs_preview_publish_price_and_restore_in_isolation() {
             ("headline", "Small-batch goods, made with care."),
             ("theme", "market"),
             ("accent", "ink"),
-            (
-                "source",
-                include_str!("../src/bin/lisp-rs/commerce/starter.lisp"),
-            ),
+            ("source", lisp_rs::merchant::STARTER),
             ("action", "publish"),
         ],
     );

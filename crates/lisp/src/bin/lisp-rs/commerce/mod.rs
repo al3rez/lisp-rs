@@ -27,7 +27,11 @@ mod design;
 mod files;
 mod merchant;
 mod mockpay;
+mod page_data;
+#[path = "../../../../../../lisp-rattle/src/pages.rt"]
 mod pages;
+#[path = "../../../../../../lisp-rattle/src/payments.rt"]
+mod payments;
 mod storefront;
 mod stripe;
 
@@ -36,7 +40,7 @@ use hyper::{
     HeaderMap, Method, Request, Uri,
     body::{Bytes, Incoming},
 };
-use lisp_rs::{Image, Value};
+use lisp_rs::{Image, Value, merchant::slug_ok, theme};
 use pages::Nav;
 use rusqlite::{Connection, OpenFlags};
 use serde_json::{Value as Json, json};
@@ -54,13 +58,10 @@ use db::Result;
 
 const MAX_FORM: usize = 64 * 1024;
 const MAX_WEBHOOK: usize = 256 * 1024;
-const MAX_PAGE: usize = 2 * 1024 * 1024;
 
 // ------------------------------------------------------------------ helpers
 
-pub fn field<'a>(form: &'a [(String, String)], key: &str) -> &'a str {
-    form.iter().find(|(k, _)| k == key).map_or("", |(_, v)| v.as_str())
-}
+pub use pages::field;
 
 use super::{random_token, storage};
 
@@ -70,14 +71,6 @@ fn sha256(text: &str) -> String {
 
 fn same(a: &str, b: &str) -> bool {
     bool::from(a.as_bytes().ct_eq(b.as_bytes()))
-}
-
-fn slug_ok(s: &str, max: usize) -> bool {
-    !s.is_empty()
-        && s.len() <= max
-        && s.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-        && !s.starts_with('-')
-        && !s.ends_with('-')
 }
 
 fn slugify(title: &str) -> String {
@@ -117,61 +110,20 @@ enum PageKey {
 struct Release {
     theme: assets::Asset,
     design_css: assets::Asset,
-    image: Image,
+    program: theme::Theme,
     pages: HashMap<PageKey, Resp>,
-    design: bool,
     version: i64,
-    themes: Vec<String>,
-    accents: Vec<String>,
-    arts: Vec<String>,
-}
-
-fn pure(image: &mut Image, name: &str, args: &[Value]) -> Result<Value> {
-    image.call_restricted(name, args, &[]).map_err(|e| e.to_string().into())
-}
-
-fn names(image: &Image, global: &str) -> Result<Vec<String>> {
-    let list = image
-        .lookup(global)
-        .and_then(|v| v.as_list())
-        .ok_or_else(|| format!("release must define {global} as a list"))?;
-    let out: Vec<String> = list
-        .iter()
-        .map(|v| v.as_str().filter(|s| slug_ok(s, 24)).map(String::from))
-        .collect::<Option<_>>()
-        .ok_or_else(|| format!("{global} must hold short lowercase names"))?;
-    fail_if!(out.is_empty() || out.len() > 24, format!("{global} must list 1 to 24 names"));
-    Ok(out)
 }
 
 fn build(source: &str, version: i64) -> Result<Release> {
     let mut image = Image::new();
     assets::install(&mut image);
     classic::install(&mut image)?;
-    image.eval_strict(&format!("<release:{version}>"), source).map_err(|e| e.to_string())?;
-    if !image.accepts("user/render", 3) || !image.accepts("user/stylesheet", 0) || !image.accepts("user/check", 0) {
-        return Err("expected (defn render (view store data) ...), (defn stylesheet () ...) \
-                    and (defn check () ...)"
-            .into());
-    }
-    let css = pure(&mut image, "user/stylesheet", &[])?;
-    let css = css.as_str().ok_or("stylesheet must return a string")?;
-    let theme = assets::Asset::css("theme.css", css.to_owned());
-    let design_css = assets::Asset::css("/admin/design.css", format!("{}\n{}", css, include_str!("design.css")));
-    image.bind("assets/theme", Value::string(&theme.url));
-    image.bind("assets/design", Value::string(&design_css.url));
-    fail_if!(pure(&mut image, "user/check", &[])? != Value::boolean(true), "release check did not return true");
-    Ok(Release {
-        theme,
-        design_css,
-        pages: Default::default(),
-        design: image.lookup("user/design-api").and_then(Value::as_int) == Some(1),
-        themes: names(&image, "user/themes")?,
-        accents: names(&image, "user/accents")?,
-        arts: names(&image, "user/arts")?,
-        image,
-        version,
-    })
+    let draft = theme::Draft::compile(image, source, version)?;
+    let theme = assets::Asset::css("theme.css", draft.css.clone());
+    let design_css = assets::Asset::css("/admin/design.css", format!("{}\n{}", draft.css, include_str!("design.css")));
+    let program = draft.finish(&theme.url, &design_css.url)?;
+    Ok(Release { theme, design_css, program, pages: Default::default(), version })
 }
 
 // ------------------------------------------------------------------ core
@@ -235,14 +187,14 @@ impl Core {
         };
         store["cart_count"] = count.into();
         store["release"] = self.release.version.into();
-        if self.release.design && matches!(view, "home" | "product" | "cart") {
+        if self.release.program.design && matches!(view, "home" | "product" | "cart") {
             let program = self.programs.get(&self.db, id)?;
             if view == "home" {
-                merchant::Program::catalog(program, &store, &mut data)?;
+                merchant::catalog(program, &store, &mut data)?;
                 store["query"] = data["query"].clone();
                 store["saved"] = data["saved"].clone();
             } else if let Some(live) = program {
-                data["banner_html"] = live.banner(&store)?;
+                data["banner_html"] = merchant::banner(live, &store)?;
             }
             store["banner_html"] = data["banner_html"].clone();
         }
@@ -254,10 +206,7 @@ impl Core {
     }
 
     fn render_lisp(&mut self, name: &str, args: &[Value]) -> Result<String> {
-        let html = pure(&mut self.release.image, name, args)?;
-        let html = html.as_str().ok_or("render must return a string")?;
-        fail_if!(html.len() > MAX_PAGE, "rendered page too large");
-        Ok(html.to_owned())
+        Ok(self.release.program.render(name, args)?)
     }
 
     fn admin(&self, token: &Option<String>) -> Result<Option<(db::Session, Json)>> {
@@ -274,14 +223,14 @@ impl Core {
     fn publish(&mut self, expected: i64, source: &str) -> Result<String> {
         let version = storage::next_version(self.release.version, expected)?;
         let candidate = build(source, version)?;
-        if !candidate.design && self.db.prepare("SELECT 1 FROM designs LIMIT 1")?.exists([])? {
+        if !candidate.program.design && self.db.prepare("SELECT 1 FROM designs LIMIT 1")?.exists([])? {
             return Err("release must support active store designs".into());
         }
         // Never strand a store on a theme, colour or artwork the release drops.
         for (column, table, list) in [
-            ("theme", "stores", &candidate.themes),
-            ("accent", "stores", &candidate.accents),
-            ("art", "products", &candidate.arts),
+            ("theme", "stores", &candidate.program.themes),
+            ("accent", "stores", &candidate.program.accents),
+            ("art", "products", &candidate.program.arts),
         ] {
             let mut q = self.db.prepare(&format!("SELECT DISTINCT {column} FROM {table}"))?;
             let used: Vec<String> = q.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;

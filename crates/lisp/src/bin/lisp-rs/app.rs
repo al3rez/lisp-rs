@@ -14,8 +14,7 @@ use std::{
 };
 
 pub(super) type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
-pub(super) const STATE: &str = "user/state";
-const ENTRY: &str = "user/request";
+pub(super) use lisp_rs::app::{STATE, build, evaluate};
 
 pub struct App {
     db: Connection,
@@ -69,29 +68,6 @@ pub fn token(dir: &Path, name: &str, prefix: &str) -> storage::DbResult<String> 
         format!("invalid {name}")
     );
     Ok(value)
-}
-
-pub(super) fn build(source: &str, version: i64, state: Option<&Value>, interrupt: Interrupt) -> Result<Image> {
-    let mut image = Image::with_interrupt(interrupt);
-    if let Some(data) = state {
-        image.bind(STATE, data.clone());
-    }
-    image.eval_strict(&format!("<release:{version}>"), source)?;
-    if !image.accepts(ENTRY, 3) || !image.accepts("user/check", 0) {
-        return Err("expected (defn request (method path body) ...) and (defn check () ...)".into());
-    }
-    let next = image.lookup(STATE).ok_or("missing (defonce state ...)")?;
-    fail_if!(state.is_some_and(|old| next != old), "release attempted to replace persisted state");
-    next.to_json()?;
-    checked(image)
-}
-
-fn checked(mut image: Image) -> Result<Image> {
-    fail_if!(
-        image.call_restricted("user/check", &[], &[])? != Value::boolean(true),
-        "release check did not return true"
-    );
-    Ok(image)
 }
 
 impl App {
@@ -236,46 +212,11 @@ impl App {
 
     fn request(&mut self, request: Http) -> Result<Reply> {
         let (reply, update) = evaluate(&mut self.image, &self.source, self.version, request)?;
-        let Some((candidate, data)) = update else { return Ok(reply) };
+        let Some((candidate, data)) = update else { return Ok(reply.into()) };
         self.check_storage()?;
         let mut save = self.db.prepare_cached("UPDATE live SET state=? WHERE id=1 AND version=?")?;
         fail_if!(save.execute(params![data, self.version])? != 1, "externally changed database");
         self.image = candidate;
-        Ok(reply)
+        Ok(reply.into())
     }
-}
-
-// Both persistence backends validate the same candidate before committing.
-// A caller must discard it on conflict, rejection or an ambiguous commit.
-pub(super) type Evaluation = (Reply, Option<(Image, String)>);
-pub(super) fn evaluate(image: &mut Image, source: &str, version: i64, request: Http) -> Result<Evaluation> {
-    let body = match request.body.as_str() {
-        "" => Value::nil(),
-        json => match Value::from_json(json) {
-            Ok(value) => value,
-            Err(_) => return Ok((Reply::text(400, "invalid JSON"), None)),
-        },
-    };
-    let args = [Value::string(&request.method), Value::string(&request.path), body];
-    if request.method == "GET" {
-        let value = image.call_restricted(ENTRY, &args, &[])?;
-        return Ok((Reply::decode(value)?, None));
-    }
-
-    let mut fork = image.clone();
-    let reply = Reply::decode(fork.call_restricted(ENTRY, &args, &[STATE])?)?;
-    if !(200..300).contains(&reply.status) || fork.lookup(STATE) == image.lookup(STATE) {
-        return Ok((reply, None));
-    }
-    let data = fork.lookup(STATE).ok_or("missing state")?.to_json()?;
-    let state = Value::from_json(&data)?;
-    // Only initializer execution can capture a value from the previous boot.
-    // Always validate the canonical JSON state before the SQLite commit.
-    let candidate = if fork.used_during_load(STATE) {
-        build(source, version, Some(&state), image.interrupt())?
-    } else {
-        fork.bind(STATE, state);
-        checked(fork)?
-    };
-    Ok((reply, Some((candidate, data))))
 }

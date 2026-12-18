@@ -1,5 +1,5 @@
 #[macro_use]
-#[path = "../../guard.rs"]
+#[path = "../../../../../lisp-rattle/src/guard.rt"]
 mod guard;
 #[cfg(unix)]
 macro_rules! reject_if {
@@ -14,7 +14,13 @@ macro_rules! reject_if {
 mod app;
 #[cfg(unix)]
 mod commerce;
+#[path = "../../../../../lisp-rattle/cli/src/console.rt"]
+mod console;
 #[cfg(unix)]
+#[path = "../../../../../lisp-rattle/cli/src/control.rt"]
+mod control;
+#[cfg(unix)]
+#[path = "../../../../../lisp-rattle/cli/src/metrics.rt"]
 mod metrics;
 #[cfg(unix)]
 mod replica;
@@ -25,14 +31,9 @@ mod storage;
 #[cfg(unix)]
 mod tailnet;
 
+use console::{repl, source as read_source};
 use lisp_rs::Image;
-use std::{
-    env, fs,
-    io::Read,
-    io::{self, IsTerminal, Write},
-    path::Path,
-    process::ExitCode,
-};
+use std::{env, io, path::Path, process::ExitCode};
 
 const USAGE: &str = "Usage: lisp-rs [FILE]
        lisp-rs serve FILE SOCKET    (Unix)
@@ -67,18 +68,6 @@ fn random_token() -> io::Result<String> {
     let mut bytes = [0u8; 32];
     getrandom::fill(&mut bytes)?;
     Ok(hex::encode(bytes))
-}
-
-fn read_source(path: &str) -> io::Result<String> {
-    let mut text = String::new();
-    let mut read = |input: &mut dyn Read| input.take(1048577).read_to_string(&mut text);
-    if path == "-" {
-        read(&mut io::stdin())?;
-    } else {
-        read(&mut fs::File::open(path)?)?;
-    }
-    fail_if!(text.len() > 1048576, io::Error::other("source exceeds 1 MiB"));
-    Ok(text)
 }
 
 // A hard per-process boundary for Linux workers, including native allocations.
@@ -116,7 +105,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             server::Mode::Demo(Box::new(image)).serve(server::Access::Demo, Path::new(socket), 0)?;
         }
         #[cfg(unix)]
-        [cmd, socket] if cmd == "send" => server::send(Path::new(socket), &read_source("-")?)?,
+        [cmd, socket] if cmd == "send" => control::send(Path::new(socket), &read_source("-")?)?,
         #[cfg(unix)]
         [cmd, file, dir, extra @ ..]
             if (cmd == "app" && extra.len() <= 1) || (cmd == "tailnet" && extra.len() == 1) =>
@@ -168,46 +157,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 _ => return Err(USAGE.into()),
             };
             app::private_dir(path)?;
-            server::send(&path.join("control.sock"), &message)?;
+            control::send(&path.join("control.sock"), &message)?;
         }
         #[cfg(not(unix))]
         _ => return Err(USAGE.into()),
     }
-    Ok(())
-}
-
-fn repl(image: &mut Image) -> Result<(), Box<dyn std::error::Error>> {
-    let stdin = io::stdin();
-    let interactive = stdin.is_terminal();
-    let mut source = String::new();
-    let mut submission = 1;
-    let mut failed = false;
-    loop {
-        if interactive {
-            let prompt = if source.is_empty() { "user> " } else { "....> " };
-            print!("{prompt}");
-            io::stdout().flush()?;
-        }
-        let eof = io::BufRead::read_line(&mut stdin.lock().take((1048577 - source.len()) as u64), &mut source)? == 0;
-        fail_if!(source.len() > 1048576, "source exceeds 1 MiB");
-        if source.is_empty() {
-            break;
-        }
-        if source.trim().is_empty() || source.trim_start().starts_with(';') {
-            source.clear();
-            continue;
-        }
-        match image.eval(&format!("<repl:{submission}>"), &source) {
-            Ok(value) => println!("{value}"),
-            Err(e) if !eof && e.is_incomplete() => continue,
-            Err(e) => {
-                eprintln!("{e}");
-                failed = true;
-            }
-        }
-        source.clear();
-        submission += 1;
-    }
-    fail_if!(failed && !interactive, "one or more submissions failed");
     Ok(())
 }

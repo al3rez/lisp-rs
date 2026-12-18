@@ -113,6 +113,13 @@ mod unix {
                 .contains("division by zero")
         );
         assert_eq!(get(addr), "v2 /shop (visit 3)");
+        let metrics = send("LISP/1 METRICS");
+        assert!(metrics.status.success());
+        let report = String::from_utf8(metrics.stdout).unwrap();
+        assert!(
+            report.contains("lisp_http_request_seconds_count 3\n"),
+            "{report}"
+        );
         assert!(demo.child.try_wait().unwrap().is_none());
     }
 

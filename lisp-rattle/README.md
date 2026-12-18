@@ -1,0 +1,76 @@
+# lisp-rattle
+
+An in-progress port of the Lisp engine and storefront to [Rattle](https://github.com/anthropics/rattle). Most modules use its [Rust dialect](https://github.com/anthropics/rattle/blob/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/tests/dialect/README.md). The reader, compiler, VM, work accounting and JSON parser use [a plain Rattle function with a contract](src/budget.rt). It specifies when a debit fails and how much allowance remains after success.
+
+## Run the portable preview
+
+From the repository root with Python 3 and Rust 1.94 or later on macOS or Linux, run
+
+```sh
+export PATH="$HOME/.cargo/bin:$PATH"
+python3 lisp-rattle/preview.py --test
+bin=target/lisp-rattle-preview/lisp-rattle-preview
+echo '(defn twice (x) (+ x x)) (twice 21)' | "$bin" -
+"$bin" offer examples/bazaar/summer.lisp 3000 1
+```
+
+The preview uses rustc on a temporary copy with dialect and proof annotations removed. It has no Cargo dependencies. It exercises the executable body of the resource check. Only the native toolchain can check the contract.
+
+With no argument the CLI starts the REPL. For a local live-reload demo, start the server in one terminal and use the printed socket path in another. Open the HTTP URL before and after sending an update. The visit count survives.
+
+```sh
+dir=$(mktemp -d)
+echo "$dir/control"
+"$bin" serve examples/counter.lisp "$dir/control"
+```
+
+```sh
+bin=target/lisp-rattle-preview/lisp-rattle-preview
+"$bin" send "$socket" < examples/reload.lisp
+"$bin" metrics "$socket"
+```
+
+Set `socket` to the path printed in the first terminal. The server listens on loopback. Anyone with access to the owner socket can execute Lisp. Use a fresh private directory and trusted code. Remove the socket and directory after stopping the process.
+
+## Application and commerce
+
+`app FILE` reads one JSON array per line from stdin. Each response gives the HTTP status, MIME type and body string. A reload takes the complete new source text. Failed checks keep the previous code and state live. This runner holds data in memory until exit.
+
+```sh
+"$bin" app examples/shop.lisp <<'END'
+["PUT","/products",{"sku":"m1","title":"Mug","cents":305}]
+["GET","/",null]
+["GET","/products",null]
+END
+```
+
+`render THEME VIEW` takes an object with `store` and `data` on stdin. It runs the release check and prints rendered HTML. `orders FILE` takes an object with `store` and `orders`. `offer FILE CENTS UNITS` evaluates a restricted merchant promotion. [The executable examples](session_test.py) cover all of these commands and reload a running shop.
+
+The [Cargo adapter](../crates/lisp/src/lib.rs) compiles the shared modules with rustc and uses `checked_sub` for the contracted debit. Cargo also builds the existing operational host. It still owns SQLite, backup and restore, etcd, HTTP admission, TLS clients, authentication, asset packaging, catalog queries, payment transport and the mock processor. The Rattle CLI does not replace those services. It rejects `LISP_MAX_AS_MIB` because the host memory limiter is unavailable there. Rattle panics abort the process. Keep untrusted workloads isolated and keep using the existing service for durable state.
+
+## Build and check with Rattle
+
+Use a disposable **x86-64 Linux environment with AVX2**, Bash 4.4+, GNU utilities, gcc, rustup, Python 3 and Bazelisk as `bazel`. The [upstream bootstrap guide](https://github.com/anthropics/rattle/blob/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/README.md#building-from-source) recommends 32 GiB and estimates four to six hours on 12 cores. Start with a clean `target/rt-lab`. The source script verifies the upstream archive checksum on download and preserves any existing source directory. Cargo clean removes this directory.
+
+```sh
+export PATH="$HOME/.cargo/bin:$PATH"
+./lisp-rattle/source.sh
+(cd target/rt-lab/upstream/antt && rustup target add x86_64-unknown-linux-musl)
+(cd target/rt-lab/upstream/rattle && ./bootstrap.sh)
+./lisp-rattle/native.sh
+```
+
+The native gate builds the CLI with proofs enabled, runs the Rattle tests and feeds the resulting binary to the external client tests. It fails if the compiler is absent. The HTTP test client itself is built with rustc. Bazel analysis alone (`--nobuild`) checks dependencies and target definitions only. Do not treat a preview pass or grammar acceptance as a native build or proof.
+
+## Parser checks on other architectures
+
+The upstream AnTT syntax grammar can run independently of the Rattle backend. After running `source.sh`, use
+
+```sh
+(cd target/rt-lab/upstream/antt && cargo build --locked --release --package antt)
+python3 -m venv target/rt-lab/syntax-venv
+target/rt-lab/syntax-venv/bin/pip install tree-sitter==0.27.0 tree-sitter-rust==0.24.2
+target/rt-lab/syntax-venv/bin/python lisp-rattle/grammar.py
+```
+
+Tree-sitter locates function boundaries. AnTT receives the original bytes for the module and each located function body. This check excludes macro expansion, resolution, type and borrow checking, code generation and proofs.

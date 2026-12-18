@@ -79,7 +79,6 @@ dependencies = [
 name = "lisp-rs"
 version = "0.1.0"
 dependencies = [
- "serde_core",
  "serde_json",
 ]
 

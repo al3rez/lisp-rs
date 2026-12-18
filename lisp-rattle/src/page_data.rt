@@ -1,0 +1,24 @@
+//! Read-only page inputs for standalone rendering.
+pub use crate::{Value as Json, escape_html};
+
+pub fn asset_url(path: &str) -> &str {
+    path
+}
+
+pub fn text<'a>(row: &'a Json, key: &str) -> Option<&'a str> {
+    row.as_object()?.get(key)?.as_str()
+}
+
+pub fn number(row: &Json, key: &str) -> Option<i64> {
+    row.as_object()?.get(key)?.as_int()
+}
+
+pub fn array<'a>(row: &'a Json, key: &str) -> Option<&'a [Json]> {
+    row.as_object()?.get(key)?.as_list()
+}
+
+pub fn boolean(row: &Json, key: &str) -> Option<bool> {
+    row.as_object()
+        .and_then(|m| m.get(key))
+        .and_then(Json::as_bool)
+}

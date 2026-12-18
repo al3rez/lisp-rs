@@ -86,8 +86,8 @@ fn execute(tx: &mut Transaction, frames: &mut Vec<Frame>, stack: &mut Vec<Value>
         let frame = frames.last_mut().unwrap();
         let (op, at) = &frame.function.code.ops[frame.ip];
         frame.ip += 1;
-        tx.fuel = tx.fuel.checked_sub(1).ok_or_else(|| at.limit("instruction budget exceeded"))?;
-        if tx.fuel.is_multiple_of(1024) {
+        tx.fuel = crate::budget::debit(tx.fuel, 1).ok_or_else(|| at.limit("instruction budget exceeded"))?;
+        if tx.fuel & 1023 == 0 {
             tx.poll(at)?;
         }
         fail_if!(stack.len() > 262_144, at.limit("VM stack limit exceeded"));

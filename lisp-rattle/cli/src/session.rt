@@ -1,0 +1,82 @@
+//! Local, in-memory application runner. One JSON command per line. Candidate
+//! images replace the current image only after a successful check.
+use crate::{Fallible, SOURCE_LIMIT};
+use lisp_rattle::{Image, Interrupt, Value, app};
+use std::io::{self, BufRead, Read, Write};
+
+struct Session {
+    source: String,
+    version: i64,
+    image: Image,
+}
+
+impl Session {
+    fn run(&mut self, line: &str) -> Fallible<String> {
+        let command = Value::from_json(line)?;
+        let args = command.as_list().ok_or("expected a command array")?;
+        if let [op, source] = args
+            && op.as_str() == Some("reload")
+        {
+            let source = source.as_str().ok_or("expected source text")?;
+            let version = self.version.checked_add(1).ok_or("version exhausted")?;
+            let state = self.image.lookup(app::STATE).ok_or("missing state")?;
+            let image = app::build(source, version, Some(state), self.image.interrupt())?;
+            self.image = image;
+            self.source = source.into();
+            self.version = version;
+            return Ok(format!("[\"reloaded\",{version}]"));
+        }
+        let [method, path, body] = args else {
+            return Err("expected [method, path, body] or [reload, source]".into());
+        };
+        let request = app::Http {
+            method: method.as_str().ok_or("expected method")?.into(),
+            path: path.as_str().ok_or("expected path")?.into(),
+            body: body.to_json()?,
+        };
+        let (response, update) =
+            app::evaluate(&mut self.image, &self.source, self.version, request)?;
+        let output = Value::list(vec![
+            Value::int(i64::from(response.status)),
+            Value::string(response.mime),
+            Value::string(&response.body),
+        ])
+        .to_json()?;
+        if let Some((image, _)) = update {
+            self.image = image;
+        }
+        Ok(output)
+    }
+}
+
+pub fn serve(source: String) -> Fallible<()> {
+    let image = app::build(&source, 1, None, Interrupt::default())?;
+    let mut session = Session {
+        source,
+        version: 1,
+        image,
+    };
+    let stdin = io::stdin();
+    let mut input = stdin.lock();
+    let mut line = String::new();
+    loop {
+        line.clear();
+        let n = (&mut input)
+            .take((SOURCE_LIMIT + 1) as u64)
+            .read_line(&mut line)?;
+        if n == 0 {
+            return Ok(());
+        }
+        if n > SOURCE_LIMIT {
+            return Err("command exceeds 1 MiB".into());
+        }
+        match session.run(&line) {
+            Ok(value) => println!("{value}"),
+            Err(error) => {
+                eprintln!("{error}");
+                println!("[\"error\"]");
+            }
+        }
+        io::stdout().flush()?;
+    }
+}

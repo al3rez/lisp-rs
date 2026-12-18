@@ -8,7 +8,7 @@ pub use super::storage::DbResult as Result;
 
 pub const SCHEMA: i64 = 3;
 pub const MAX_PRODUCTS: i64 = 200;
-pub const MAX_VARIANTS: usize = 12;
+pub use super::pages::{MAX_VARIANTS, Summary};
 pub const MAX_PRICE: i64 = 10_000_000;
 pub const CHECKOUT_SECONDS: i64 = 31 * 60;
 
@@ -450,26 +450,22 @@ pub fn set_quantity(db: &Connection, token: &str, variant: i64, quantity: i64) -
     Ok(())
 }
 
-record!(Line {
-    variant: i64, title: String, price: i64, quantity: i64, stock: Option<i64>, handle: String, art: String,
-});
+pub use super::payments::{Line, shipping_for};
 
 read!(cart_lines(db, token: &str, store: i64) -> Vec<Line>,
 many "SELECT v.id, p.title || CASE WHEN v.name='' THEN '' ELSE ' — ' || v.name END,
                  v.price, c.quantity, v.stock,p.handle,p.art
           FROM cart_items c JOIN variants v ON v.id=c.variant JOIN products p ON p.id=v.product
           WHERE c.cart=? AND p.store=? AND p.status='active' ORDER BY p.title, v.position",
-Line::read);
+|row| {
+    let (variant, title, price, quantity, stock, handle, art) = row.try_into()?;
+    Ok(Line { variant, title, price, quantity, stock, handle, art })
+});
 
 read!(cart_count(db, token: &str, store: i64) -> i64,
     one "SELECT COALESCE(SUM(c.quantity),0) FROM cart_items c
          JOIN variants v ON v.id=c.variant JOIN products p ON p.id=v.product
          WHERE c.cart=? AND p.store=? AND p.status='active'", |r| r.get(0));
-
-pub fn shipping_for(store: &Json, subtotal: i64) -> i64 {
-    let free = store["free_over"].as_i64().unwrap_or(0);
-    if subtotal == 0 || (free > 0 && subtotal >= free) { 0 } else { store["shipping"].as_i64().unwrap_or(0) }
-}
 
 // ---------------------------------------------------------------- orders
 
@@ -730,8 +726,6 @@ pub fn unresolved(db: &Connection) -> Result<Json> {
     Ok(json!({"count":count,"oldest_seconds":oldest.map(|n|now().saturating_sub(n)),"orders":items}))
 }
 
-record!(Summary { paid_orders: i64, revenue: i64, to_fulfil: i64, products: i64 });
-
 read!(summary(db, store: i64) -> Summary,
 one "SELECT
             (SELECT COUNT(*) FROM orders WHERE store=?1 AND status='paid'),
@@ -739,7 +733,10 @@ one "SELECT
             (SELECT COUNT(*) FROM orders WHERE store=?1 AND status='paid'
                 AND fulfillment='unfulfilled'),
             (SELECT COUNT(*) FROM products WHERE store=?1 AND status!='archived')",
-Summary::read);
+|row| {
+    let (paid_orders, revenue, to_fulfil, products) = row.try_into()?;
+    Ok(Summary { paid_orders, revenue, to_fulfil, products })
+});
 
 read!(store_slugs(db) -> Vec<(String, String)>,
     many "SELECT slug, name FROM stores WHERE published=1 ORDER BY id DESC LIMIT 24",

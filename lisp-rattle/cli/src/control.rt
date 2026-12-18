@@ -1,0 +1,31 @@
+//! Owner-socket client. Never retry a possibly committed command automatically.
+use std::{
+    io::{self, Write},
+    net::Shutdown,
+    os::unix::net::UnixStream,
+    path::Path,
+    time::Duration,
+};
+
+pub const MAX_CONTROL: u64 = 1024 * 1024 + 128;
+pub const IO_TIMEOUT: Duration = Duration::from_secs(8);
+
+pub fn send(path: &Path, source: &str) -> io::Result<()> {
+    if source.len() as u64 > MAX_CONTROL {
+        return Err(io::Error::other("batch too large"));
+    }
+    let mut stream = UnixStream::connect(path)?;
+    stream.set_read_timeout(Some(IO_TIMEOUT))?;
+    stream.set_write_timeout(Some(IO_TIMEOUT))?;
+    stream.write_all(source.as_bytes())?;
+    stream.shutdown(Shutdown::Write)?;
+    let reply = crate::console::read(stream, 32 * 1024 * 1024)?;
+    if let Some(value) = reply.strip_prefix("ok ") {
+        print!("{value}");
+        Ok(())
+    } else {
+        Err(io::Error::other(
+            if reply.is_empty() { "no reply, check status before retrying" } else { reply.trim_end() }.to_owned(),
+        ))
+    }
+}

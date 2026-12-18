@@ -48,8 +48,8 @@ impl Reader<'_> {
     }
     fn form(&mut self, depth: usize) -> Result<Value> {
         let start = self.pos;
-        self.forms =
-            self.forms.checked_sub(1).ok_or_else(|| self.source.span(start, start).error("form limit exceeded"))?;
+        self.forms = crate::budget::debit(self.forms, 1)
+            .ok_or_else(|| self.source.span(start, start).error("form limit exceeded"))?;
         fail_if!(depth >= 128, self.source.span(start, start).error("reader nesting limit exceeded"));
         let c = self.next().expect("form follows lookahead");
         let kind = match c {
@@ -88,7 +88,7 @@ impl Reader<'_> {
                     self.next();
                 }
                 let word = &self.text[start..self.pos];
-                let digits = word.strip_prefix(['-', '+']).unwrap_or(word);
+                let digits = word.strip_prefix('-').or_else(|| word.strip_prefix('+')).unwrap_or(word);
                 match word {
                     "nil" => Kind::Nil,
                     "true" => Kind::Bool(true),

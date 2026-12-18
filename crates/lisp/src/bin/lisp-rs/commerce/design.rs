@@ -3,7 +3,7 @@
 //! publishing it appends a new version without changing order history.
 use super::{
     Core, Json, Nav, Req, Resp, Result, clean, db, field,
-    merchant::{Program, STARTER},
+    merchant::{Program, STARTER, catalog},
     pages::{self, e},
     sha256,
 };
@@ -76,10 +76,12 @@ impl Draft {
 
     fn check(&self, c: &Core) -> Result<Program> {
         let s = &self.store;
-        if !c.release.themes.iter().any(|t| s["theme"] == *t) || !c.release.accents.iter().any(|a| s["accent"] == *a) {
+        if !c.release.program.themes.iter().any(|t| s["theme"] == *t)
+            || !c.release.program.accents.iter().any(|a| s["accent"] == *a)
+        {
             return Err("Choose a current layout and colour.".into());
         }
-        Program::compile(&self.source)
+        Ok(Program::compile(&self.source)?)
     }
 }
 
@@ -146,8 +148,8 @@ impl Editor<'_> {
             csrf = e(self.csrf),
             rev = self.revision,
             version = self.version,
-            themes = options(&c.release.themes, &store["theme"]),
-            accents = options(&c.release.accents, &store["accent"]),
+            themes = options(&c.release.program.themes, &store["theme"]),
+            accents = options(&c.release.program.accents, &store["accent"]),
             source = e(&draft.source),
             sample = pages::dollars(self.sample),
             units = self.units
@@ -156,7 +158,7 @@ impl Editor<'_> {
 }
 
 pub fn page(c: &mut Core, nav: &Nav, r: &Req) -> Result<Resp> {
-    if !c.release.design {
+    if !c.release.program.design {
         return Ok(Resp::text(409, "Publish a theme that supports the visual editor first."));
     }
     let store = nav.store;
@@ -235,7 +237,7 @@ pub fn page(c: &mut Core, nav: &Nav, r: &Req) -> Result<Resp> {
     draft.store["cart_count"] = 0.into();
     let checked = (|| -> Result<String> {
         let mut program = draft.check(c)?;
-        Program::catalog(Some(&mut program), &draft.store, &mut data)?;
+        catalog(Some(&mut program), &draft.store, &mut data)?;
         let offer = program.offer(editor.sample, editor.units)?;
         // Exercise the customer view too, without any editing controls.
         c.render_page("home", &draft.store, &data)?;
@@ -252,7 +254,7 @@ pub fn page(c: &mut Core, nav: &Nav, r: &Req) -> Result<Resp> {
         Err(err) => {
             editor.error = Some(err.to_string());
             data = raw;
-            Program::catalog(None, &draft.store, &mut data)?;
+            catalog(None, &draft.store, &mut data)?;
             draft.store["theme"] = store["theme"].clone();
             draft.store["accent"] = store["accent"].clone();
             "Fix the error above and preview again.".to_owned()

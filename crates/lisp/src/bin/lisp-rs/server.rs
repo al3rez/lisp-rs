@@ -16,12 +16,8 @@ use lisp_rs::{Image, Interrupt, Value};
 use std::{
     convert::Infallible,
     fs,
-    io::{self, Read, Write},
-    net::Shutdown,
-    os::unix::{
-        fs::{FileTypeExt, PermissionsExt},
-        net::UnixStream,
-    },
+    io::{self, Write},
+    os::unix::fs::{FileTypeExt, PermissionsExt},
     path::Path,
     sync::Arc,
     time::Duration,
@@ -36,9 +32,9 @@ use tokio::{
     time::timeout,
 };
 
-const MAX_CONTROL: u64 = 1024 * 1024 + 128;
+use super::control::{IO_TIMEOUT, MAX_CONTROL};
 const MAX_BODY: usize = 128 * 1024;
-const IO_TIMEOUT: Duration = Duration::from_secs(8);
+
 type HttpResponse = Response<Full<Bytes>>;
 pub enum Access {
     Demo,
@@ -56,11 +52,14 @@ pub enum Mode {
     App(Box<App>),
     Replica(Box<super::replica::Replica>),
 }
-pub struct Http {
-    pub method: String,
-    pub path: String,
-    pub body: String,
+pub use lisp_rs::app::Http;
+
+impl From<lisp_rs::app::Response> for Reply {
+    fn from(r: lisp_rs::app::Response) -> Self {
+        Self { editor: r.editor, ..Self::new(r.status, r.mime, r.body) }
+    }
 }
+
 #[derive(Default, Clone)]
 pub struct Reply {
     pub status: u16,
@@ -81,27 +80,6 @@ impl Reply {
     pub fn text(status: u16, body: &str) -> Self {
         Self::new(status, "text/plain; charset=utf-8", Bytes::copy_from_slice(body.as_bytes()))
     }
-    pub fn decode(value: Value) -> Result<Self, String> {
-        let Some([status, kind, body]) = value.as_list() else {
-            return Err("expected (status type body)".into());
-        };
-        let status = status
-            .as_int()
-            .filter(|s| matches!(*s, 200 | 201 | 400 | 403 | 404 | 409 | 422 | 500 | 503))
-            .ok_or("invalid response status")? as u16;
-        let text = |error| body.as_str().map(String::from).ok_or(error);
-        let (mime, body) = match kind.as_str() {
-            Some("json") => ("application/json", body.to_json()?),
-            Some("css") => ("text/css; charset=utf-8", text("expected CSS")?),
-            Some("javascript") => ("text/javascript; charset=utf-8", text("expected JavaScript")?),
-            Some("html" | "editor") => ("text/html; charset=utf-8", text("expected HTML string")?),
-            Some("text") => ("text/plain; charset=utf-8", text("expected text string")?),
-            _ => return Err("invalid response type".into()),
-        };
-        fail_if!(body.len() > 1024 * 1024, "response too large");
-        Ok(Self { editor: kind.as_str() == Some("editor"), ..Self::new(status, mime, body) })
-    }
-
     fn response(self, bazaar: bool) -> HttpResponse {
         let policy = if bazaar {
             "default-src 'none'; style-src 'self'; img-src 'self' data:; form-action 'self' https://checkout.stripe.com; frame-ancestors 'none'; base-uri 'none'"
@@ -453,25 +431,6 @@ async fn control_batch(mut stream: tokio::net::UnixStream, service: Service) -> 
     };
     stream.write_all(message.as_bytes()).await?;
     stream.shutdown().await
-}
-
-pub fn send(path: &Path, source: &str) -> io::Result<()> {
-    fail_if!(source.len() as u64 > MAX_CONTROL, io::Error::other("batch too large"));
-    let mut stream = UnixStream::connect(path)?;
-    stream.set_read_timeout(Some(IO_TIMEOUT))?;
-    stream.set_write_timeout(Some(IO_TIMEOUT))?;
-    stream.write_all(source.as_bytes())?;
-    stream.shutdown(Shutdown::Write)?;
-    let mut reply = String::new();
-    stream.read_to_string(&mut reply)?;
-    if let Some(value) = reply.strip_prefix("ok ") {
-        print!("{value}");
-        Ok(())
-    } else {
-        Err(io::Error::other(
-            if reply.is_empty() { "no reply, check status before retrying" } else { reply.trim_end() }.to_owned(),
-        ))
-    }
 }
 
 #[cfg(test)]

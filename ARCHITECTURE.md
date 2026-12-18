@@ -67,6 +67,21 @@ These are design references only.
    Require differential tests against bytecode and invalidation on global updates
    for any specialization. Treat all input as trusted until isolation is proven.
 
+## Rattle migration
+
+The [shared engine](lisp-rattle/src/lib.rt) uses Rattle's Rust dialect.
+The native Bazel target loads its own contracted budget check. Cargo imports
+the shared sources by path and implements that operation with checked subtraction.
+The image uses a bounded, exact-integer JSON codec. Only the Cargo adapter
+accepts structured serde values. Both paths check depth, weight and integer range.
+
+The shared modules build and validate a release, evaluate a request and return
+an optional candidate image with its canonical state. SQLite and etcd adapters
+decide whether to commit it. Theme compilation, merchant rules, page rendering,
+pricing and refund totals run independently of those adapters. The standalone
+CLI keeps its application state in memory. [Build and verification details](lisp-rattle/README.md)
+describe which checks require the native compiler.
+
 ## Application release boundary
 
 Milestone 2 uses Hyper for HTTP/1, Tokio for bounded concurrent I/O, serde_json

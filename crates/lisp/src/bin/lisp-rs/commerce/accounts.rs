@@ -127,7 +127,7 @@ pub(super) async fn signup(r: Req, ctx: &Arc<Ctx>) -> Resp {
         return Resp::busy();
     };
     let outcome = on_owner!(ctx, "signup", move |c| {
-        db::sign_up(&mut c.db, &email, &hash, &name, &slug, &c.release.themes[0])
+        db::sign_up(&mut c.db, &email, &hash, &name, &slug, &c.release.program.themes[0])
     });
     match outcome {
         Ok(merchant) => {

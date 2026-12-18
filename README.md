@@ -1,6 +1,10 @@
 # lisp-rs
 
-A portable Rust bytecode compiler, live Lisp image and application host.
+A portable bytecode compiler, live Lisp image and Rust application host.
+The [lisp-rattle port](lisp-rattle/README.md) shares the engine and parts of
+the storefront with this build. It has a separate experimental CLI and native
+verification target. Continue to use the Cargo host for persistent stores.
+
 The storefront is an executable example of [Graham's Viaweb idea](https://paulgraham.com/avg.html).
 Merchants edit a catalog in a browser. Developers extend the routing language and
 templates in Lisp, test a complete release and swap it under live traffic.
@@ -147,7 +151,7 @@ owner socket and has no persistent state. Use `app` for checked releases.
   backtick for quasiquote, comma for unquote and `,@` for list splicing.
   A macro can return new definitions. Existing expansions stay compiled until
   their callers are resubmitted. Macro authors are responsible for name capture.
-  [The prelude](crates/lisp/src/prelude.lisp) defines `when` and `defn` in Lisp.
+  [The prelude](lisp-rattle/src/prelude.lisp) defines `when` and `defn` in Lisp.
 - Core functions are `+`, `-`, `*`, `/` (integer division), `<`, `=`, `not`,
   `str`, `list`, `first`, `rest`, `cons`, `count` and `error`.
 - `(try expr (catch message body ...))` catches runtime errors across calls.

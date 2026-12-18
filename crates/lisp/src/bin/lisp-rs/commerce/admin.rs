@@ -78,8 +78,8 @@ fn settings_input(form: &[(String, String)], release: &super::Release) -> Option
     Some(db::Settings {
         name: clean(field(form, "name"), 60, false).filter(|n| !n.is_empty())?,
         headline: clean(field(form, "headline"), 120, false)?,
-        theme: selected("theme", &release.themes)?,
-        accent: selected("accent", &release.accents)?,
+        theme: selected("theme", &release.program.themes)?,
+        accent: selected("accent", &release.program.accents)?,
         shipping: pages::parse_dollars(field(form, "shipping")).filter(|v| *v <= 100_000)?,
         free_over: pages::parse_dollars(field(form, "free_over")).filter(|v| *v <= 10_000_000)?,
         published: field(form, "published") == "1",
@@ -132,12 +132,12 @@ pub(super) async fn admin(r: Req, ctx: &Arc<Ctx>) -> Resp {
                 let mut form = pages::ProductForm {
                     id: existing,
                     product: product.as_ref(),
-                    arts: &c.release.arts,
+                    arts: &c.release.program.arts,
                     form: None,
                     error: existing.and(m),
                 };
                 if post {
-                    let outcome = match product_input(&r.form, &c.release.arts) {
+                    let outcome = match product_input(&r.form, &c.release.program.arts) {
                         Ok(input) => db::save_product(&mut c.db, id, existing, &input)?,
                         Err(message) => Err(message),
                     };
@@ -175,7 +175,13 @@ pub(super) async fn admin(r: Req, ctx: &Arc<Ctx>) -> Resp {
                     "Check the fields: a name is required, shipping is up to $1,000 \
                     and the free shipping threshold is up to $100,000.",
                 );
-                let html = pages::settings(&nav, &c.release, error, m.filter(|_| !post));
+                let html = pages::settings(
+                    &nav,
+                    &c.release.program.themes,
+                    &c.release.program.accents,
+                    error,
+                    m.filter(|_| !post),
+                );
                 Resp::html(if post { 422 } else { 200 }, html)
             }
             _ => Resp::not_found(),

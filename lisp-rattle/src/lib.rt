@@ -1,0 +1,33 @@
+#![dialect(Rust)]
+
+#[macro_use]
+mod guard;
+pub mod app;
+mod budget;
+mod builtins;
+mod bytecode;
+mod compiler;
+mod data;
+mod image;
+mod json;
+pub mod merchant;
+mod page_data;
+pub mod pages;
+pub mod payments;
+mod pool;
+mod reader;
+mod source;
+#[cfg(test)]
+mod tests;
+pub mod theme;
+mod value;
+mod vm;
+
+pub use data::escape_html;
+use image::{Global, Transaction};
+pub use image::{Image, Interrupt};
+pub use pool::ImagePool;
+pub use reader::read;
+pub use source::{Error, Span};
+use value::Kind;
+pub use value::{Native, Value};

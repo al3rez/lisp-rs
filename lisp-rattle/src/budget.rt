@@ -1,0 +1,14 @@
+#![dialect(Rattle)]
+
+// The VM, compiler, reader and JSON decoder share this operation. A failed
+// debit must propagate as an error, never wrap into a larger allowance.
+#[total]
+pub fn debit(remaining: usize, cost: usize) -> Option<usize>
+    ensures { elim result [ Some left ↦ (left + cost ≡ remaining) | None ↦ remaining < cost ] }
+{
+    if remaining < cost {
+        None
+    } else {
+        Some(remaining - cost)
+    }
+}

@@ -1,0 +1,271 @@
+//! A closed, typed subset of Lisp for untrusted store programs. Validate
+//! both branches before compilation. There are no dynamic calls, loops,
+//! user-defined macros, mutation, raw markup, imports or host capabilities.
+use crate::{Image, Value};
+use std::collections::HashSet;
+
+type Result<T> = std::result::Result<T, String>;
+
+pub fn slug_ok(s: &str, max: usize) -> bool {
+    !s.is_empty()
+        && s.len() <= max
+        && s.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        && !s.starts_with('-')
+        && !s.ends_with('-')
+}
+
+pub const STARTER: &str = include_str!("starter.lisp");
+const LIBRARY: &str = include_str!("merchant.lisp");
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Type {
+    Text,
+    Number,
+    Bool,
+    Markup,
+}
+use Type::*;
+
+type Env = &'static [(&'static str, Type)];
+const PRODUCT: Env = &[("title", Text), ("price", Number), ("available", Bool)];
+const STORE: Env = &[("headline", Text)];
+const CART: Env = &[("subtotal", Number), ("quantity", Number)];
+
+fn invalid<T>(v: &Value, why: &str) -> Result<T> {
+    let at = v.span().map(|s| s.to_string()).unwrap_or_default();
+    Err(format!("{at} {why}"))
+}
+
+fn require(v: &Value, env: Env, kind: Type, depth: usize) -> Result<()> {
+    let found = expression(v, env, depth)?;
+    if found == kind || (kind == Markup && matches!(found, Text | Number)) {
+        return Ok(());
+    }
+    invalid(
+        v,
+        match kind {
+            Text => "expected text",
+            Number => "expected integer cents or quantity",
+            Bool => "expected a condition",
+            Markup => "expected text or an element",
+        },
+    )
+}
+
+fn expression(v: &Value, env: Env, depth: usize) -> Result<Type> {
+    if depth > 12 {
+        return invalid(v, "expression nesting exceeds 12");
+    }
+    if v.as_str().is_some() {
+        return Ok(Text);
+    }
+    if v.as_int().is_some() {
+        return Ok(Number);
+    }
+    if v.as_bool().is_some() {
+        return Ok(Bool);
+    }
+    if v.is_nil() {
+        return Ok(Markup);
+    }
+    if let Some(name) = v.as_symbol() {
+        return env
+            .iter()
+            .find(|(n, _)| *n == name)
+            .map(|(_, t)| Ok(*t))
+            .unwrap_or_else(|| invalid(v, "unknown field here"));
+    }
+    let Some((head, args)) = v.as_list().and_then(|xs| xs.split_first()) else {
+        return invalid(v, "expected a field or expression");
+    };
+    let check = |arg: &Value, t| require(arg, env, t, depth + 1);
+    match (head.as_symbol().unwrap_or(""), args) {
+        ("element", [tag, children @ ..]) => {
+            const TAGS: &[&str] = &["p", "span", "strong", "em", "small", "mark", "div", "h2", "h3", "ul", "li"];
+            if !tag.as_symbol().is_some_and(|t| TAGS.contains(&t)) {
+                return invalid(tag, "unsupported element");
+            }
+            for child in children {
+                check(child, Markup)?;
+            }
+            Ok(Markup)
+        }
+        ("if", [test, yes, no]) => {
+            check(test, Bool)?;
+            let a = expression(yes, env, depth + 1)?;
+            let b = expression(no, env, depth + 1)?;
+            if a == b {
+                Ok(a)
+            } else if a != Bool && b != Bool {
+                Ok(Markup)
+            } else {
+                invalid(v, "incompatible if branches")
+            }
+        }
+        ("and" | "or", [a, b]) => {
+            check(a, Bool)?;
+            check(b, Bool)?;
+            Ok(Bool)
+        }
+        ("not", [a]) => {
+            check(a, Bool)?;
+            Ok(Bool)
+        }
+        (">=" | "<=" | "<" | ">", [a, b]) => {
+            check(a, Number)?;
+            check(b, Number)?;
+            Ok(Bool)
+        }
+        ("=", [a, b]) => {
+            let kind = expression(a, env, depth + 1)?;
+            if kind == Markup {
+                return invalid(a, "compare text, numbers or booleans");
+            }
+            check(b, kind)?;
+            Ok(Bool)
+        }
+        _ => invalid(head, "unsupported operation or argument count"),
+    }
+}
+
+fn validate(form: &Value) -> Result<&'static str> {
+    let xs = form.as_list().unwrap_or_default();
+    let [op, name, tail @ ..] = xs else {
+        return invalid(form, "expected a definition");
+    };
+    let name = name.as_symbol().unwrap_or("");
+    let (slot, env, kind) = match (op.as_symbol().unwrap_or(""), name) {
+        ("defcomponent", "banner") => ("banner", STORE, Markup),
+        ("defcomponent", "caption") => ("caption", PRODUCT, Markup),
+        ("defcollection", "featured") => ("featured", PRODUCT, Bool),
+        ("defpromotion", label) if slug_ok(label, 32) => {
+            let [rule] = tail else {
+                return invalid(form, "expected one when rule");
+            };
+            let [when, test, actions @ ..] = rule.as_list().unwrap_or_default() else {
+                return invalid(rule, "expected (when condition actions...)");
+            };
+            if when.as_symbol() != Some("when") || actions.is_empty() {
+                return invalid(rule, "expected when and at least one action");
+            }
+            require(test, CART, Bool, 0)?;
+            let mut seen = HashSet::new();
+            for action in actions {
+                let key = match action.as_list().unwrap_or_default() {
+                    [f, p]
+                        if f.as_symbol() == Some("discount") && p.as_int().is_some_and(|n| (1..=99).contains(&n)) =>
+                    {
+                        "discount"
+                    }
+                    [f] if f.as_symbol() == Some("free-shipping") => "free-shipping",
+                    _ => return invalid(action, "use (discount 1..99) or (free-shipping)"),
+                };
+                if !seen.insert(key) {
+                    return invalid(action, "duplicate promotion action");
+                }
+            }
+            return Ok("promotion");
+        }
+        _ => {
+            return invalid(form, "define banner, caption, featured or a named promotion");
+        }
+    };
+    let [params, body] = tail else {
+        return invalid(form, "expected arguments and one expression");
+    };
+    if !params.as_list().is_some_and(|args| args.iter().map(Value::as_symbol).eq(env.iter().map(|(key, _)| Some(*key))))
+    {
+        return invalid(
+            params,
+            if slot == "banner" { "expected (headline)" } else { "expected (title price available)" },
+        );
+    }
+    require(body, env, kind, 0)?;
+    if kind == Markup && markup_bound(body) > 8192 {
+        return invalid(body, "shorten this component to fit the rendered size limit");
+    }
+    Ok(slot)
+}
+
+// Bound worst-case output even when a store adds new products or changes
+// stock later. Both branches count. Text is at most six bytes per character
+// after escaping. Accepted syntax never repeats a child at runtime.
+fn markup_bound(v: &Value) -> usize {
+    if let Some(xs) = v.as_list() {
+        24 + xs.iter().map(markup_bound).sum::<usize>()
+    } else if let Some(text) = v.as_str() {
+        text.len() * 6
+    } else {
+        match v.as_symbol() {
+            Some("title") => 480,
+            Some("headline") => 720,
+            _ => 20,
+        }
+    }
+}
+
+pub struct Program(Image);
+
+impl Program {
+    pub fn compile(source: &str) -> Result<Self> {
+        fail_if!(source.len() > 4096, "Store code exceeds 4096 bytes");
+        let mut seen = HashSet::new();
+        for form in crate::read("store.lisp", source).map_err(|e| e.to_string())? {
+            if !seen.insert(validate(&form)?) {
+                return invalid(&form, "duplicate definition");
+            }
+        }
+        let mut image = Image::new();
+        image.eval_strict("merchant.lisp", LIBRARY).map_err(|e| e.to_string())?;
+        image.eval_strict("store.lisp", source).map_err(|e| e.to_string())?;
+        Ok(Self(image))
+    }
+
+    fn pure(&mut self, name: &str, args: &[Value]) -> Result<Value> {
+        self.0.call_restricted(name, args, &[]).map_err(|e| e.to_string())
+    }
+
+    pub fn featured(&mut self, args: &[Value; 3]) -> Result<bool> {
+        Ok(self.0.accepts("user/featured", 3) && self.pure("user/featured", args)?.as_bool() == Some(true))
+    }
+
+    pub fn banner(&mut self, headline: &str) -> Result<Option<String>> {
+        self.component("user/banner", &[Value::string(headline)])
+    }
+
+    pub fn caption(&mut self, args: &[Value; 3]) -> Result<Option<String>> {
+        self.component("user/caption", args)
+    }
+
+    fn component(&mut self, name: &str, args: &[Value]) -> Result<Option<String>> {
+        if !self.0.accepts(name, args.len()) {
+            return Ok(None);
+        }
+        let nodes = self.pure(name, args)?;
+        let html = self.pure("html/render", &[nodes])?;
+        let text = html.as_str().ok_or("expected rendered component")?;
+        Ok(Some(text.into()))
+    }
+
+    pub fn offer(&mut self, subtotal: i64, quantity: i64) -> Result<Offer> {
+        let mut offer = Offer::default();
+        if self.0.accepts("user/promotion", 2) {
+            let args = [Value::int(subtotal), Value::int(quantity)];
+            let effects = self.pure("user/promotion", &args)?;
+            for effect in effects.as_list().ok_or("invalid promotion")? {
+                match (effect.as_int(), effect.as_bool()) {
+                    (Some(p @ 1..=99), _) => offer.percent = p,
+                    (_, Some(true)) => offer.free_shipping = true,
+                    _ => return Err("invalid promotion action".into()),
+                }
+            }
+        }
+        Ok(offer)
+    }
+}
+
+#[derive(Default)]
+pub struct Offer {
+    pub percent: i64,
+    pub free_shipping: bool,
+}

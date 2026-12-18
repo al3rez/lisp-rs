@@ -1,0 +1,99 @@
+//! Integer pricing and reconciliation. The host supplies authenticated
+//! records and handles all network, signature and persistence operations.
+use super::{
+    merchant::Program,
+    page_data::{Json, array, boolean, number, text},
+};
+type Result<T> = std::result::Result<T, String>;
+
+pub struct Line {
+    pub variant: i64,
+    pub title: String,
+    pub price: i64,
+    pub quantity: i64,
+    pub stock: Option<i64>,
+    pub handle: String,
+    pub art: String,
+}
+
+pub struct Quote {
+    pub subtotal: i64,
+    pub savings: i64,
+    pub shipping: i64,
+}
+
+pub fn shipping_for(store: &Json, subtotal: i64) -> i64 {
+    let free = number(store, "free_over").unwrap_or(0);
+    if subtotal == 0 || (free > 0 && subtotal >= free) { 0 } else { number(store, "shipping").unwrap_or(0) }
+}
+
+pub fn price(program: Option<&mut Program>, store: &Json, lines: &mut [Line]) -> Result<Quote> {
+    let mut gross = 0i64;
+    let mut quantity = 0i64;
+    for line in lines.iter() {
+        fail_if!(line.price < 0 || line.quantity <= 0, "invalid cart line");
+        let amount = line.price.checked_mul(line.quantity).ok_or("line total overflow")?;
+        gross = gross.checked_add(amount).ok_or("cart total overflow")?;
+        quantity = quantity.checked_add(line.quantity).ok_or("cart quantity overflow")?;
+    }
+    let offer = match program {
+        Some(live) => live.offer(gross, quantity)?,
+        None => Default::default(),
+    };
+    let shipping = if offer.free_shipping { 0 } else { shipping_for(store, gross) };
+    fail_if!(shipping < 0 || gross.checked_add(shipping).is_none(), "invalid shipping total");
+    // Discounts round down per unit. Split dollars from cents before
+    // multiplication so the intermediate fits even for a large unit price.
+    let mut subtotal = 0;
+    for line in lines {
+        let savings = line.price / 100 * offer.percent + (line.price % 100) * offer.percent / 100;
+        line.price -= savings;
+        subtotal += line.price * line.quantity;
+    }
+    Ok(Quote { subtotal, savings: gross - subtotal, shipping })
+}
+
+pub fn valid_id(id: &str, prefix: &str) -> bool {
+    id.starts_with(prefix) && id.len() <= 255 && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+// Webhook order is not guaranteed. Sum unique successful refunds in a
+// fresh provider response, never a delivery's cumulative amount.
+pub fn refund_totals(list: &Json, intent: &str, total: i64) -> Result<(&'static str, i64)> {
+    fail_if!(boolean(list, "has_more") != Some(false), "incomplete refund history");
+    let rows = array(list, "data").ok_or("missing refunds")?;
+    fail_if!(rows.is_empty(), "no confirmed refund record");
+    let mut ids = std::collections::HashSet::new();
+    let mut pending = false;
+    let mut amount = 0i64;
+    for row in rows {
+        let id = text(row, "id").ok_or("missing refund id")?;
+        let cents = number(row, "amount").ok_or("missing refund amount")?;
+        fail_if!(
+            !valid_id(id, "re_")
+                || !ids.insert(id)
+                || text(row, "currency") != Some("usd")
+                || text(row, "payment_intent") != Some(intent)
+                || cents <= 0
+                || cents > total,
+            "invalid refund"
+        );
+        match text(row, "status") {
+            Some("succeeded") => amount = amount.checked_add(cents).ok_or("refund overflow")?,
+            Some("pending" | "requires_action") => pending = true,
+            Some("failed" | "canceled") => (),
+            _ => return Err("unknown refund state".into()),
+        }
+    }
+    fail_if!(amount > total, "refund exceeds total");
+    let state = if amount == total {
+        "refunded"
+    } else if pending {
+        "pending"
+    } else if amount > 0 {
+        "partial"
+    } else {
+        "failed"
+    };
+    Ok((state, amount))
+}

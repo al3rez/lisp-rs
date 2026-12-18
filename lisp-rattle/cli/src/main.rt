@@ -1,0 +1,85 @@
+#![dialect(Rust)]
+
+mod live;
+mod session;
+
+use lisp_rattle::Image;
+use std::env;
+use std::path::Path;
+mod console;
+mod control;
+mod metrics;
+use console::{Fallible, SOURCE_LIMIT, repl, source};
+
+fn main() {
+    if let Err(problem) = run() {
+        eprintln!("{problem}");
+        std::process::exit(1);
+    }
+}
+
+fn run() -> Fallible<()> {
+    if env::var_os("LISP_MAX_AS_MIB").is_some() {
+        return Err(
+            "LISP_MAX_AS_MIB requires the host memory limiter. Use a supervised process limit."
+                .into(),
+        );
+    }
+    let args: Vec<String> = env::args().skip(1).collect();
+    let usage = "Usage: lisp-rattle [FILE|-] | serve FILE SOCKET | send SOCKET | app FILE | metrics SOCKET | render THEME VIEW | orders FILE | offer FILE CENTS UNITS";
+    match args.as_slice() {
+        [] => repl(&mut Image::new())?,
+        [flag] if flag == "--help" || flag == "-h" => println!("{usage}"),
+        [file] => println!("{}", Image::new().eval(file, &source(file)?)?),
+        [cmd, file] if cmd == "app" && file != "-" => session::serve(source(file)?)?,
+        [cmd, file, view] if cmd == "render" && file != "-" => {
+            use lisp_rattle::{Value, theme};
+            let draft = theme::Draft::compile(Image::new(), &source(file)?, 1)?;
+            let mut theme = draft.finish("theme.css", "/admin/design.css")?;
+            let input = Value::from_json(&source("-")?)?;
+            let fields = input.as_object().ok_or("expected store and data")?;
+            let store = fields.get("store").ok_or("expected store")?;
+            let data = fields.get("data").ok_or("expected data")?;
+            println!(
+                "{}",
+                theme.render(
+                    "user/render",
+                    &[Value::string(view), store.clone(), data.clone()]
+                )?
+            );
+        }
+        [cmd, file] if cmd == "orders" => {
+            use lisp_rattle::{Value, pages};
+            let data = Value::from_json(&source(file)?)?;
+            let fields = data.as_object().ok_or("expected store and orders")?;
+            let store = fields.get("store").ok_or("expected store")?;
+            let orders = fields
+                .get("orders")
+                .and_then(Value::as_list)
+                .ok_or("expected orders")?;
+            let nav = pages::Nav {
+                store,
+                csrf: "",
+                section: "orders",
+            };
+            println!("{}", pages::order_list(&nav, orders));
+        }
+        [cmd, file, cents, units] if cmd == "offer" => {
+            let mut program = lisp_rattle::merchant::Program::compile(&source(file)?)?;
+            let offer = program.offer(cents.parse()?, units.parse()?)?;
+            println!(
+                "{{\"percent\":{},\"free_shipping\":{}}}",
+                offer.percent, offer.free_shipping
+            );
+        }
+        [cmd, file, socket] if cmd == "serve" => {
+            let mut image = Image::new();
+            image.eval(file, &source(file)?)?;
+            live::serve(image, socket)?;
+        }
+        [cmd, socket] if cmd == "send" => control::send(Path::new(socket), &source("-")?)?,
+        [cmd, socket] if cmd == "metrics" => control::send(Path::new(socket), "LISP/1 METRICS")?,
+        _ => return Err(usage.into()),
+    }
+    Ok(())
+}

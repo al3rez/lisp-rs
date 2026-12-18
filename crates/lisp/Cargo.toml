@@ -39,7 +39,6 @@ unsafe_code = "forbid"
 
 [dependencies]
 serde_json = "1"
-serde_core = "1"
 
 [target.'cfg(unix)'.dependencies]
 base64 = { version = "0.23", optional = true }

@@ -139,8 +139,8 @@ impl Compiler<'_, '_> {
             else {
                 break;
             };
-            self.tx.expansions =
-                self.tx.expansions.checked_sub(1).ok_or_else(|| at.error("macro expansion limit exceeded"))?;
+            self.tx.expansions = crate::budget::debit(self.tx.expansions, 1)
+                .ok_or_else(|| at.error("macro expansion limit exceeded"))?;
             self.tx.charge(form.weight, at)?;
             let args = &form.as_list().unwrap()[1..];
             form = vm::run(self.tx, transformer, args, at).map_err(|mut e| {
@@ -162,7 +162,7 @@ impl Compiler<'_, '_> {
                 if name == "core" && self.tx.image.standard_end != 0 {
                     return Err(at.error("core is reserved for the standard library"));
                 }
-                self.tx.ns = name.to_owned().into();
+                self.tx.ns = name.to_owned();
                 return Ok(Value::symbol(name));
             }
             Some(op @ ("def" | "defonce" | "defmacro")) => {
@@ -239,8 +239,9 @@ impl Compiler<'_, '_> {
     }
 
     fn visit(&mut self, at: &Span) -> Result<()> {
-        self.tx.nodes = self.tx.nodes.checked_sub(1).ok_or_else(|| at.limit("compiler work limit exceeded"))?;
-        if self.tx.nodes.is_multiple_of(1024) {
+        self.tx.nodes =
+            crate::budget::debit(self.tx.nodes, 1).ok_or_else(|| at.limit("compiler work limit exceeded"))?;
+        if self.tx.nodes & 1023 == 0 {
             self.tx.poll(at)?;
         }
         Ok(())

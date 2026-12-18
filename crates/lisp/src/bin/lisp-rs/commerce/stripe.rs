@@ -13,9 +13,7 @@ pub struct Stripe {
     webhook: Option<String>,
 }
 
-pub fn valid_id(id: &str, prefix: &str) -> bool {
-    id.starts_with(prefix) && id.len() <= 255 && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
-}
+pub use super::payments::{refund_totals, valid_id};
 
 impl Stripe {
     pub fn new(base: &str, key: String, webhook: Option<String>) -> Result<Self> {
@@ -157,47 +155,6 @@ pub fn customer(session: &Json) -> (String, String) {
     ];
     let ship_to = parts.into_iter().flatten().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(", ");
     (email, ship_to.chars().take(400).collect())
-}
-
-// Webhook order is not guaranteed. Sum unique successful refunds in a
-// fresh provider response, never a delivery's cumulative amount.
-pub fn refund_totals(list: &Json, intent: &str, total: i64) -> Result<(&'static str, i64)> {
-    fail_if!(list["has_more"] != false, "incomplete refund history");
-    let rows = list["data"].as_array().ok_or("missing refunds")?;
-    fail_if!(rows.is_empty(), "no confirmed refund record");
-    let mut ids = std::collections::HashSet::new();
-    let mut pending = false;
-    let mut amount = 0i64;
-    for row in rows {
-        let id = row["id"].as_str().ok_or("missing refund id")?;
-        let cents = row["amount"].as_i64().ok_or("missing refund amount")?;
-        fail_if!(
-            !valid_id(id, "re_")
-                || !ids.insert(id)
-                || row["currency"] != "usd"
-                || row["payment_intent"] != intent
-                || cents <= 0
-                || cents > total,
-            "invalid refund"
-        );
-        match row["status"].as_str() {
-            Some("succeeded") => amount = amount.checked_add(cents).ok_or("refund overflow")?,
-            Some("pending" | "requires_action") => pending = true,
-            Some("failed" | "canceled") => (),
-            _ => return Err("unknown refund state".into()),
-        }
-    }
-    fail_if!(amount > total, "refund exceeds total");
-    let state = if amount == total {
-        "refunded"
-    } else if pending {
-        "pending"
-    } else if amount > 0 {
-        "partial"
-    } else {
-        "failed"
-    };
-    Ok((state, amount))
 }
 
 #[cfg(test)]

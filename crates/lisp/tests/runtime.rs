@@ -161,17 +161,32 @@ fn json_rejects_ambiguous_keys_and_limits_expansion() {
 }
 
 #[test]
-fn structured_json_and_text_agree_on_values_and_limits() {
-    let mut data = serde_json::json!({"items":[null,true,-1,"a < b",{"name":"café"}]});
+fn json_unicode_and_numeric_boundaries() {
+    let decoded = Value::from_json(r#" "\uD83D\uDCAC\/\u0000" "#).unwrap();
+    assert_eq!(decoded.as_str(), Some("💬/\0"));
     assert_eq!(
-        Value::from_json_value(&data).unwrap(),
-        Value::from_json(&data.to_string()).unwrap()
+        Value::from_json(&decoded.to_json().unwrap()).unwrap(),
+        decoded
     );
-    for _ in 0..48 {
-        data = serde_json::Value::Array(vec![data]);
-    }
-    for bad in [data, serde_json::json!(0.5), serde_json::json!(u64::MAX)] {
-        assert!(Value::from_json_value(&bad).is_err());
-        assert!(Value::from_json(&bad.to_string()).is_err());
+    for s in [
+        "0.0",
+        "-0",
+        "00",
+        "-01",
+        "1e0",
+        "+1",
+        "-9223372036854775809",
+        "\u{00a0}null",
+        "[1,]",
+        "{\"x\":true,}",
+        "\"\u{001f}\"",
+        r#""\uDFFF""#,
+        r#""\uD800\uAAAA""#,
+        r#""\uD800""#,
+        r#""\u00🐢""#,
+        r#""\z""#,
+        r#"{"💬":0,"\ud83d\udcac":1}"#,
+    ] {
+        assert!(Value::from_json(s).is_err(), "accepted {s:?}");
     }
 }

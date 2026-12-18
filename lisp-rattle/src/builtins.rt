@@ -41,7 +41,7 @@ fn join(xs: &[Value]) -> Output {
 }
 
 // A native's parameter pattern defines its arity. Variadic functions take
-// the whole slice. The public Rust FFI remains a plain function pointer.
+// the whole slice. Each primitive has the same native calling convention.
 macro_rules! natives {
     ($($name:literal $params:tt => $body:expr;)*) => {
         pub const BUILTINS: &[(&str, Native)] = &[$(($name, natives!(@call $params $body))),*];

@@ -1,15 +1,27 @@
 //! Platform and merchant admin pages. Server-rendered forms, no scripts.
 //! Every interpolated value passes through `e`.
-use serde_json::Value as Json;
+pub use super::page_data::escape_html as e;
+use super::page_data::{Json, array, asset_url, boolean, number, text};
 use std::fmt::Write;
 
-pub use lisp_rs::escape_html as e;
+pub const MAX_VARIANTS: usize = 12;
+
+pub struct Summary {
+    pub paid_orders: i64,
+    pub revenue: i64,
+    pub to_fulfil: i64,
+    pub products: i64,
+}
+
+pub fn field<'a>(form: &'a [(String, String)], key: &str) -> &'a str {
+    form.iter().find(|(k, _)| k == key).map_or("", |(_, v)| v.as_str())
+}
 
 fn s<'a>(v: &'a Json, key: &str) -> &'a str {
-    v[key].as_str().unwrap_or("")
+    text(v, key).unwrap_or("")
 }
 fn n(v: &Json, key: &str) -> i64 {
-    v[key].as_i64().unwrap_or(0)
+    number(v, key).unwrap_or(0)
 }
 
 pub fn money(cents: i64) -> String {
@@ -61,7 +73,7 @@ fn document(title: &str, body: &str) -> String {
          <meta name=viewport content=\"width=device-width,initial-scale=1\">\
          <title>{}</title><link rel=stylesheet href='{}'></head><body>{body}</body></html>",
         e(title),
-        super::assets::url("/assets/admin.css")
+        asset_url("/assets/admin.css")
     )
 }
 
@@ -114,7 +126,7 @@ pub fn landing(stores: &[(String, String)]) -> String {
             <a class=button href=/s/fieldwork>Shop the collection →</a></div>
             <img src="{}" fetchpriority=high width=1774 height=887 alt="Handmade pottery in the studio"></section>"#,
             e(name),
-            super::assets::url("/assets/fieldwork.webp")
+            asset_url("/assets/fieldwork.webp")
         )
     } else {
         String::new()
@@ -140,7 +152,7 @@ fn error_box(error: Option<&str>) -> String {
 }
 
 pub fn signup(error: Option<&str>, form: &[(String, String)]) -> String {
-    let get = |k: &str| e(super::field(form, k));
+    let get = |k: &str| e(field(form, k));
     public(
         "Open a store",
         &format!(
@@ -217,7 +229,7 @@ fn order_rows(orders: &[Json]) -> String {
 }
 
 pub struct Home<'a> {
-    pub summary: &'a super::db::Summary,
+    pub summary: &'a Summary,
     pub orders: &'a [Json],
     pub release: i64,
     pub payments: &'static str,
@@ -257,10 +269,8 @@ pub fn dashboard(nav: &Nav, flash: Option<&str>, h: &Home) -> String {
 pub fn product_list(nav: &Nav, flash: Option<&str>, products: &[Json]) -> String {
     let mut rows = String::new();
     for p in products {
-        let stock: Vec<i64> = p["variants"]
-            .as_array()
-            .map(|vs| vs.iter().filter_map(|v| v["stock"].as_i64()).collect())
-            .unwrap_or_default();
+        let stock: Vec<i64> =
+            array(p, "variants").map(|vs| vs.iter().filter_map(|v| number(v, "stock")).collect()).unwrap_or_default();
         let stock =
             if stock.is_empty() { "Not tracked".into() } else { format!("{} in stock", stock.iter().sum::<i64>()) };
         let _ = write!(
@@ -306,7 +316,7 @@ fn choice(name: &str, list: &[String], current: &str) -> String {
     out
 }
 
-pub(super) fn submitted_variants(form: &[(String, String)]) -> [Vec<&str>; 4] {
+pub fn submitted_variants(form: &[(String, String)]) -> [Vec<&str>; 4] {
     ["vid", "vname", "vprice", "vstock"]
         .map(|key| form.iter().filter(|(k, _)| k == key).map(|(_, v)| v.as_str()).collect())
 }
@@ -314,13 +324,13 @@ pub(super) fn submitted_variants(form: &[(String, String)]) -> [Vec<&str>; 4] {
 pub fn product_form(nav: &Nav, f: &ProductForm) -> String {
     let value = |key: &str| -> String {
         match (f.form, f.product) {
-            (Some(form), _) => super::field(form, key).into(),
+            (Some(form), _) => field(form, key).into(),
             (None, Some(p)) => s(p, key).into(),
             _ => String::new(),
         }
     };
     let art = value("art");
-    let arts = choice("art", f.arts, if art.is_empty() { &f.arts[0] } else { &art });
+    let arts = choice("art", f.arts, if art.is_empty() { f.arts.first().map_or("", String::as_str) } else { &art });
     let status = value("status");
     let status = if status.is_empty() { "active" } else { &status };
     let mut statuses = String::new();
@@ -335,7 +345,7 @@ pub fn product_form(nav: &Nav, f: &ProductForm) -> String {
             .collect()
     } else {
         f.product
-            .and_then(|p| p["variants"].as_array())
+            .and_then(|p| array(p, "variants"))
             .into_iter()
             .flatten()
             .map(|v| {
@@ -343,12 +353,12 @@ pub fn product_form(nav: &Nav, f: &ProductForm) -> String {
                     n(v, "id").to_string(),
                     s(v, "name").into(),
                     dollars(n(v, "price")),
-                    v["stock"].as_i64().map(|x| x.to_string()).unwrap_or_default(),
+                    number(v, "stock").map(|x| x.to_string()).unwrap_or_default(),
                 ]
             })
             .collect()
     };
-    let wanted = (variants.len().max(1) + 2).min(super::db::MAX_VARIANTS);
+    let wanted = (variants.len().max(1) + 2).min(MAX_VARIANTS);
     if wanted > variants.len() {
         variants.resize_with(wanted, Default::default);
     }
@@ -409,7 +419,7 @@ pub fn order_list(nav: &Nav, orders: &[Json]) -> String {
 
 pub fn order_detail(nav: &Nav, flash: Option<&str>, o: &Json) -> String {
     let mut items = String::new();
-    for i in o["items"].as_array().into_iter().flatten() {
+    for i in array(o, "items").into_iter().flatten() {
         let _ = write!(
             items,
             "<tr><td>{}</td><td>{}</td><td class=num>{}</td></tr>",
@@ -477,7 +487,7 @@ pub fn order_detail(nav: &Nav, flash: Option<&str>, o: &Json) -> String {
     )
 }
 
-pub fn settings(nav: &Nav, release: &super::Release, error: Option<&str>, flash: Option<&str>) -> String {
+pub fn settings(nav: &Nav, themes: &[String], accents: &[String], error: Option<&str>, flash: Option<&str>) -> String {
     let store = nav.store;
     admin(
         nav,
@@ -499,11 +509,11 @@ pub fn settings(nav: &Nav, release: &super::Release, error: Option<&str>, flash:
             e(nav.csrf),
             e(s(store, "name")),
             e(s(store, "headline")),
-            choice("theme", &release.themes, s(store, "theme")),
-            choice("accent", &release.accents, s(store, "accent")),
+            choice("theme", themes, s(store, "theme")),
+            choice("accent", accents, s(store, "accent")),
             dollars(n(store, "shipping")),
             dollars(n(store, "free_over")),
-            if store["published"] == true { " checked" } else { "" }
+            if boolean(store, "published") == Some(true) { " checked" } else { "" }
         ),
     )
 }

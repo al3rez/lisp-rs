@@ -1,0 +1,74 @@
+//! Compile the stylesheet before binding its final URL. Only a checked
+//! theme can render pages. The host chooses how to address static assets.
+use crate::{Image, Value, merchant::slug_ok};
+type Result<T> = std::result::Result<T, String>;
+const MAX_PAGE: usize = 2 * 1024 * 1024;
+
+pub struct Draft {
+    image: Image,
+    pub css: String,
+}
+
+pub struct Theme {
+    image: Image,
+    pub design: bool,
+    pub themes: Vec<String>,
+    pub accents: Vec<String>,
+    pub arts: Vec<String>,
+}
+
+fn pure(image: &mut Image, name: &str, args: &[Value]) -> Result<Value> {
+    image.call_restricted(name, args, &[]).map_err(|e| e.to_string())
+}
+
+fn names(image: &Image, global: &str) -> Result<Vec<String>> {
+    let list = image
+        .lookup(global)
+        .and_then(|v| v.as_list())
+        .ok_or_else(|| format!("release must define {global} as a list"))?;
+    let out: Vec<String> = list
+        .iter()
+        .map(|v| v.as_str().filter(|s| slug_ok(s, 24)).map(String::from))
+        .collect::<Option<_>>()
+        .ok_or_else(|| format!("{global} must hold short lowercase names"))?;
+    fail_if!(out.is_empty() || out.len() > 24, format!("{global} must list 1 to 24 names"));
+    Ok(out)
+}
+
+impl Draft {
+    pub fn compile(mut image: Image, source: &str, version: i64) -> Result<Self> {
+        image.eval_strict(&format!("<release:{version}>"), source).map_err(|e| e.to_string())?;
+        if !image.accepts("user/render", 3) || !image.accepts("user/stylesheet", 0) || !image.accepts("user/check", 0) {
+            return Err("expected (defn render (view store data) ...), (defn stylesheet () ...) \
+                    and (defn check () ...)"
+                .into());
+        }
+        let css = pure(&mut image, "user/stylesheet", &[])?;
+        let css = css.as_str().ok_or("stylesheet must return a string")?;
+
+        Ok(Self { image, css: css.to_owned() })
+    }
+
+    pub fn finish(self, theme_url: &str, design_url: &str) -> Result<Theme> {
+        let mut image = self.image;
+        image.bind("assets/theme", Value::string(theme_url));
+        image.bind("assets/design", Value::string(design_url));
+        fail_if!(pure(&mut image, "user/check", &[])? != Value::boolean(true), "release check did not return true");
+        Ok(Theme {
+            design: image.lookup("user/design-api").and_then(Value::as_int) == Some(1),
+            themes: names(&image, "user/themes")?,
+            accents: names(&image, "user/accents")?,
+            arts: names(&image, "user/arts")?,
+            image,
+        })
+    }
+}
+
+impl Theme {
+    pub fn render(&mut self, name: &str, args: &[Value]) -> Result<String> {
+        let html = pure(&mut self.image, name, args)?;
+        let html = html.as_str().ok_or("render must return a string")?;
+        fail_if!(html.len() > MAX_PAGE, "rendered page too large");
+        Ok(html.to_owned())
+    }
+}

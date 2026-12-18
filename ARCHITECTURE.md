@@ -79,8 +79,18 @@ The shared modules build and validate a release, evaluate a request and return
 an optional candidate image with its canonical state. SQLite and etcd adapters
 decide whether to commit it. Theme compilation, merchant rules, page rendering,
 pricing and refund totals run independently of those adapters. The standalone
-CLI keeps its application state in memory. [Build and verification details](lisp-rattle/README.md)
-describe which checks require the native compiler.
+CLI can keep the image in memory or use [a local directory](lisp-rattle/README.md#durable-applications-and-the-owner-socket).
+The private owner socket serializes commands through the same application runner.
+
+In a durable image the state record selects a source bank by release parity
+and SHA-256. A publication stages the current source and up to 32 previous
+sources in the inactive bank, then syncs the bank and directory. A data edit
+skips that step. Both commit via a synced temporary state file, atomic rename
+and directory sync before acknowledgment. An ambiguous commit blocks the
+session until reopen. Rollback creates a new version using current data.
+Snapshots copy one committed pair and return a digest for the operator to
+keep independently. These records serve a single trusted process on local
+storage. They provide no distributed consensus or replication.
 
 For durable Bazaar stores the host can select a native worker for one
 immutable release. A sequence number binds each response to its request.

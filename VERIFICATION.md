@@ -586,3 +586,45 @@ with the same host and CLI digests. Its first checkpoint passed. The final
 result is pending. The local evidence directory is
 `target/rt-lab/native-settle`. Require a terminal `pass` in `long.log`,
 the pinned build and test launcher, and a zero in `long.exit`.
+
+## Durable native applications
+
+On 2026-12-19 the native CLI at `078eead` and its Rattle verifier output
+both had SHA-256 `4d61d42d10e0941722f357d15445321f3237216cf596a443013758f4c2e82edd`.
+The Linux x86-64 build passed 16 engine tests, five external CLI tests,
+the existing session fixtures and [durability tests](lisp-rattle/durable_test.py).
+The macOS portable preview passed 58 compiled tests and the Python fixtures.
+The compiler checks do not establish the correctness of the filesystem,
+digest or socket protocol. The Rust host gate at `e846a02` passed 42 minimal,
+97 debug and 97 release tests, dependency audit and 16,000 HTTP requests
+with 800 publications. Later CLI changes leave the Cargo code unchanged.
+
+- The runner retained an acknowledged edit after SIGKILL. Ten stops with
+  varying delays after delivering an edit or publication recovered either
+  the complete old or new image. Each complete success reply required the
+  new image. These process tests do not simulate a sudden physical power loss.
+- A separate network-isolated run with a 4 MiB tmpfs rejected writes,
+  snapshots, readiness and publication on a full filesystem. When only the
+  inactive source bank fit, the state record stayed byte-identical. After
+  freeing space and reopening, the old state was readable and retries worked.
+  Reproduce by passing `--pressure /pressure` to the durability test after
+  the binary path, with an empty disposable 4 MiB tmpfs mounted there.
+- Twenty parallel edits persisted. Six publications raced from one base
+  version, one succeeded and five returned stale-version errors. A dropped
+  reply preserved the edit through restart. The client rejected a partial
+  success reply. An unfinished request timed out without changing data.
+- The suite compared bank digests against Python hashlib for all 64
+  input-length residues modulo 64. It rejected wrong digests, truncated
+  records, symlinks and changed file identities. Both builds produced
+  the same snapshot digest in the [documented example](lisp-rattle/README.md#durable-applications-and-the-owner-socket).
+- A disposable Bazaar using this native worker passed the renderer fault
+  suite with mock payments, including cart retention, rejected price and
+  settlement mismatches, refund retry and worker restart. The deployed
+  private store remains on the separately verified `29f9de4` host and
+  worker. Its SQLite database does not use the new directory format.
+
+The short integration run using the `e846a02` host and `078eead` worker passed
+869 requests, 17 mock orders, 17 forced worker stops, nine host restarts
+and a final snapshot check in 55.55 seconds. This is separate from the
+48-hour run of the deployed pair. Local test logs are under
+`target/rt-lab/native-durable`.

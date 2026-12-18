@@ -159,3 +159,23 @@ threat model, record the environments and methods used, and report findings
 with impact, remediation and retest results. Record unresolved risks and an
 explicit deployment decision. The author-run tests and RustSec dependency
 scan do not fulfill this requirement.
+
+## Native application image review, 2026-12-19
+
+A separate local AI reviewer inspected the native directory store and private
+owner protocol through `078eead`. The initial review identified directory
+rotation, restrictive file creation masks, unverified backup provenance and
+an interrupted first commit. Follow-up review identified ambiguous final
+verification, file replacement during load, partial socket acknowledgments
+and interrupted owner checks. The reviewer confirmed the code fixes after
+reinspection. Interrupted initialization still requires the operator to
+[reopen or start in a fresh directory](lisp-rattle/README.md#durable-applications-and-the-owner-socket).
+
+The review was limited to source inspection. The author ran the process
+tests in [the verification record](VERIFICATION.md#durable-native-applications).
+Only trusted operators may access the image directory, backup digest record
+and socket. A trusted digest protects against accidental substitution of a
+backup. Someone who controls the operator account could replace both the
+backup and the digest or publish arbitrary Lisp directly. Use an external
+process supervisor and independent storage for backups. No public admission
+layer, remote authorization or cross-machine fencing was tested for this CLI.

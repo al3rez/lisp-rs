@@ -44,6 +44,77 @@ Set `socket` to the path printed in the first terminal. The server listens on lo
 END
 ```
 
+### Durable applications and the owner socket
+
+Use a dedicated private directory on a local filesystem with working file locks,
+atomic rename, hard links, file sync and directory sync. Keep the parent path
+and all its contents under one trusted operator. Every client that can access
+the socket can publish code and modify data. Keep it private.
+
+```sh
+bin=lisp-rattle/bazel-bin/cli/lisp_rattle_cli
+dir=$(mktemp -d)
+"$bin" app-server examples/shop.lisp "$dir" &
+owner=$!
+socket="$dir/owner.sock"
+for attempt in $(seq 1 100); do
+    [ -S "$socket" ] && break
+    sleep 0.05
+done
+echo 'LISP/1 PROBE' | "$bin" send "$socket"
+echo '["PUT","/products",{"sku":"m1","title":"Mug","cents":305}]' | "$bin" send "$socket"
+python3 - <<'PY' | "$bin" send "$socket"
+import json, pathlib
+code = "".join(pathlib.Path("examples", f).read_text() for f in ("shop.lisp", "shop-feature.lisp"))
+print(json.dumps(["control", "LISP/1 PUBLISH 1\n" + code]))
+PY
+echo '["GET","/",null]' | "$bin" send "$socket"
+backup=$(echo '["control","LISP/1 SNAPSHOT first"]' | "$bin" send "$socket")
+trusted_digest=$(printf '%s' "$backup" | python3 -c 'import json,sys; print(json.load(sys.stdin)[2])')
+printf '%s\n' "$backup"
+echo '["control","LISP/1 ROLLBACK 2 1"]' | "$bin" send "$socket"
+"$bin" metrics "$socket"
+kill "$owner"
+wait "$owner" || true
+```
+
+Use `app-server - "$dir"` to restart. The lock permits one process per image.
+A new owner replaces the reserved stale socket only after acquiring that lock.
+The same image works with `app examples/shop.lisp "$dir"` to initialize a
+fresh directory and `app - "$dir"` to reopen it over stdin. Choose one
+transport at a time. The CLI reserves the process working directory for storage.
+
+An owner serves one command per connection in order of acceptance. Send one
+JSON array of at most 1 MiB, then close the write side. Raw `LISP/1 STATUS`
+reports the current version. `LISP/1 PROBE` additionally verifies both records,
+runs the application check and syncs a temporary write. Each read and reply
+has a three-second I/O deadline. The socket requires an expected version for
+publication and rollback. A lost reply can follow a successful commit. Reopen
+an uncertain image and inspect the version **and** application data before
+deciding whether to retry. There is no automatic replay or general deduplication.
+
+The snapshot reply contains a filename and lowercase SHA-256 digest. Record
+the digest independently at creation time. A restore runs trusted Lisp from
+the snapshot. Provide the original digest and a private, owner-readable
+regular file in trusted storage. Restore verifies the same bytes it decodes.
+
+```sh
+copy=$(mktemp -d)
+"$bin" restore "$dir/snapshot-first.image" "$trusted_digest" "$copy"
+echo '["GET","/products",null]' | "$bin" app - "$copy"
+```
+
+Use a fresh empty directory for every initialization and restore. If the
+first write was interrupted, preserve the directory and try reopening with
+`-`. If no head committed, initialize or restore into a different empty
+directory. Never guess which source bank was current. A valid head with
+damaged records requires a known-good backup. Keep backups and trusted
+digests separately. This single-machine format (`LISP-IMAGE-2`) rejects
+the earlier experimental CRC format. Bazaar has its own SQLite backup and
+restore procedures. The formats are independent.
+
+### Commerce commands
+
 `catalog MERCHANT` accepts a JSON object containing a store, up to 200 products, optional query fields and saved product IDs on stdin. It applies the merchant program, ranks featured items, paginates and adds captions. Pipe its result to the theme renderer.
 
 ```sh
@@ -52,7 +123,7 @@ END
 
 `render THEME VIEW` takes an object with `store` and `data` on stdin. It runs the release check and prints rendered HTML. `orders FILE` takes an object with `store` and `orders`. `offer FILE CENTS UNITS` evaluates a restricted merchant promotion. [The executable examples](session_test.py) cover all of these commands and reload a running shop.
 
-The [Cargo adapter](../crates/lisp/src/lib.rs) compiles the shared modules with rustc and uses `checked_sub` for the contracted debit. Cargo also builds the existing operational host. It still owns SQLite, backup and restore, etcd, HTTP admission, TLS clients, authentication, asset packaging, database queries, payment transport and the mock processor. The Rattle CLI does not replace those services. It rejects `LISP_MAX_AS_MIB` because the host memory limiter is unavailable there. Rattle panics abort the process. Keep untrusted workloads isolated and keep using the existing service for durable state.
+The [Cargo adapter](../crates/lisp/src/lib.rs) compiles the shared modules with rustc and uses `checked_sub` for the contracted debit. Cargo also builds the existing operational host. It still owns SQLite, Bazaar backup and restore, etcd, HTTP admission, TLS clients, authentication, asset packaging, database queries, payment transport and the mock processor. The Rattle CLI does not replace those services. It rejects `LISP_MAX_AS_MIB` because the host memory limiter is unavailable there. Rattle panics abort the process. Keep untrusted workloads isolated and keep using the existing service for Bazaar data.
 
 ### Test checkout
 

@@ -453,6 +453,10 @@ read!(cart_count(db, token: &str, store: i64) -> i64,
 
 use super::checkout::Pending;
 
+read!(pending_cart(db, cart: &str) -> Option<(String, bool)>,
+    optional "SELECT token, session IS NOT NULL FROM orders WHERE status='pending' AND cart=? LIMIT 1",
+    |r| r.try_into());
+
 /// Reserve stock and create a pending order atomically. Returns a customer
 /// facing message when the cart cannot be bought as it stands.
 pub fn begin_checkout(
@@ -584,8 +588,18 @@ pub fn mark_paid(db: &Connection, session: &str, p: &Paid) -> Result<std::result
          WHERE id=? AND status='pending'",
         params![p.email, p.ship_to, p.payment_intent, now(), id],
     )?;
-    // The customer bought what was in the cart; empty it.
-    tx.execute("DELETE FROM cart_items WHERE cart=(SELECT cart FROM orders WHERE id=?)", [id])?;
+    // Only consume quantities on this receipt. The cart may have grown
+    // while the shopper was on the hosted payment page.
+    tx.execute(
+        "DELETE FROM cart_items WHERE cart=(SELECT cart FROM orders WHERE id=?1)
+         AND quantity <= (SELECT quantity FROM order_items WHERE order_id=?1 AND variant=cart_items.variant)",
+        [id],
+    )?;
+    tx.execute(
+        "UPDATE cart_items AS c SET quantity=c.quantity-i.quantity FROM order_items AS i
+         WHERE i.order_id=?1 AND i.variant=c.variant AND c.cart=(SELECT cart FROM orders WHERE id=?1)",
+        [id],
+    )?;
     tx.commit()?;
     Ok(Ok(true))
 }
@@ -743,6 +757,31 @@ mod tests {
             .unwrap();
         }
         db
+    }
+
+    #[test]
+    fn payment_consumes_only_ordered_quantities_in_the_original_cart_once() {
+        let db = pending(1);
+        db.execute_batch(
+            "INSERT INTO variants(product,position,name,price,stock) VALUES(1,2,'other',100,5);
+             INSERT INTO carts VALUES('a',1,0),('b',1,0);
+             INSERT INTO cart_items VALUES('a',1,3),('a',2,2),('b',1,4);
+             UPDATE orders SET cart='a',session='cs_one' WHERE id=1;
+             INSERT INTO order_items VALUES(1,1,'v',100,1,0);",
+        )
+        .unwrap();
+        let paid = Paid { amount: 100, currency: "usd", email: "", ship_to: "", payment_intent: "pi_one" };
+        assert!(mark_paid(&db, "cs_one", &paid).unwrap().unwrap());
+        assert!(!mark_paid(&db, "cs_one", &paid).unwrap().unwrap());
+        let rows = db
+            .prepare("SELECT cart,variant,quantity FROM cart_items ORDER BY cart,variant")
+            .unwrap()
+            .query_map([], |r| r.try_into())
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<(String, i64, i64)>>>()
+            .unwrap();
+        assert_eq!(rows, [("a".into(), 1, 2), ("a".into(), 2, 2), ("b".into(), 1, 4)]);
+        assert_eq!(pending_cart(&db, "a").unwrap(), None);
     }
 
     #[test]

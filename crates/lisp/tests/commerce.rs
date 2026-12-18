@@ -689,7 +689,24 @@ fn merchant_builds_a_store_and_customers_buy_from_it() {
     );
     // Hold the create response across a full reconciliation pass at zero grace.
     fake.lock().unwrap().delay_create = true;
-    let cancel_session = session_of(&browser.post("/s/kiln/checkout", &[]));
+    let mut second_tab = browser.clone();
+    let barrier = std::sync::Barrier::new(2);
+    let (first, second) = thread::scope(|scope| {
+        let other = scope.spawn(|| {
+            barrier.wait();
+            second_tab.post("/s/kiln/checkout", &[])
+        });
+        barrier.wait();
+        (browser.post("/s/kiln/checkout", &[]), other.join().unwrap())
+    });
+    let (checkout_page, conflict) = if first.status == 303 {
+        (first, second)
+    } else {
+        (second, first)
+    };
+    assert_eq!(conflict.status, 409);
+    assert!(conflict.body.contains("Checkout in progress"));
+    let cancel_session = session_of(&checkout_page);
     fake.lock().unwrap().delay_create = false;
     let cancel_url = fake.lock().unwrap().sessions[&cancel_session]["cancel_url"]
         .as_str()
@@ -1183,6 +1200,16 @@ fn mock_payments_run_the_whole_flow_without_stripe() {
     );
     let pay_path = &pay[base.len()..];
 
+    // A double-click must not reserve stock or start payment twice.
+    let duplicate = shopper.post("/s/mock/checkout", &[]);
+    assert_eq!(duplicate.status, 409);
+    assert!(duplicate.body.contains("/s/mock/cancelled/"));
+    // A later addition in a second tab is not in this payment.
+    shopper.post(
+        "/s/mock/cart/add",
+        &[("variant", &variant), ("quantity", "2")],
+    );
+
     // Hosted test checkout: clear labelling, validation, decline, success.
     let form = shopper.get(pay_path);
     assert!(
@@ -1220,6 +1247,8 @@ fn mock_payments_run_the_whole_flow_without_stripe() {
     assert!(shopper.get(&order_path).body.contains("Payment received"));
     assert_eq!(shopper.post(pay_path, &good).status, 410);
 
+    let cart = shopper.get("/s/mock/cart");
+    assert!(cart.body.contains("$80.00"), "new items lost on payment");
     // The signed webhook also arrives and is recorded once.
     let db = rusqlite::Connection::open(dir.join("bazaar.sqlite3")).unwrap();
     wait_for(|| {
@@ -1228,6 +1257,17 @@ fn mock_payments_run_the_whole_flow_without_stripe() {
             >= 1
     });
 
+    assert_eq!(
+        db.query_row("SELECT COUNT(*) FROM mock_sessions", [], |r| r
+            .get::<_, i64>(0))
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        db.query_row("SELECT stock FROM variants", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        3
+    );
     // Refund through the mock API; a second refund attempt is refused upstream.
     let orders = m.get("/admin/orders");
     let at = orders.body.find("href=/admin/orders/").unwrap() + 19;

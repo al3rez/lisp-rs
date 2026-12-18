@@ -88,6 +88,24 @@ pub fn public(title: &str, body: &str) -> String {
     )
 }
 
+pub fn pending_checkout(slug: &str, token: &str, attached: bool) -> String {
+    let slug = e(slug);
+    let token = e(token);
+    let action = if attached {
+        format!("<a href='/s/{slug}/cancelled/{token}'>Review cancellation</a>")
+    } else {
+        "We are waiting for the payment provider. Please check again shortly.".to_owned()
+    };
+    public(
+        "Checkout in progress",
+        &format!(
+            "<h1>Checkout in progress</h1><p>This cart already has an open checkout.</p>\
+             <p><a href='/s/{slug}/order/{token}'>Check order status</a></p>\
+             <p>{action}</p><a href='/s/{slug}/cart'>Back to cart</a>"
+        ),
+    )
+}
+
 pub fn admin(nav: &Nav, title: &str, flash: Option<&str>, body: &str) -> String {
     let link = |href: &str, label: &str, key: &str| {
         format!("<a href={href}{}>{label}</a>", if nav.section == key { " aria-current=page" } else { "" })

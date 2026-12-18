@@ -191,6 +191,12 @@ async fn checkout(slug: String, cookie: Option<String>, expected_total: Option<i
         let outcome = match blocked {
             Some(message) => Err(message.to_string()),
             None => {
+                // The image owner serializes the check and reservation. Keep the
+                // cart claimed even while awaiting the provider's first response.
+                if let Some((existing, attached)) = db::pending_cart(&c.db, &key)? {
+                    let page = super::pages::pending_checkout(&slug2, &existing, attached);
+                    return Ok(Err(Resp::html(409, page)));
+                }
                 let program = c.programs.get(&c.db, store["id"].as_i64().ok_or("missing store")?)?;
                 db::begin_checkout(&mut c.db, &key, &store, &token, expected_total, program)?
             }

@@ -1,0 +1,321 @@
+//! Single-owner storage for the native application runner. The synced
+//! state record selects one of two source banks. A publication replaces
+//! only the inactive bank before committing the new state record.
+use crate::{Fallible, SOURCE_LIMIT, console};
+use lisp_rattle::{Image, Interrupt, Value, app};
+use std::collections::VecDeque;
+use std::fs::{self, File, Metadata, OpenOptions};
+use std::io::Write;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
+
+pub const HISTORY: usize = 32;
+const STATE_LIMIT: usize = 4 * 1024 * 1024 + 128;
+const BANK_LIMIT: usize = (HISTORY + 1) * (SOURCE_LIMIT + 16);
+const HEAD: &str = "state";
+const STAGE: &str = ".rattle-stage";
+
+type Stamp = (u64, u64, i64, i64);
+pub type History = VecDeque<(i64, String)>;
+
+pub struct Loaded {
+    pub version: i64,
+    pub history: History,
+    pub source: String,
+    pub image: Image,
+}
+
+// CRC-32 detects damaged local records. The owner and backups must be trusted.
+fn crc(text: &str) -> u32 {
+    let mut table = [0u32; 256];
+    for (index, entry) in table.iter_mut().enumerate() {
+        let mut n = index as u32;
+        for _ in 0..8 {
+            n = (n >> 1) ^ if n & 1 == 1 { 0xedb88320 } else { 0 };
+        }
+        *entry = n;
+    }
+    let mut sum = u32::MAX;
+    for byte in text.bytes() {
+        sum = (sum >> 8) ^ table[((sum as u8) ^ byte) as usize];
+    }
+    !sum
+}
+
+fn record(version: i64, code: u32, state: &str) -> String {
+    let body = format!("{version}\n{code}\n{state}");
+    format!("LISP-IMAGE-1 {}\n{body}", crc(&body))
+}
+
+fn parse(record: &str) -> Fallible<(i64, u32, &str)> {
+    let (header, body) = record.split_once('\n').ok_or("short image")?;
+    if header != format!("LISP-IMAGE-1 {}", crc(body)) || record.len() > STATE_LIMIT {
+        return Err("invalid state record".into());
+    }
+    let (v, rest) = body.split_once('\n').ok_or("missing version")?;
+    let (code, state) = rest.split_once('\n').ok_or("missing state")?;
+    let version = v.parse::<i64>()?;
+    if version <= 0 {
+        return Err("invalid version".into());
+    }
+    Ok((version, code.parse()?, state))
+}
+
+fn field(bytes: &str, max: usize) -> Fallible<(&str, &str)> {
+    let (size, rest) = bytes.split_once('\n').ok_or("missing length")?;
+    let n = size.parse::<usize>()?;
+    if n > max || n > rest.len() || !rest.is_char_boundary(n) {
+        return Err("bad record length".into());
+    }
+    Ok(rest.split_at(n))
+}
+
+fn decode(head: &str, mut bank: &str) -> Fallible<Loaded> {
+    let (version, check, data) = parse(head)?;
+    if bank.len() > BANK_LIMIT || crc(bank) != check {
+        return Err("invalid release bank".into());
+    }
+    let (source, tail) = field(bank, SOURCE_LIMIT)?;
+    bank = tail;
+    let mut history = History::new();
+    for i in 1..=HISTORY {
+        if version <= i as i64 {
+            break;
+        }
+        let (prior, tail) = field(bank, SOURCE_LIMIT)?;
+        history.push_front((version - i as i64, prior.to_owned()));
+        bank = tail;
+    }
+    if !bank.is_empty() {
+        return Err("trailing release data".into());
+    }
+    let state = Value::from_json(data)?;
+    if state.to_json()? != data {
+        return Err("noncanonical state".into());
+    }
+    let image = app::build(source, version, Some(&state), Interrupt::default())?;
+    Ok(Loaded {
+        version,
+        history,
+        source: source.to_owned(),
+        image,
+    })
+}
+
+fn bank_name(version: i64) -> &'static str {
+    if version % 2 == 0 {
+        "releases-0"
+    } else {
+        "releases-1"
+    }
+}
+
+fn private(meta: &Metadata, uid: u32) -> bool {
+    meta.uid() == uid && meta.mode() & 0o077 == 0
+}
+
+fn stamp(path: &Path, uid: u32) -> Fallible<Stamp> {
+    let m = fs::symlink_metadata(path)?;
+    if !m.is_file() || !private(&m, uid) || m.nlink() != 1 {
+        return Err("expected private regular file".into());
+    }
+    Ok((m.dev(), m.ino(), m.ctime(), m.ctime_nsec()))
+}
+
+fn create(path: &Path) -> Fallible<File> {
+    Ok(OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .mode(0o600)
+        .open(path)?)
+}
+
+pub struct Disk {
+    root: PathBuf,
+    lock: File,
+    uid: u32,
+    current: Option<(i64, u32, Stamp, Stamp)>,
+    uncertain: bool,
+}
+
+impl Disk {
+    pub fn open(dir: &str, fresh: bool) -> Fallible<Self> {
+        let meta = fs::symlink_metadata(dir)?;
+        if !meta.is_dir() || meta.mode() & 0o077 != 0 {
+            return Err("use a private image directory (0700)".into());
+        }
+        let root = fs::canonicalize(dir)?;
+        let lock = File::open(&root)?;
+        lock.try_lock().map_err(|_| "image already locked")?;
+        if fresh && fs::read_dir(&root)?.next().is_some() {
+            return Err("new images need an empty directory".into());
+        }
+        // Establish the effective owner without relying on the caller's environment.
+        let test = root.join(format!(".owner-{}", std::process::id()));
+        let uid = create(&test)?.metadata()?.uid();
+        fs::remove_file(&test)?;
+        if uid != meta.uid() {
+            return Err("image directory owner mismatch".into());
+        }
+        let disk = Self {
+            root,
+            lock,
+            uid,
+            current: None,
+            uncertain: false,
+        };
+        disk.guard()?;
+        Ok(disk)
+    }
+
+    pub fn guard(&self) -> Fallible<()> {
+        if self.uncertain {
+            return Err("uncertain commit, reopen the image".into());
+        }
+        let dir = fs::symlink_metadata(&self.root)?;
+        let lock = self.lock.metadata()?;
+        if !private(&dir, self.uid) || (dir.dev(), dir.ino()) != (lock.dev(), lock.ino()) {
+            return Err("image directory changed".into());
+        }
+        if let Some((version, _, head, bank)) = self.current {
+            if self.stamps(version)? != (head, bank) {
+                return Err("committed files changed".into());
+            }
+        }
+        Ok(())
+    }
+
+    fn stamps(&self, version: i64) -> Fallible<(Stamp, Stamp)> {
+        Ok((
+            stamp(&self.root.join(HEAD), self.uid)?,
+            stamp(&self.root.join(bank_name(version)), self.uid)?,
+        ))
+    }
+
+    fn read(&self, name: &str, limit: usize) -> Fallible<String> {
+        let path = self.root.join(name);
+        stamp(&path, self.uid)?;
+        Ok(console::read(File::open(path)?, limit)?)
+    }
+
+    fn records(&self) -> Fallible<(String, String)> {
+        let head = self.read(HEAD, STATE_LIMIT)?;
+        let (v, _, _) = parse(&head)?;
+        Ok((head, self.read(bank_name(v), BANK_LIMIT)?))
+    }
+
+    pub fn load(&mut self) -> Fallible<Loaded> {
+        let (head, bank) = self.records()?;
+        let loaded = decode(&head, &bank)?;
+        let (a, b) = self.stamps(loaded.version)?;
+        self.current = Some((loaded.version, crc(&bank), a, b));
+        // A killed writer can leave an incomplete stage. It is never read.
+        let stage = self.root.join(STAGE);
+        match fs::symlink_metadata(&stage) {
+            // Snapshot creation can be interrupted after linking the final name.
+            Ok(m) if m.is_file() && private(&m, self.uid) && m.nlink() <= 2 => {
+                fs::remove_file(stage)?
+            }
+            Ok(_) => return Err("unexpected staging file".into()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+        self.lock.sync_all()?;
+        Ok(loaded)
+    }
+
+    fn stage(&self, bytes: &str) -> Fallible<PathBuf> {
+        let path = self.root.join(STAGE);
+        let mut file = create(&path)?;
+        if let Err(e) = file
+            .write_all(bytes.as_bytes())
+            .and_then(|_| file.sync_all())
+        {
+            let _ = fs::remove_file(&path);
+            return Err(e.into());
+        }
+        Ok(path)
+    }
+
+    pub fn publish(
+        &mut self,
+        v: i64,
+        source: &str,
+        previous: Option<&str>,
+        history: &History,
+        data: &str,
+    ) -> Fallible<()> {
+        self.guard()?;
+        let mut bank = format!("{}\n{source}", source.len());
+        for prior in previous
+            .into_iter()
+            .chain(history.iter().rev().map(|(_, s)| s.as_str()))
+            .take(HISTORY)
+        {
+            bank.push_str(&format!("{}\n", prior.len()));
+            bank.push_str(prior);
+        }
+        let check = crc(&bank);
+        let path = self.stage(&bank)?;
+        if let Err(e) = fs::rename(&path, self.root.join(bank_name(v))) {
+            let _ = fs::remove_file(path);
+            return Err(e.into());
+        }
+        self.lock.sync_all()?;
+        self.commit(v, check, data)
+    }
+
+    pub fn save(&mut self, data: &str) -> Fallible<()> {
+        let (v, check, _, _) = self.current.ok_or("missing committed release")?;
+        self.commit(v, check, data)
+    }
+
+    fn commit(&mut self, v: i64, check: u32, data: &str) -> Fallible<()> {
+        self.guard()?;
+        let head = record(v, check, data);
+        if head.len() > STATE_LIMIT {
+            return Err("state exceeds record limit".into());
+        }
+        let path = self.stage(&head)?;
+        self.uncertain = true;
+        fs::rename(path, self.root.join(HEAD))?;
+        self.lock.sync_all()?;
+        let (a, b) = self.stamps(v)?;
+        self.current = Some((v, check, a, b));
+        self.uncertain = false;
+        Ok(())
+    }
+
+    pub fn verify(&self, state: &str) -> Fallible<()> {
+        let (head, bank) = self.records()?;
+        let (v, check, _, _) = self.current.ok_or("missing committed release")?;
+        if head != record(v, check, state) || crc(&bank) != check {
+            return Err("running image and storage disagree".into());
+        }
+        fs::remove_file(self.stage("probe")?)?;
+        self.lock.sync_all()?;
+        Ok(())
+    }
+
+    pub fn snapshot(&self, name: &str) -> Fallible<String> {
+        lisp_rattle::release::validate_snapshot_name(name)?;
+        let path = format!("snapshot-{name}.image");
+        let (head, bank) = self.records()?;
+        decode(&head, &bank)?;
+        let staged = self.stage(&format!("{}\n{head}{bank}", head.len()))?;
+        let result = fs::hard_link(&staged, self.root.join(&path));
+        fs::remove_file(staged)?;
+        result?;
+        self.lock.sync_all()?;
+        Ok(path)
+    }
+
+    pub fn restore(&mut self, snapshot: &str) -> Fallible<()> {
+        stamp(Path::new(snapshot), self.uid)?;
+        let text = console::read(File::open(snapshot)?, STATE_LIMIT + BANK_LIMIT + 16)?;
+        let (head, bank) = field(&text, STATE_LIMIT)?;
+        let loaded = decode(head, bank)?;
+        let (_, _, state) = parse(head)?;
+        self.publish(loaded.version, &loaded.source, None, &loaded.history, state)
+    }
+}

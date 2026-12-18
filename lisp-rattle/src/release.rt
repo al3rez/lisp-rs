@@ -26,9 +26,14 @@ pub fn next_version(current: i64, expected: i64) -> Result<i64, String> {
     current.checked_add(1).ok_or_else(|| "release counter exhausted".into())
 }
 
-pub fn snapshot_name(name: &str) -> Result<String, &'static str> {
+pub fn validate_snapshot_name(name: &str) -> Result<(), &'static str> {
     if name.is_empty() || name.len() > 64 || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
         return Err("invalid snapshot name");
     }
+    Ok(())
+}
+
+pub fn snapshot_name(name: &str) -> Result<String, &'static str> {
+    validate_snapshot_name(name)?;
     Ok(format!("snapshot-{name}.sqlite3"))
 }

@@ -1,6 +1,9 @@
-//! Local, in-memory application runner. One JSON command per line. Candidate
+//! Local application runner with optional durable storage. One JSON command per line. Candidate
 //! images replace the current image only after a successful check.
-use crate::{Fallible, SOURCE_LIMIT};
+use crate::{
+    Fallible, SOURCE_LIMIT,
+    durable::{Disk, HISTORY, Loaded},
+};
 use lisp_rattle::{Image, Interrupt, Value, app, release};
 use std::collections::VecDeque;
 use std::io::{self, BufRead, Read, Write};
@@ -10,6 +13,7 @@ struct Session {
     version: i64,
     history: VecDeque<(i64, String)>,
     image: Image,
+    disk: Option<Disk>,
 }
 
 impl Session {
@@ -17,13 +21,20 @@ impl Session {
         let version = release::next_version(self.version, expected)?;
         let state = self.image.lookup(app::STATE).ok_or("missing state")?;
         let image = app::build(source, version, Some(state), self.image.interrupt())?;
-        if self.history.len() == 32 {
+        if let Some(disk) = &mut self.disk {
+            disk.publish(
+                version,
+                source,
+                Some(&self.source),
+                &self.history,
+                &state.to_json()?,
+            )?;
+        }
+        if self.history.len() == HISTORY {
             self.history.pop_front();
         }
-        self.history.push_back((
-            self.version,
-            std::mem::replace(&mut self.source, source.into()),
-        ));
+        let previous = std::mem::replace(&mut self.source, source.into());
+        self.history.push_back((self.version, previous));
         self.image = image;
         self.version = version;
         Ok(format!("[\"reloaded\",{version}]"))
@@ -32,8 +43,24 @@ impl Session {
     fn control(&mut self, message: &str) -> Fallible<String> {
         use release::Command::*;
         match release::parse(message)? {
-            Probe | Status => Ok(format!("[\"ready\",{}]", self.version)),
-            Snapshot(_) => Err("snapshots require the persistent host".into()),
+            Status => Ok(format!("[\"ready\",{}]", self.version)),
+            Probe => {
+                if let Some(disk) = &self.disk {
+                    let state = self.image.lookup(app::STATE).ok_or("missing state")?;
+                    disk.verify(&state.to_json()?)?;
+                    if self.image.call_restricted("user/check", &[], &[])? != Value::boolean(true) {
+                        return Err("application check failed".into());
+                    }
+                }
+                Ok(format!("[\"ready\",{}]", self.version))
+            }
+            Snapshot(name) => {
+                let disk = self
+                    .disk
+                    .as_ref()
+                    .ok_or("snapshots require a durable directory")?;
+                Ok(format!("[\"snapshot\",\"{}\"]", disk.snapshot(name)?))
+            }
             Publish(expected, source) => self.publish(expected, source),
             Rollback(expected, target) => {
                 let source = if target == self.version {
@@ -51,6 +78,9 @@ impl Session {
     }
 
     fn run(&mut self, line: &str) -> Fallible<String> {
+        if let Some(disk) = &self.disk {
+            disk.guard()?;
+        }
         let command = Value::from_json(line)?;
         let args = command.as_list().ok_or("expected a command array")?;
         if let [op, payload] = args {
@@ -77,20 +107,53 @@ impl Session {
             Value::string(&response.body),
         ])
         .to_json()?;
-        if let Some((image, _)) = update {
+        if let Some((image, data)) = update {
+            if let Some(disk) = &mut self.disk {
+                disk.save(&data)?;
+            }
             self.image = image;
         }
         Ok(output)
     }
 }
 
-pub fn serve(source: String) -> Fallible<()> {
-    let image = app::build(&source, 1, None, Interrupt::default())?;
+pub fn serve(seed: &str, directory: Option<&str>) -> Fallible<()> {
+    let mut disk = directory
+        .map(|dir| Disk::open(dir, seed != "-"))
+        .transpose()?;
+    let loaded = if seed == "-" {
+        disk.as_mut()
+            .ok_or("reopening requires a directory")?
+            .load()?
+    } else {
+        let source = crate::source(seed)?;
+        let mut image = app::build(&source, 1, None, Interrupt::default())?;
+        let history = VecDeque::new();
+        if let Some(disk) = &mut disk {
+            let value = image.lookup(app::STATE).ok_or("missing state")?.to_json()?;
+            let state = Value::from_json(&value)?;
+            image = app::build(&source, 1, Some(&state), Interrupt::default())?;
+            disk.publish(1, &source, None, &history, &value)?;
+        }
+        Loaded {
+            source,
+            version: 1,
+            history,
+            image,
+        }
+    };
+    let Loaded {
+        source,
+        version,
+        history,
+        image,
+    } = loaded;
     let mut session = Session {
         source,
-        version: 1,
-        history: VecDeque::new(),
+        version,
+        history,
         image,
+        disk,
     };
     commands(|line| session.run(line))
 }

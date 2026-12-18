@@ -17,6 +17,8 @@ mod commerce;
 #[cfg(unix)]
 mod metrics;
 #[cfg(unix)]
+mod replica;
+#[cfg(unix)]
 mod server;
 #[cfg(unix)]
 mod storage;
@@ -36,6 +38,7 @@ const USAGE: &str = "Usage: lisp-rs [FILE]
        lisp-rs serve FILE SOCKET    (Unix)
        lisp-rs send SOCKET          (read a batch from stdin)
        lisp-rs app FILE DIR [PORT]  (use - as FILE to reopen a database)
+       lisp-rs replica FILE DIR PORT (etcd-backed app, - to join)
        lisp-rs tailnet FILE DIR PORT  (trusted Tailscale Serve proxy only)
        lisp-rs bazaar THEME DIR PORT  (store builder; use - as THEME to reopen)
        lisp-rs publish DIR EXPECTED_VERSION FILE
@@ -78,7 +81,29 @@ fn read_source(path: &str) -> io::Result<String> {
     Ok(text)
 }
 
+// A hard per-process boundary for Linux workers, including native allocations.
+// Never raise an inherited limit. Refuse a requested limit on unsupported platforms.
+fn memory_limit() -> io::Result<()> {
+    let Some(raw) = env::var_os("LISP_MAX_AS_MIB") else { return Ok(()) };
+    let mib = raw
+        .to_str()
+        .and_then(|s| s.parse::<u64>().ok())
+        .filter(|m| (64..=1048576).contains(m))
+        .ok_or_else(|| io::Error::other("LISP_MAX_AS_MIB must be 64..1048576"))?;
+    #[cfg(target_os = "linux")]
+    {
+        use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
+        let old = getrlimit(Resource::As);
+        let limit = Some((mib << 20).min(old.current.unwrap_or(u64::MAX)).min(old.maximum.unwrap_or(u64::MAX)));
+        setrlimit(Resource::As, Rlimit { current: limit, maximum: limit })?;
+        Ok(())
+    }
+    #[cfg(not(target_os = "linux"))]
+    Err(io::Error::other(format!("LISP_MAX_AS_MIB={mib} requires Linux")))
+}
+
 fn run() -> Result<(), Box<dyn std::error::Error>> {
+    memory_limit()?;
     let args: Vec<_> = env::args().skip(1).collect();
     match args.as_slice() {
         [] => repl(&mut Image::new())?,
@@ -102,6 +127,17 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             let (application, token) = app::App::open(file, path)?;
             server::Mode::App(Box::new(application)).serve(
                 policy.map_or(server::Access::Key(token), server::Access::Tailnet),
+                &path.join("control.sock"),
+                port,
+            )?;
+        }
+        #[cfg(unix)]
+        [cmd, file, dir, port] if cmd == "replica" => {
+            let path = Path::new(dir);
+            let port = port.parse()?;
+            let (worker, key) = replica::Replica::open(file, path)?;
+            server::Mode::Replica(Box::new(worker)).serve(
+                server::Access::Key(key),
                 &path.join("control.sock"),
                 port,
             )?;
@@ -152,7 +188,8 @@ fn repl(image: &mut Image) -> Result<(), Box<dyn std::error::Error>> {
             print!("{prompt}");
             io::stdout().flush()?;
         }
-        let eof = stdin.read_line(&mut source)? == 0;
+        let eof = io::BufRead::read_line(&mut stdin.lock().take((1048577 - source.len()) as u64), &mut source)? == 0;
+        fail_if!(source.len() > 1048576, "source exceeds 1 MiB");
         if source.is_empty() {
             break;
         }

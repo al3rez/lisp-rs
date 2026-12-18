@@ -1,7 +1,7 @@
 # lisp-rs
 
-A portable Rust bytecode compiler, live Lisp image and single-writer application
-host. The storefront is an executable example of [Graham's Viaweb idea](https://paulgraham.com/avg.html).
+A portable Rust bytecode compiler, live Lisp image and application host.
+The storefront is an executable example of [Graham's Viaweb idea](https://paulgraham.com/avg.html).
 Merchants edit a catalog in a browser. Developers extend the routing language and
 templates in Lisp, test a complete release and swap it under live traffic.
 
@@ -14,6 +14,11 @@ that the merchant's save succeeds and the new card shows the updated price.
 The [private print shop](examples/studio/README.md) also lets an authorized
 Tailscale user edit the store name, catalog and prices and publish one of two
 preapproved Lisp layouts directly in a browser.
+
+For concurrent CPU work, use `ImagePool`. For a small stateful application
+shared between independent processes, see [replica setup and failover tests](REPLICAS.md).
+The SQLite storefront remains the default. [Release review](SECURITY-REVIEW.md)
+lists the checks and remaining deployment decisions.
 
 ## Run the storefront and editor
 

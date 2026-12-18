@@ -36,4 +36,23 @@ fn main() {
             .eval("bench", black_box("(defn step (x) (+ x 2))"))
             .unwrap()
     });
+
+    for workers in [1, 4] {
+        let pool = lisp_rs::ImagePool::new(workers, "(defn run (n) (if (= n 0) n (run (- n 1))))")
+            .unwrap();
+        let start = Instant::now();
+        std::thread::scope(|scope| {
+            for _ in 0..workers {
+                scope.spawn(|| {
+                    for _ in 0..(200 / workers) {
+                        assert_eq!(pool.call_json("user/run", "[100000]").unwrap(), "0");
+                    }
+                });
+            }
+        });
+        println!(
+            "workers={workers}, 20 million tail calls: {:?}",
+            start.elapsed()
+        );
+    }
 }

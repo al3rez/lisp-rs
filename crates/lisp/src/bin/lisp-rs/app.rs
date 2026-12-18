@@ -235,38 +235,47 @@ impl App {
     }
 
     fn request(&mut self, request: Http) -> Result<Reply> {
-        let body = match request.body.as_str() {
-            "" => Value::nil(),
-            json => match Value::from_json(json) {
-                Ok(value) => value,
-                Err(_) => return Ok(Reply::text(400, "invalid JSON")),
-            },
-        };
-        let args = [Value::string(&request.method), Value::string(&request.path), body];
-        if request.method == "GET" {
-            let value = self.image.call_restricted(ENTRY, &args, &[])?;
-            return Ok(Reply::decode(value)?);
-        }
-
-        let mut fork = self.image.clone();
-        let reply = Reply::decode(fork.call_restricted(ENTRY, &args, &[STATE])?)?;
-        if !(200..300).contains(&reply.status) || fork.lookup(STATE) == self.image.lookup(STATE) {
-            return Ok(reply);
-        }
-        let data = fork.lookup(STATE).ok_or("missing state")?.to_json()?;
-        let state = Value::from_json(&data)?;
-        // Only initializer execution can capture a value from the previous boot.
-        // Always validate the canonical JSON state before the SQLite commit.
-        let candidate = if fork.used_during_load(STATE) {
-            build(&self.source, self.version, Some(&state), self.interrupt())?
-        } else {
-            fork.bind(STATE, state);
-            checked(fork)?
-        };
+        let (reply, update) = evaluate(&mut self.image, &self.source, self.version, request)?;
+        let Some((candidate, data)) = update else { return Ok(reply) };
         self.check_storage()?;
         let mut save = self.db.prepare_cached("UPDATE live SET state=? WHERE id=1 AND version=?")?;
         fail_if!(save.execute(params![data, self.version])? != 1, "externally changed database");
         self.image = candidate;
         Ok(reply)
     }
+}
+
+// Both persistence backends validate the same candidate before committing.
+// A caller must discard it on conflict, rejection or an ambiguous commit.
+pub(super) type Evaluation = (Reply, Option<(Image, String)>);
+pub(super) fn evaluate(image: &mut Image, source: &str, version: i64, request: Http) -> Result<Evaluation> {
+    let body = match request.body.as_str() {
+        "" => Value::nil(),
+        json => match Value::from_json(json) {
+            Ok(value) => value,
+            Err(_) => return Ok((Reply::text(400, "invalid JSON"), None)),
+        },
+    };
+    let args = [Value::string(&request.method), Value::string(&request.path), body];
+    if request.method == "GET" {
+        let value = image.call_restricted(ENTRY, &args, &[])?;
+        return Ok((Reply::decode(value)?, None));
+    }
+
+    let mut fork = image.clone();
+    let reply = Reply::decode(fork.call_restricted(ENTRY, &args, &[STATE])?)?;
+    if !(200..300).contains(&reply.status) || fork.lookup(STATE) == image.lookup(STATE) {
+        return Ok((reply, None));
+    }
+    let data = fork.lookup(STATE).ok_or("missing state")?.to_json()?;
+    let state = Value::from_json(&data)?;
+    // Only initializer execution can capture a value from the previous boot.
+    // Always validate the canonical JSON state before the SQLite commit.
+    let candidate = if fork.used_during_load(STATE) {
+        build(source, version, Some(&state), image.interrupt())?
+    } else {
+        fork.bind(STATE, state);
+        checked(fork)?
+    };
+    Ok((reply, Some((candidate, data))))
 }

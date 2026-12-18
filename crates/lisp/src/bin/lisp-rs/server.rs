@@ -54,6 +54,7 @@ pub enum Service {
 pub enum Mode {
     Demo(Box<Image>),
     App(Box<App>),
+    Replica(Box<super::replica::Replica>),
 }
 pub struct Http {
     pub method: String,
@@ -181,6 +182,7 @@ impl Owner<Mode> {
         let metrics = self.metrics.clone();
         self.submit(true, move |mode| match mode {
             Mode::Demo(image) => image.eval("<socket>", &source).map(|x| x.to_string()).map_err(|e| e.to_string()),
+            Mode::Replica(worker) => worker.control(&source, &metrics).map_err(|e| e.to_string()),
             Mode::App(app) => app.control(&source, &metrics).map_err(|e| e.to_string()),
         })
         .await?
@@ -191,6 +193,7 @@ impl Mode {
     pub fn serve(self, access: Access, path: &Path, port: u16) -> io::Result<()> {
         let (interrupt, version) = match &self {
             Mode::Demo(image) => (image.interrupt(), 0),
+            Mode::Replica(worker) => (worker.interrupt(), worker.version() as u64),
             Mode::App(app) => (app.interrupt(), app.version as u64),
         };
         serve(self, path, port, version, 32, |queue| Service::Lisp(Arc::new(queue), Arc::new(access), interrupt))
@@ -418,6 +421,7 @@ async fn handle(req: Request<Incoming>, queue: &Owner<Mode>, access: Arc<Access>
                     Reply::text(500, "handler failed")
                 }
             },
+            Mode::Replica(worker) => worker.handle(request, &metrics),
             Mode::App(app) => app.handle(request, &metrics),
         })
         .await

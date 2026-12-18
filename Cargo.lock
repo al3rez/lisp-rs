@@ -791,6 +791,7 @@ name = "lisp-rs"
 version = "0.1.0"
 dependencies = [
  "argon2",
+ "base64",
  "flate2",
  "form_urlencoded",
  "getrandom 0.4.4",

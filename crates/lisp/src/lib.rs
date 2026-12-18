@@ -5,6 +5,7 @@ mod builtins;
 mod bytecode;
 mod compiler;
 mod data;
+mod pool;
 mod reader;
 mod source;
 mod value;
@@ -12,6 +13,7 @@ mod vm;
 
 use bytecode::Closure;
 pub use data::escape_html;
+pub use pool::ImagePool;
 pub use reader::read;
 use source::Result;
 pub use source::{Error, Span};

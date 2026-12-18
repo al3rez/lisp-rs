@@ -236,3 +236,40 @@ requests/s. All response digests matched across the three full-photo versions.
 Classic and merchant medians fell 6.7% and 0.6% relative to the previous
 release in this run. Sample ranges overlapped. Treat cached throughput as
 variable and avoid inferring a general speedup from a single workload.
+
+## Replica and isolation checks, 2026-12-19
+
+Tested on the local Apple silicon machine. The host suite passed 76 tests in
+each of debug and release and 40 library-only tests. The separate load test
+does not count toward these totals. The refreshed RustSec scan of 202 packages
+reported no findings. The systemd verifier, five alert rules, backup drill
+and twelve interrupted edit and publication pairs passed.
+
+- The Rust pool benchmark ran the same 20 million tail calls with one and
+  four workers. Two release runs took 477 and 481 ms with one worker, and
+  136 and 188 ms with four. These are CPU measurements, excluding compilation,
+  database and network work.
+- The [replica test](scripts/replica-test.py) passed on macOS and in a
+  network-isolated Linux ARM64 container with a 1024 MiB virtual memory
+  limit per Lisp process. Both used three etcd 3.7.5 processes, three Lisp
+  processes and one proxy. The test checked the exact recovered catalog
+  after losing the leader and then losing a second member. The latter
+  refused both reads and edits. No cross-machine partition, physical host
+  loss, redundant ingress or off-host restore was tested.
+- The [Linux memory test](scripts/memory-test.sh) verified both kernel limits
+  on a 512 MiB shop process and its readiness before and after a separate
+  64 MiB process aborted on allocation. This does not isolate threads within
+  an embedding application.
+- The existing JSON, evaluation and reload fuzz targets ran for 100 seconds
+  each with two workers. No crash, timeout or out-of-memory event was reported.
+  These targets exercise core language paths. They do not cover the new
+  etcd client, proxy or worker pool.
+- The fast endurance rehearsal verified 150 requests and three forced
+  restarts. The full time-based test requires its own terminal result.
+  See [review scope](SECURITY-REVIEW.md) for the open checks.
+
+The final local release run of `LISP_SOAK_ROUNDS=100000 bash scripts/verify.sh`
+passed 360,000 reads, 40,000 edits and 20,000 concurrent publications in
+66.58 seconds on the packed 100-product SQLite editor. It checked request
+and error counters, release retention, readiness and recovered catalog values
+after a forced restart. This throughput does not describe the replicated mode.

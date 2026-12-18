@@ -1,0 +1,40 @@
+{
+	admin off
+	auto_https off
+	servers {
+		timeouts {
+			read_header 5s
+			read_body 10s
+			write 15s
+			idle 1m
+		}
+	}
+}
+
+https://{$STORE_HOST}:{$STORE_PORT:8443} {
+	bind 127.0.0.1
+	tls {$STORE_CERT} {$STORE_KEY}
+	request_body {
+		max_size 128KiB
+	}
+	@private path /_ready
+	respond @private 404
+	reverse_proxy {$LISP_WORKERS} {
+		lb_policy round_robin
+		lb_try_duration 2s
+		lb_try_interval 100ms
+		lb_retry_match {
+			method GET
+		}
+		health_uri /_ready
+		health_interval 1s
+		health_timeout 2s
+		fail_duration 2s
+		unhealthy_status 503
+		transport http {
+			keepalive off
+			dial_timeout 500ms
+			response_header_timeout 7s
+		}
+	}
+}

@@ -175,3 +175,31 @@ mod unix {
         assert_eq!(get(&addr), "v51 /shop #401");
     }
 }
+
+#[test]
+fn oversized_repl_input_is_rejected_before_parsing() {
+    let mut source = String::from("(list\n");
+    source.push_str(&" ".repeat(1048577 - source.len()));
+    let output = pipe(&[], &source);
+    assert!(!output.status.success());
+    assert!(
+        String::from_utf8(output.stderr)
+            .unwrap()
+            .contains("source exceeds 1 MiB")
+    );
+}
+
+#[test]
+fn invalid_memory_bound_fails_closed() {
+    let output = Command::new(BIN)
+        .env("LISP_MAX_AS_MIB", "0")
+        .arg("--help")
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(
+        String::from_utf8(output.stderr)
+            .unwrap()
+            .contains("LISP_MAX_AS_MIB")
+    );
+}

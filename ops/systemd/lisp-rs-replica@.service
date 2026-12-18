@@ -1,0 +1,35 @@
+[Unit]
+Description=Lisp image replica on loopback port %i
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=60
+StartLimitBurst=6
+
+[Service]
+Type=exec
+User=lisp-rs
+Group=lisp-rs
+UMask=0077
+StateDirectory=lisp-rs-replica-%i
+StateDirectoryMode=0700
+Environment=LISP_MAX_AS_MIB=1024
+ExecStart=/usr/local/bin/lisp-rs replica - /var/lib/lisp-rs-replica-%i %i
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=20
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+IPAddressDeny=any
+IPAddressAllow=localhost
+MemoryMax=512M
+MemorySwapMax=0
+TasksMax=32
+LimitNOFILE=1024
+LimitCORE=0
+
+[Install]
+WantedBy=multi-user.target

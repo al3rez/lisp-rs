@@ -1881,6 +1881,12 @@ fn classic_shopping_survives_a_live_release_and_restart() {
     let home = guest.get("/classic").body;
     assert!(home.contains("New shop window"));
     assert!(home.contains("Live tab Electronics"));
+    assert!(
+        guest
+            .get("/classic/search?q=camera")
+            .body
+            .contains("Live tab Electronics")
+    );
     assert!(shopper.get("/classic").body.contains("New shop window"));
     assert!(
         shopper
@@ -1896,6 +1902,12 @@ fn classic_shopping_survives_a_live_release_and_restart() {
             .contains("Always Two There Are")
     );
     assert!(!guest.get("/classic").body.contains("Live tab Electronics"));
+    assert!(
+        !guest
+            .get("/classic/search?q=camera")
+            .body
+            .contains("Live tab Electronics")
+    );
     shopper.post("/classic/quantity", &[("id", "hearts"), ("quantity", "2")]);
     assert_eq!(
         shopper.post("/classic/place", &[("revision", "1")]).status,

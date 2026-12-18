@@ -121,7 +121,10 @@ fn searches(
             .map_err(|_| (500, "Invalid shopping session"))
             .and_then(|state| catalog.view(&["search"], &params, &state));
         let (code, body) = match view {
-            Ok(args) => (200, theme.render("classic/render", &args)?),
+            Ok(args) => match theme.render("classic/render", &args) {
+                Ok(html) => (200, html),
+                Err(_) => (500, "Unable to render search".to_owned()),
+            },
             Err((code, message)) => (code, message.to_owned()),
         };
         size += body.len();

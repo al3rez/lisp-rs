@@ -118,7 +118,7 @@ page data over a private socket pair, including the data needed to display
 orders. It receives no inherited environment or database credentials.
 
 Each release loads its catalog once. The host requires matching
-`classic/2` and `merchant/1` capabilities, stylesheet and theme options before switching.
+`classic/2`, `merchant/1` and `search/1` capabilities, stylesheet and theme options before switching.
 Deploy the host and worker as a pair. Earlier workers fail the handshake.
 
 For Classic, the worker takes path segments, ordered fields and one visitor's
@@ -129,6 +129,14 @@ by rustc. Both the full next session and destination must match before a
 single commit. Malformed replies retire the worker. A disconnect can retry a pure computation
 with the original inputs. A failed restart fails the request. The host owns
 cookies, expiry, persistence, authentication and merchant payment processing.
+
+For uncached Classic keyword searches, a bounded queue drains up to eight
+waiting reads without a timer. Each slot carries its own first query and
+department fields and unexpired session. The host checks the sequence,
+count and ordered slots before delivering any page. Large groups split to
+fit the frame budget. Invalid sessions and theme errors fail only their
+own slot. Writes never enter this queue. `search_requests` and
+`search_batches` count decoded results and their completed groups.
 
 `status` reports the process ID, executable SHA-256, renders and restarts.
 `classic_views` counts successful uncached pages and `classic_changes` counts

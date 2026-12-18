@@ -156,7 +156,7 @@ assert [r[0] for r in rows if len(r) == 3 and r[0]] == ["checkout.session.comple
 print("Hosted mock checkout, decline, payment replay, deadline and event checks passed")
 
 theme = Path("examples/bazaar/theme.lisp").read_text()
-setup = [9, theme, "(ns classic) (defn render (view data) (str view header))",
+setup = [9, theme, '(ns classic) (defn render (view data) (if (= (map/get data "q") "bad") nil (str view header)))',
          {"classic/header": " keeps its release"}, "theme.css", "/admin/design.css"]
 setup.append(Path("examples/bazaar/classic/catalog.json").read_text())
 render = ["user/render", ["home", store, {"products": [item]}]]
@@ -174,7 +174,8 @@ requests = [setup[:-1], setup[:-1] + ["bad catalog"], setup, ["probe", []], rend
                                 [5, "cam", "", "{"], [6, "camera", "Electronics", json.dumps(basket)]]],
             ["classic/search", []], ["classic/search", [[i, "a", "", None] for i in range(9)]],
             ["classic/search", [[-1, "a", "", None]]],
-            ["classic/search", [[i, "a", "", None] for i in range(8)]]]
+            ["classic/search", [[i, "a", "", None] for i in range(8)]],
+            ["classic/search", [[0, "a", "", None], [1, "bad", "", None], [2, "a", "", None]]]]
 requests[3:] = [[i, cmd] for i, cmd in enumerate(requests[3:], 1)]
 result = subprocess.run([binary, "renderer"], input="".join(json.dumps(c) + "\n" for c in requests),
                         capture_output=True, text=True, timeout=30, check=True)
@@ -195,6 +196,7 @@ assert rows[13][0] == 409 and rows[14] == ["error"] and rows[15][0] == 404 and r
 assert [r[:2] for r in rows[17]] == [[3, 200], [4, 400], [5, 500], [6, 200]]
 assert rows[17][0][1:] == rows[17][3][1:] == rows[5]
 assert rows[18:21] == [["error"]] * 3 and rows[21] == [[i, *rows[5]] for i in range(8)]
+assert rows[22] == [[0, *rows[5]], [1, 500, "Unable to render search"], [2, *rows[5]]]
 print("Renderer handshake, restricted entry points, output parity and replayable Classic transitions passed")
 
 summer = Path("examples/bazaar/summer.lisp").read_text()

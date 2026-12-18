@@ -13,9 +13,7 @@
        "'" (if (= key active) " aria-current='page'" "") ">" label "</a>"))
 
 (defmacro tabs (active & entries)
-  `(str ,@(seq/map (fn (e)
-    (let ((key (first e)) (label (if (second e) (second e) (first e))))
-      `(if (= ,active ,key) ,(tab key key label) ,(tab "" key label)))) entries)))
+  `(str ,@(seq/map (fn (e) `(tab ,active ,(first e) ,(if (second e) (second e) (first e)))) entries)))
 
 (defn masthead (active)
   (str "<header><a class=badge href=/classic/help>Bazaar · 2000 replica<br>Mock shopping only</a>"

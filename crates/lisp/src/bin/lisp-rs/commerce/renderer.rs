@@ -235,7 +235,24 @@ impl Renderer {
     }
 
     pub fn searches(&mut self, inputs: &[classic::SearchInput]) -> Result<Vec<super::Resp>> {
+        if let Some(pages) = self.search_group(inputs)? {
+            return Ok(pages);
+        }
+        let (left, right) = inputs.split_at(inputs.len() / 2);
+        let mut pages = self.searches(left)?;
+        pages.extend(self.searches(right)?);
+        Ok(pages)
+    }
+
+    fn search_group(&mut self, inputs: &[classic::SearchInput]) -> Result<Option<Vec<super::Resp>>> {
         let request = serde_json::to_string(&("classic/search", inputs))?;
+        // Reserve room for the sequence envelope and decoder value budget.
+        if request.len() > MAX - 8192 {
+            if inputs.len() == 1 {
+                return Ok(Some(vec![super::Resp::failed("classic search", &"oversized session")]));
+            }
+            return Ok(None);
+        }
         let result = self.call(&request, |body| {
             // A large theme may exceed the frame limit across several pages.
             if body == "null" && inputs.len() > 1 {
@@ -250,18 +267,13 @@ impl Renderer {
             }
             Ok(Some(pages))
         })?;
-        let Some(pages) = result else {
-            let (left, right) = inputs.split_at(inputs.len() / 2);
-            let mut pages = self.searches(left)?;
-            pages.extend(self.searches(right)?);
-            return Ok(pages);
-        };
+        let Some(pages) = result else { return Ok(None) };
         self.search_batches = self.search_batches.saturating_add(1);
         self.search_requests = self.search_requests.saturating_add(inputs.len() as u64);
         let success = pages.iter().filter(|p| p.status == 200).count() as u64;
         self.classic_views = self.classic_views.saturating_add(success);
         self.rendered = self.rendered.saturating_add(success);
-        Ok(pages)
+        Ok(Some(pages))
     }
 
     pub fn status(&self) -> Json {

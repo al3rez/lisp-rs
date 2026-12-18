@@ -119,6 +119,13 @@ with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
         assert stats["search_requests"] == 96 and 12 <= stats["search_batches"] <= 96
         request("/classic/search?q=" + "x" * 257, status=400)
         with closing(sqlite3.connect(directory / "bazaar.sqlite3")) as db:
+            db.execute("UPDATE classic_sessions SET data=? WHERE json_extract(data, '$.wish.hearts')=1",
+                       ("x" * (4 * 1024 * 1024),))
+            db.commit()
+            assert db.total_changes == 1
+            request("/classic/search?q=hearts", saved, status=500)
+            assert b"Your rating: 4/5" in request("/classic/search?q=hearts", rated)[0]
+            assert control("status")["renderer"]["pid"] == stats["pid"]
             db.execute("UPDATE classic_sessions SET expires=0")
             db.commit()
         assert b"Remove from Wish List" not in request("/classic/search?q=hearts", saved)[0]

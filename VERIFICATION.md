@@ -83,6 +83,20 @@ time. `crates/lisp/tests/limits.rs` covers both. The campaign found no new
 failures. Edge counts plateaued, so longer runs of these targets would add
 little. The HTTP and SQLite layers are not fuzzed.
 
+## Bazaar store builder
+
+2026-12-18, same Mac. All 60 workspace tests passed, along with formatting
+and Clippy with warnings denied. Three of those tests are end-to-end runs of
+`lisp-rs bazaar` over HTTP: one against a Stripe double, one with no key,
+and one with the built-in payment simulator. `scripts/bazaar-browser.cjs`
+passed in headless Chrome against a fresh local instance and against the
+Tailscale HTTPS deployment. It covered sign-up, six products, a declined
+then accepted test card, two paid orders, fulfilment and phone layouts, with
+no console or CSP errors. The run caught one real defect, now fixed:
+Chrome ignored the slug `pattern` attributes because of Unicode-sets syntax.
+A theme fix was published to the running deployment as release 2, with no
+restart. Real Stripe was not exercised because no test key was provided.
+
 ## Remaining launch checks
 
 Use a native host of the intended size and a representative request mix

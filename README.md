@@ -188,3 +188,11 @@ definition replacement. They exclude network I/O. VM runs have a shared budget
 of 10 million instructions and 1,024 macro expansions per submission. The
 reader, compiler, values and call stack also have depth limits. Large allocations,
 expensive native calls and generated code can still exhaust resources.
+
+## Bazaar store builder
+
+[examples/bazaar](examples/bazaar/README.md) is a multi-merchant store builder
+built on the live image. It has merchant accounts, products with options and
+stock, carts, hosted checkout (Stripe test mode or a built-in simulator),
+orders, fulfilment and refunds. Storefront themes are a Lisp release published
+to the running server. Start it with `lisp-rs bazaar THEME DIR PORT`.

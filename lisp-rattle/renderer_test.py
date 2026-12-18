@@ -298,6 +298,8 @@ with subprocess.Popen([{str(worker)!r}, "renderer"], stdin=subprocess.PIPE, stdo
             for invalid in [dict(payment_status="no_payment_required"), dict(payment_intent=None),
                             dict(currency="eur"), dict(amount_total=3399), dict(status="expired")]:
                 deliver(*event, dict(payload, **invalid), 500)
+            event = ("checkout.session.async_payment_succeeded", "evt_settle")
+            deliver(*event, dict(payload, payment_status="unpaid"), 500)
             deliver("checkout.session.expired", "evt_mixed", payload, 500)
             deliver("checkout.session.expired", "evt_mixed",
                     dict(payload, status="expired", payment_status="unpaid", amount_total=3300), 500)

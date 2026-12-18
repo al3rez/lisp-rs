@@ -61,6 +61,25 @@ pub fn valid_id(id: &str, prefix: &str) -> bool {
         && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
 }
 
+// Reject contradictory notifications before the host records their event ID.
+// Ordinary completion can precede settlement for delayed payment methods.
+pub fn session_event(kind: &str, session: &Json) -> Result<bool> {
+    let status = match kind {
+        "checkout.session.completed" => "complete",
+        "checkout.session.async_payment_succeeded" => {
+            fail_if!(text(session, "payment_status") != Some("paid"), "unconfirmed asynchronous payment");
+            "complete"
+        }
+        "checkout.session.expired" => "expired",
+        _ => return Ok(false),
+    };
+    fail_if!(
+        text(session, "status") != Some(status) || !text(session, "id").is_some_and(|id| valid_id(id, "cs_")),
+        "inconsistent checkout event"
+    );
+    Ok(true)
+}
+
 // Project authenticated records onto the small set of facts that may cross
 // the worker socket. No URL, personal data, metadata or provider ID is needed.
 pub fn session_facts(session: &Json) -> Result<Json> {

@@ -453,16 +453,7 @@ pub(super) async fn webhook(r: Req, ctx: &Arc<Ctx>) -> Resp {
             return Ok(ok);
         }
         let object = &event["data"]["object"];
-        let kind = event["type"].as_str().unwrap_or("");
-        if matches!(
-            kind,
-            "checkout.session.completed" | "checkout.session.async_payment_succeeded" | "checkout.session.expired"
-        ) {
-            let status = if kind == "checkout.session.expired" { "expired" } else { "complete" };
-            fail_if!(
-                object["status"] != status || !object["id"].as_str().is_some_and(|id| stripe::valid_id(id, "cs_")),
-                "inconsistent checkout event"
-            );
+        if payments::session_event(event["type"].as_str().unwrap_or(""), object)? {
             apply(c, object)?;
         }
         db::first_event(&c.db, &id)?;

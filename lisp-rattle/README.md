@@ -54,6 +54,19 @@ END
 
 The [Cargo adapter](../crates/lisp/src/lib.rs) compiles the shared modules with rustc and uses `checked_sub` for the contracted debit. Cargo also builds the existing operational host. It still owns SQLite, backup and restore, etcd, HTTP admission, TLS clients, authentication, asset packaging, database queries, payment transport and the mock processor. The Rattle CLI does not replace those services. It rejects `LISP_MAX_AS_MIB` because the host memory limiter is unavailable there. Rattle panics abort the process. Keep untrusted workloads isolated and keep using the existing service for durable state.
 
+### Classic shopping demo
+
+Run a single mock shopper in memory with the bundled classic catalog and Lisp templates. Each line supplies the method, path and text fields. A response contains a status and either HTML, a redirect path or an error. This command renders pages and links to assets. The Cargo HTTP host serves the image and CSS bytes and persists sessions.
+
+```sh
+"$bin" classic examples/bazaar/classic <<'END'
+["GET","/classic/search",{"dept":"Electronics"}]
+["POST","/classic/add",{"id":"hearts"}]
+["POST","/classic/place",{"revision":"1"}]
+["GET","/classic/order/1002",{}]
+END
+```
+
 ## Build and check with Rattle
 
 Use a disposable **x86-64 Linux environment with AVX2**, Bash 4.4+, GNU utilities, gcc, rustup, Python 3 and Bazelisk as `bazel`. The [upstream bootstrap guide](https://github.com/anthropics/rattle/blob/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/README.md#building-from-source) recommends 32 GiB and estimates four to six hours on 12 cores. Start with a clean `target/rt-lab`. The source script verifies the upstream archive checksum on download and preserves any existing source directory. Cargo clean removes this directory.

@@ -94,3 +94,36 @@ html = subprocess.check_output([binary, "render", "examples/bazaar/theme.lisp", 
                                text=True, input=json.dumps(first))
 assert "Summer sale" in html and "Ready to ship" in html
 print("Catalog selection, links, pagination and merchant theme rendering passed")
+
+classic = [
+    ["GET", "/classic", {}],
+    ["GET", "/classic/search", {}],
+    ["GET", "/classic/search", {"dept": "Electronics", "q": "camera"}],
+    ["GET", "/classic/item/camera", {"dept": "Music"}],
+    ["POST", "/classic/add", {"id": "hearts"}],
+    ["POST", "/classic/quantity", {"id": "hearts", "quantity": "100"}],
+    ["POST", "/classic/place", {"revision": "0"}],
+    ["GET", "/classic/cart", {}],
+    ["POST", "/classic/place", {"revision": "1"}],
+    ["POST", "/classic/place", {"revision": "1"}],
+    ["GET", "/classic/order/1002", {}],
+    ["POST", "/classic/bid", {"id": "poster"}],
+    ["GET", "/classic/item/poster", {}],
+    ["POST", "/classic/save", {"id": "hearts"}],
+    ["GET", "/classic/wish", {}],
+    ["POST", "/classic/rate", {"id": "hearts", "stars": "4"}],
+    ["GET", "/classic/community", {}],
+]
+data = "".join(json.dumps(req) + "\n" for req in classic)
+result = subprocess.check_output([binary, "classic", "examples/bazaar/classic"], input=data, text=True)
+pages = [json.loads(row) for row in result.splitlines()]
+assert [p[0] for p in pages] == [200, 200, 200, 200, 303, 400, 409, 200, 303, 409, 200, 303, 200, 303, 200, 303, 200]
+assert "Friday, April 7, 2000" in pages[0][1]
+assert pages[1][1].count("loading=eager") == 5 and pages[1][1].count("loading=lazy") == 29
+for _, page in pages[2:4]:
+    assert "dept=Electronics' aria-current='page'" in page and "/classic/camera.jpg" in page
+assert pages[8][1] == "/classic/order/1002"
+assert "$13.50" in pages[12][1]
+for index in [7, 10, 14, 16]:
+    assert "Hearts in Atlantis" in pages[index][1]
+print("Classic shop navigation, cart, checkout, bidding, wish list and ratings passed")

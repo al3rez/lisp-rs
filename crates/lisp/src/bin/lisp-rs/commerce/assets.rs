@@ -100,22 +100,8 @@ pub(super) fn url(path: &str) -> &'static str {
 }
 
 pub(super) fn install(image: &mut Image) {
-    for (name, path) in [
-        ("assets/hero", "/assets/fieldwork.webp"),
-        ("assets/wares", "/assets/wares.webp"),
-        ("classic/art-url", "/classic/art.png"),
-        ("classic/css-url", "/classic/style.css"),
-    ] {
-        image.bind(name, Value::string(url(path)));
-    }
-    let photos = PHOTOS
-        .files()
-        .map(|file| {
-            let id = file.path().file_stem().unwrap().to_str().unwrap();
-            (id.to_owned(), Value::string(url(&format!("/classic/{id}.jpg"))))
-        })
-        .collect();
-    image.bind("classic/photos", Value::object(photos));
+    image.bind("assets/hero", Value::string(url("/assets/fieldwork.webp")));
+    image.bind("assets/wares", Value::string(url("/assets/wares.webp")));
 }
 
 #[cfg(test)]

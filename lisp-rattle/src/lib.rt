@@ -7,6 +7,7 @@ mod budget;
 mod builtins;
 mod bytecode;
 pub mod catalog;
+pub mod classic;
 mod compiler;
 mod data;
 pub mod forms;

@@ -92,6 +92,10 @@ pub fn serve(source: String) -> Fallible<()> {
         history: VecDeque::new(),
         image,
     };
+    commands(|line| session.run(line))
+}
+
+fn commands(mut run: impl FnMut(&str) -> Fallible<String>) -> Fallible<()> {
     let stdin = io::stdin();
     let mut input = stdin.lock();
     let mut line = String::new();
@@ -106,7 +110,7 @@ pub fn serve(source: String) -> Fallible<()> {
         if n > SOURCE_LIMIT {
             return Err("command exceeds 1 MiB".into());
         }
-        match session.run(&line) {
+        match run(&line) {
             Ok(value) => println!("{value}"),
             Err(error) => {
                 eprintln!("{error}");
@@ -115,4 +119,65 @@ pub fn serve(source: String) -> Fallible<()> {
         }
         io::stdout().flush()?;
     }
+}
+
+// One visitor per process. Only a successful redirect commits a mutation.
+pub fn classic(dir: &str) -> Fallible<()> {
+    use lisp_rattle::classic::{Catalog, EMPTY};
+    let load = |file: &str| crate::source(&format!("{dir}/{file}"));
+    let catalog = Catalog::load(&load("catalog.json")?)?;
+    let mut state = Value::from_json(EMPTY)?;
+    let mut image = Image::new();
+    catalog.bind_assets(&mut image);
+    for name in ["bookhead", "header", "browse", "feature", "news"] {
+        let file = if name == "bookhead" { "product" } else { name };
+        image.bind(
+            &format!("classic/{name}"),
+            Value::string(&load(&format!("{file}.html"))?),
+        );
+    }
+    image.eval_strict("classic.lisp", &load("store.lisp")?)?;
+    commands(|line| {
+        let input = Value::from_json(line)?;
+        let [method, path, fields] = input.as_list().ok_or("expected request")? else {
+            return Err("expected [method, path, fields]".into());
+        };
+        let mut parts = path
+            .as_str()
+            .ok_or("expected path")?
+            .trim_matches('/')
+            .split('/');
+        if parts.next() != Some("classic") {
+            return Err("expected /classic path".into());
+        }
+        let segments: Vec<_> = parts.collect();
+        let mut params = Vec::new();
+        for (k, v) in fields.as_object().ok_or("expected fields")? {
+            params.push((
+                k.clone(),
+                v.as_str().ok_or("expected text field")?.to_owned(),
+            ));
+        }
+        let reply = |status: u16, body: &str| -> Fallible<String> {
+            Ok(Value::list(vec![Value::int(i64::from(status)), Value::string(body)]).to_json()?)
+        };
+        match method.as_str() {
+            Some("GET") => match catalog.view(&segments, &params, &state) {
+                Ok(args) => {
+                    let page = image.call_restricted("classic/render", &args, &[])?;
+                    reply(200, page.as_str().ok_or("expected HTML")?)
+                }
+                Err((code, msg)) => reply(code, msg),
+            },
+            Some("POST") => match catalog.change(&segments, &params, &state) {
+                Ok((dest, next)) => {
+                    let response = reply(303, &dest)?;
+                    state = next;
+                    Ok(response)
+                }
+                Err((code, msg)) => reply(code, msg),
+            },
+            _ => Err("expected GET or POST".into()),
+        }
+    })
 }

@@ -17,11 +17,12 @@ impl Counter {
     }
 }
 
-const BOUNDS_US: [u64; 11] = [100, 250, 500, 1000, 2500, 5000, 10000, 50000, 100000, 500000, 2000000];
+const THRESHOLDS: usize = 11;
+const BOUNDS_US: [u64; THRESHOLDS] = [100, 250, 500, 1000, 2500, 5000, 10000, 50000, 100000, 500000, 2000000];
 
 #[derive(Default)]
 pub struct Histogram {
-    bins: [Counter; BOUNDS_US.len() + 1],
+    bins: [Counter; THRESHOLDS + 1],
     micros: AtomicU64,
 }
 

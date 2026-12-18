@@ -35,6 +35,8 @@ mod page_data;
 mod pages;
 #[path = "../../../../../../lisp-rattle/src/payments.rt"]
 mod payments;
+#[path = "../../../../../../lisp-rattle/src/classic.rt"]
+mod shopping;
 mod storefront;
 mod stripe;
 

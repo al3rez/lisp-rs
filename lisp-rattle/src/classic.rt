@@ -1,0 +1,341 @@
+//! Mock shopping with one versioned session per visitor. The host supplies
+//! trusted catalog data, owns session expiry and commits successful updates.
+use super::{
+    Image, Value,
+    merchant::slug_ok,
+    page_data::asset_url,
+    pages::{field, money},
+};
+use std::collections::BTreeMap;
+
+type Row = BTreeMap<String, Value>;
+type Reply<T> = Result<T, (u16, &'static str)>;
+const MISSING: (u16, &str) = (404, "Not found");
+const INVALID: (u16, &str) = (500, "Invalid shopping session");
+pub const EMPTY: &str = r#"{"rev":0,"cart":{},"orders":[],"wish":{},"bids":{},"ratings":{},"signed":false}"#;
+
+struct Product {
+    id: String,
+    price: i64,
+    tags: Vec<String>,
+    search: String,
+    base: Value,
+}
+
+fn normalize(text: &str) -> String {
+    text.to_lowercase().replace('é', "e")
+}
+
+impl Product {
+    fn tagged(&self, tag: &str) -> bool {
+        self.tags.iter().any(|t| t == tag)
+    }
+
+    fn listing(&self, session: &Row, from: Option<&str>) -> Value {
+        let get = |key: &str| session.get(key)?.as_object()?.get(&self.id);
+        let (bid, rating, saved) = (get("bids"), get("ratings"), get("wish"));
+        if from.is_none() && bid.is_none() && rating.is_none() && saved.is_none() {
+            return self.base.clone();
+        }
+        let mut row = self.base.as_object().unwrap().clone();
+        if let Some(dept) = from {
+            row.insert("from".into(), Value::string(dept));
+        }
+        if let Some(cents) = bid.and_then(Value::as_int) {
+            row.insert("bid".into(), Value::string(&money(cents)));
+        }
+        if let Some(v) = rating {
+            row.insert("rating".into(), v.clone());
+        }
+        if let Some(v) = saved {
+            row.insert("saved".into(), v.clone());
+        }
+        Value::object(row)
+    }
+}
+
+pub struct Catalog(Vec<Product>);
+
+impl Catalog {
+    pub fn load(source: &str) -> Result<Self, String> {
+        let items = Value::from_json(source)?;
+        let mut products = Vec::new();
+        let mut ids = std::collections::BTreeSet::new();
+        for item in items.as_list().ok_or("expected product list")? {
+            let mut row = item.as_object().ok_or("expected product object")?.clone();
+            let id = row.get("id").and_then(Value::as_str).ok_or("missing id")?.to_owned();
+            if !slug_ok(&id, 60) || !ids.insert(id.clone()) {
+                return Err("invalid or duplicate id".into());
+            }
+            let price = row.get("price").and_then(Value::as_int).filter(|p| *p >= 0).ok_or("invalid price")?;
+            let tags = row
+                .get("tags")
+                .and_then(Value::as_list)
+                .filter(|t| !t.is_empty())
+                .ok_or("missing tags")?
+                .iter()
+                .map(|t| t.as_str().map(String::from))
+                .collect::<Option<Vec<_>>>()
+                .ok_or("invalid tags")?;
+            let mut search = String::new();
+            for key in ["title", "maker", "format", "tags", "description"] {
+                search.push_str(&row.get(key).ok_or("missing product field")?.to_json()?);
+                search.push(' ');
+            }
+            let amount = Value::string(&money(price));
+            row.insert("amount".into(), amount.clone());
+            row.insert("bid".into(), amount);
+            row.insert("auction".into(), Value::boolean(tags.iter().any(|t| t == "Auctions")));
+            row.insert("saved".into(), Value::nil());
+            row.insert("rating".into(), Value::nil());
+            products.push(Product { id, price, tags, search: normalize(&search), base: Value::object(row) });
+        }
+        Ok(Self(products))
+    }
+
+    pub fn bind_assets(&self, image: &mut Image) {
+        let photos = self
+            .0
+            .iter()
+            .map(|p| {
+                let path = format!("/classic/{}.jpg", p.id);
+                (p.id.clone(), Value::string(asset_url(&path)))
+            })
+            .collect();
+        image.bind("classic/photos", Value::object(photos));
+        image.bind("classic/css-url", Value::string(asset_url("/classic/style.css")));
+        image.bind("classic/art-url", Value::string(asset_url("/classic/art.png")));
+    }
+
+    fn find(&self, id: &str) -> Reply<&Product> {
+        self.0.iter().find(|item| item.id == id).ok_or(MISSING)
+    }
+
+    fn basket(&self, session: &Row) -> Reply<Row> {
+        let cart = session.get("cart").and_then(Value::as_object).ok_or(INVALID)?;
+        let mut sum = 0i64;
+        let mut count = 0i64;
+        let mut rows = Vec::new();
+        for item in &self.0 {
+            if let Some(n) = cart.get(&item.id) {
+                let n = n.as_int().filter(|n| (1..=99).contains(n)).ok_or(INVALID)?;
+                let cost = item.price.checked_mul(n).ok_or(INVALID)?;
+                sum = sum.checked_add(cost).ok_or(INVALID)?;
+                count += n;
+                let data = item.base.as_object().unwrap();
+                let mut row = Row::new();
+                for key in ["id", "title", "format"] {
+                    row.insert(key.into(), data[key].clone());
+                }
+                row.insert("quantity".into(), Value::int(n));
+                row.insert("amount".into(), Value::string(&money(cost)));
+                rows.push(Value::object(row));
+            }
+        }
+        let mut basket = Row::new();
+        basket.insert("rows".into(), Value::list(rows));
+        basket.insert("total".into(), Value::string(&money(sum)));
+        basket.insert("count".into(), Value::int(count));
+        Ok(basket)
+    }
+
+    pub fn change(&self, path: &[&str], form: &[(String, String)], state: &Value) -> Reply<(String, Value)> {
+        let [action] = path else { return Err(MISSING) };
+        let mut session = state.as_object().ok_or(INVALID)?.clone();
+        let rev = session.get("rev").and_then(Value::as_int).ok_or(INVALID)?;
+        let cart = "/classic/cart";
+        let dest = match *action {
+            "enter" | "leave" => {
+                let signed = *action == "enter";
+                session.insert("signed".into(), Value::boolean(signed));
+                if signed { "/classic/account".into() } else { "/classic".into() }
+            }
+            "place" => {
+                if field(form, "revision").parse::<i64>().ok() != Some(rev) {
+                    return Err((409, "Your basket changed. Return to the cart and review it again."));
+                }
+                let mut order = self.basket(&session)?;
+                if order["count"].as_int() == Some(0) {
+                    return Ok((cart.into(), state.clone()));
+                }
+                let number = rev.checked_add(1001).ok_or(INVALID)?;
+                order.insert("number".into(), Value::int(number));
+                let mut orders = vec![Value::object(order)];
+                orders.extend(history(&session)?.iter().take(9).cloned());
+                session.insert("orders".into(), Value::list(orders));
+                session.insert("cart".into(), Value::object(Row::new()));
+                format!("/classic/order/{number}")
+            }
+            action => {
+                let id = field(form, "id");
+                let item = self.find(id)?;
+                let key = match action {
+                    "add" | "quantity" if !item.tagged("Auctions") => "cart",
+                    "save" | "remove" => "wish",
+                    "rate" => "ratings",
+                    "bid" if item.tagged("Auctions") => "bids",
+                    _ => return Err(MISSING),
+                };
+                let mut values = session.get(key).and_then(Value::as_object).ok_or(INVALID)?.clone();
+                let current = values.get(id).and_then(Value::as_int);
+                let dest = match key {
+                    "cart" => {
+                        let n = if action == "add" {
+                            current.unwrap_or(0).checked_add(1).ok_or(INVALID)?
+                        } else {
+                            field(form, "quantity").parse().unwrap_or(-1)
+                        };
+                        if !(0..=99).contains(&n) {
+                            return Err((400, "Choose a quantity between 0 and 99."));
+                        }
+                        if n == 0 {
+                            values.remove(id);
+                        } else {
+                            values.insert(id.into(), Value::int(n));
+                        }
+                        cart.into()
+                    }
+                    "wish" => {
+                        values.insert(id.into(), Value::boolean(action == "save"));
+                        "/classic/wish".into()
+                    }
+                    "bids" => {
+                        let n = current.unwrap_or(item.price).checked_add(100).ok_or(INVALID)?;
+                        values.insert(id.into(), Value::int(n));
+                        format!("/classic/item/{id}")
+                    }
+                    _ => {
+                        let n = field(form, "stars").parse::<i64>().unwrap_or(0);
+                        if !(1..=5).contains(&n) {
+                            return Err((400, "Choose 1 to 5 stars."));
+                        }
+                        values.insert(id.into(), Value::int(n));
+                        "/classic/community".into()
+                    }
+                };
+                session.insert(key.into(), Value::object(values));
+                dest
+            }
+        };
+        session.insert("rev".into(), Value::int(rev.checked_add(1).ok_or(INVALID)?));
+        Ok((dest, Value::object(session)))
+    }
+    pub fn view(&self, path: &[&str], query: &[(String, String)], state: &Value) -> Reply<[Value; 2]> {
+        let session = state.as_object().ok_or(INVALID)?;
+        let mut data = Row::new();
+        let mut put = |key: &str, value| {
+            data.insert(key.to_owned(), value);
+        };
+        put("signed", session.get("signed").ok_or(INVALID)?.clone());
+        put("revision", session.get("rev").ok_or(INVALID)?.clone());
+        let dept = field(query, "dept");
+        let view = match path {
+            [] => "home",
+            ["search"] | ["wish"] | ["community"] => {
+                let q = field(query, "q").trim();
+                if q.len() > 256 || dept.len() > 40 {
+                    return Err((400, "Search is too long."));
+                }
+                let words = normalize(q);
+                let mut rows = Vec::new();
+                for item in &self.0 {
+                    let get = |key: &str| session.get(key)?.as_object()?.get(&item.id);
+                    let matched = match path[0] {
+                        "wish" => get("wish").and_then(Value::as_bool) == Some(true),
+                        "community" => get("ratings").and_then(Value::as_int).is_some(),
+                        _ => {
+                            (dept.is_empty() || item.tagged(dept))
+                                && words.split_whitespace().all(|w| item.search.contains(w))
+                        }
+                    };
+                    if matched {
+                        let from = path[0] == "search" && !department(dept).is_empty() && item.tags[0] != dept;
+                        rows.push(item.listing(session, from.then_some(dept)));
+                    }
+                }
+                if path[0] == "search" {
+                    put("active", Value::string(department(dept)));
+                }
+                put("q", Value::string(q));
+                put("dept", Value::string(dept));
+                put("count", Value::int(rows.len() as i64));
+                put("rows", Value::list(rows));
+                path[0]
+            }
+            ["item", id] => {
+                let item = self.find(id)?;
+                let active = match department(dept) {
+                    tag if !tag.is_empty() && item.tagged(dept) => tag,
+                    _ => &item.tags[0],
+                };
+                put("active", Value::string(active));
+                put("item", item.listing(session, None));
+                let related = self
+                    .0
+                    .iter()
+                    .filter(|other| other.id != item.id && other.tags[0] == item.tags[0])
+                    .take(4)
+                    .map(|other| other.listing(session, None))
+                    .collect();
+                put("related", Value::list(related));
+                "item"
+            }
+            ["cart" | "checkout"] => {
+                put("basket", Value::object(self.basket(session)?));
+                path[0]
+            }
+            ["account"] => {
+                let mut orders = Vec::new();
+                for order in history(session)? {
+                    let order = order.as_object().ok_or(INVALID)?;
+                    let mut summary = Row::new();
+                    for key in ["number", "total"] {
+                        summary.insert(key.into(), order.get(key).ok_or(INVALID)?.clone());
+                    }
+                    orders.push(Value::object(summary));
+                }
+                put("orders", Value::list(orders));
+                "account"
+            }
+            ["order", number] => {
+                let n = number.parse::<i64>().map_err(|_| MISSING)?;
+                let order = history(session)?
+                    .iter()
+                    .find(|o| o.as_object().and_then(|row| row.get("number")).and_then(Value::as_int) == Some(n))
+                    .ok_or(MISSING)?;
+                put("basket", order.clone());
+                "order"
+            }
+            ["cards"] => {
+                let card = match field(query, "card") {
+                    "birthday" => "Happy Birthday!",
+                    "thanks" => "Thank you!",
+                    _ => "Wish you were here!",
+                };
+                put("card", Value::string(card));
+                "cards"
+            }
+            ["help"] => "help",
+            _ => return Err(MISSING),
+        };
+        Ok([Value::string(view), Value::object(data)])
+    }
+}
+
+fn history(session: &Row) -> Reply<&[Value]> {
+    session.get("orders").and_then(Value::as_list).ok_or(INVALID)
+}
+
+// Some browse filters belong to a wider department in the two-row masthead.
+fn department(tag: &str) -> &str {
+    match tag {
+        "Games" | "Plush" => "Toys",
+        "Nonfiction" | "Rare" => "Books",
+        "Rock" | "Used" => "Music",
+        "DVD" | "VHS" | "Documentary" => "Video",
+        "Dollar" | "Comics" => "Auctions",
+        "Books" | "Music" | "Video" | "Electronics" | "Software" | "Toys" | "Auctions" | "Art" | "zShops" | "Tools"
+        | "Garden" => tag,
+        _ => "",
+    }
+}

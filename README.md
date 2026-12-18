@@ -6,7 +6,7 @@ the storefront with this build. The private Bazaar runs the native Rattle
 worker for page rendering, Classic shopping, merchant catalog selection,
 design previews and checkout quotes. The Cargo host verifies proposed writes
 and prices and owns HTTP, authentication, storage and payment processing.
-See the [native store verification](VERIFICATION.md#native-merchant-execution)
+See the [native store verification](VERIFICATION.md#native-search-and-live-reload)
 for the tested configuration and limits.
 
 The storefront is an executable example of [Graham's Viaweb idea](https://paulgraham.com/avg.html).

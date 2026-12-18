@@ -97,6 +97,16 @@ A restored design replaces the cache entry on next use. Catalog data,
 visitor state and cart lines come from the current request, so a replacement
 worker can serve the same release without migrating process memory.
 
+The Classic keyword search queue holds at most 128 waiting reads. Its
+dispatcher drains up to eight already waiting searches per owner call.
+There is no timer. The owner checks expiry against SQLite and chooses
+one release for the whole group. A search can observe a write that runs
+before this owner call. Updates never enter the search queue. The worker
+echoes each slot inside a sequenced reply. The host checks all positions
+before returning any results and divides groups that exceed the wire
+budget. A lone oversized result gets a 500. The template calls the tab
+function at runtime so a live redefinition applies on the next request.
+
 ## Application release boundary
 
 Milestone 2 uses Hyper for HTTP/1, Tokio for bounded concurrent I/O, serde_json

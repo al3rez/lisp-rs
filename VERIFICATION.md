@@ -445,3 +445,87 @@ and matching response hashes follow.
 
 These are warm synthetic workloads except for the search case. They do not
 measure production traffic or establish a checkout throughput guarantee.
+
+## Native search and live reload
+
+The private mock store switched to `c4696fc` on 2026-12-19. It uses
+`classic/2`, `merchant/1` and `search/1`. The host and worker must be
+upgraded together. Storefront version 6 and database schema 3 stayed in
+place. The macOS host still runs Rust for HTTP, authentication, persistence
+and payment processing.
+
+| Artifact | SHA-256 |
+| --- | --- |
+| Native Rattle CLI and verdict executable | `ef05bd4305c5e4cc16187e8723ecac07ec054d293539368d2735bf127c872421` |
+| macOS arm64 host | `871175baf7194c863d0a6c0b2b9d7ab0f91d1d7e7f09319302b0ce941afad1ef` |
+| Linux x86-64 host | `10e4f1ca9c553c267075b4694bb335b137d49fcb07cd9eac01b6397dcd2bfa1d` |
+
+The native proof gate, 15 engine tests, five CLI tests and session fixtures
+passed. The host passed 42 minimal tests and 97 debug tests on macOS and
+97 release tests on each OS. The eight commerce tests also passed against
+the native worker. The release checks covered dependency audit, TLS, disk
+exhaustion and a separate Linux allocation failure. The generic app handled
+16,000 requests and 800 live publications in its load test.
+
+The initial optimization in `ebf014a` expanded tab links too early. The
+existing live redefinition test failed on both systems. The final build
+calls the tab function at runtime. Publication and rollback now check
+both home and keyword search. [Fault tests](lisp-rattle/renderer_test.py)
+verified that equally recent sessions kept their private ratings and wish
+lists separate. Missing or misnumbered results retired the worker.
+[Independent source review](SECURITY-REVIEW.md#native-search-review)
+and the session fixtures cover per-visitor failure handling.
+
+On each OS a disposable short run completed 11 synthetic merchant orders,
+11 worker kills and five host restarts. Chrome covered eight viewport
+widths, two mock purchases and a failed preview followed by a successful
+retry with the five draft fields preserved. A separate 48-hour synthetic
+run started at 05:44 Bangkok time. Only its first checkpoint is confirmed.
+
+The upgrade rehearsal opened copies with both host and worker pairs. The
+live worker executable matched the verified CLI digest inside the isolated
+container. All 31 sampled HTTPS responses matched their pre-switch hashes.
+The 34 Classic product images matched the local JPEGs, all 11 department
+tabs showed their active state and all six merchant products loaded. Four
+rounds of eight synchronized Tailscale searches returned each caller's own
+marker. Counters advanced by 32 searches in eight groups without a worker
+restart. All 17 application tables matched the pre-switch snapshot.
+The live probes were read-only.
+
+### Search measurements
+
+Run the [benchmark](scripts/bench-shop.py) with the two host and launcher
+pairs on the same machine. It alternates three samples, verifies body hashes
+and launcher identity, and rejects worker restarts. The first cycle warms
+the connections and counts toward worker calls only.
+
+```sh
+python3 scripts/bench-shop.py "$host" --renderer "$launcher" \
+  --previous "$old_host" "$old_launcher" --workload 'uncached search'
+for clients in 1 8 16; do
+  python3 scripts/bench-shop.py "$host" --renderer "$launcher" \
+    --previous "$old_host" "$old_launcher" --workload 'uncached search' \
+    --clients "$clients" --latency
+done
+```
+
+Eight loopback clients reached 4,396 requests/s on `cb2d9a2` and 8,080 on
+`c4696fc`. A second comparison gave 4,366 and 7,882 respectively. The
+candidate rendered all 5,184 pages per trial in 1,297 calls. It did not
+cache query results. The embedded renderer on this Mac still handled
+30,321 uncached searches/s in the separate same-host comparison.
+
+With individual latency measurement enabled, median rates and the median
+of three per-run p99 measurements were as follows.
+
+| Clients | Previous req/s | Candidate req/s | Previous p99 µs | Candidate p99 µs |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 2,969 | 3,120 | 471 | 458 |
+| 8 | 4,425 | 7,896 | 2,162 | 1,395 |
+| 16 | 4,406 | 9,153 | 4,414 | 2,468 |
+
+At 16 clients the candidate ranged from 4,926 to 10,225 requests/s.
+The slowest sample had a 6,172 µs p99. These numbers include architecture
+translation, process scheduling and socket traffic on the development Mac.
+They provide no guarantee of sustained throughput, checkout latency or
+public production readiness.

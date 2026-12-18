@@ -66,6 +66,25 @@ one-cent difference with unchanged totals left inventory and orders intact.
 The worker and host share pricing source. This comparison cannot detect an
 incorrect rule implemented identically in both executions.
 
+## Native search review
+
+A separate local AI reviewer inspected the changes in `ebf014a` and
+rechecked the fixes in `181fa2d` and `c4696fc`. The review covered visitor
+isolation, failure handling, reload and protocol compatibility. The author
+ran the [release and deployment checks](VERIFICATION.md#native-search-and-live-reload).
+
+| Finding | Resolution |
+| --- | --- |
+| One bad template call could fail other searches | Return a generic 500 for that visitor. An invalid render between two successful queries leaves both neighbors intact. |
+| A large session or escaped page could exceed the socket limit | Split large groups and isolate a singleton that cannot fit. The CLI fixtures exercise both an escaped page and an aggregate overflow. The HTTP test checks an oversized stored session. |
+| The interface description was missing grouped reads | Document the required `search/1` capability, ordered slots, failure behavior and counters. |
+
+The host rejects missing and misnumbered results before delivering any page
+from a group. Slot and sequence checks depend on the trusted renderer
+associating each HTML body with the right input. All visitors share one
+worker, so a worker crash can still interrupt multiple simultaneous reads.
+No external audit or public deployment approval is implied.
+
 ## What the reviewer receives
 
 Use a clean checkout of the candidate commit or a local `git archive` of

@@ -241,7 +241,7 @@ pub struct Home<'a> {
     pub summary: &'a super::db::Summary,
     pub orders: &'a [Json],
     pub release: i64,
-    pub payments: bool,
+    pub payments: &'static str,
 }
 
 pub fn dashboard(nav: &Nav, flash: Option<&str>, h: &Home) -> String {
@@ -252,11 +252,7 @@ pub fn dashboard(nav: &Nav, flash: Option<&str>, h: &Home) -> String {
     } else {
         ""
     };
-    let payments = if h.payments {
-        "Stripe test mode"
-    } else {
-        "Not configured, so checkout is off"
-    };
+    let payments = h.payments;
     admin(
         nav,
         "Home",

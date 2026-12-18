@@ -6,6 +6,7 @@
 //! Payment state only changes from data read back from Stripe or from a
 //! webhook whose signature verifies.
 mod db;
+mod mockpay;
 mod pages;
 mod stripe;
 
@@ -482,6 +483,7 @@ struct Config {
 struct Ctx {
     owner: Owner,
     stripe: Option<stripe::Stripe>,
+    mock: Option<Arc<mockpay::Mock>>,
     config: Config,
     hashing: Semaphore,
 }
@@ -495,6 +497,8 @@ struct Req {
     cookies: HashMap<String, String>,
     origin: Option<String>,
     signature: Option<String>,
+    authorization: Option<String>,
+    idempotency: Option<String>,
 }
 
 impl Req {
@@ -527,6 +531,12 @@ impl Resp {
         Self {
             mime: "text/plain; charset=utf-8",
             ..Self::html(status, body.into())
+        }
+    }
+    fn json(status: u16, value: Json) -> Self {
+        Self {
+            mime: "application/json",
+            ..Self::html(status, value.to_string())
         }
     }
     fn css(body: String) -> Self {
@@ -609,6 +619,13 @@ impl Ctx {
             .filter(|v| v.len() == 64 && v.bytes().all(|b| b.is_ascii_hexdigit()))
             .cloned()
     }
+    fn payments(&self) -> &'static str {
+        match (&self.mock, &self.stripe) {
+            (Some(_), _) => "Mock payments, no real money moves",
+            (None, Some(_)) => "Stripe test mode",
+            (None, None) => "Not configured, so checkout is off",
+        }
+    }
     fn origin(&self) -> &str {
         let p = &self.config.public;
         let after = p.find("://").map_or(0, |i| i + 3);
@@ -659,6 +676,8 @@ async fn read(req: Request<Incoming>) -> std::result::Result<Req, Resp> {
     }
     let origin = header("origin");
     let signature = header("stripe-signature");
+    let authorization = header("authorization");
+    let idempotency = header("idempotency-key");
     let form_type =
         header("content-type").is_some_and(|t| t.starts_with("application/x-www-form-urlencoded"));
     let limit = if path == "/webhooks/stripe" {
@@ -685,6 +704,8 @@ async fn read(req: Request<Incoming>) -> std::result::Result<Req, Resp> {
         cookies,
         origin,
         signature,
+        authorization,
+        idempotency,
     })
 }
 
@@ -698,6 +719,14 @@ async fn handle(req: Request<Incoming>, ctx: Arc<Ctx>) -> Response<Full<Bytes>> 
 
 async fn route(r: Req, ctx: &Arc<Ctx>) -> Resp {
     let post = r.method == "POST";
+    // The mock Stripe API is authenticated by its secret key, like Stripe's.
+    if let (Some(mock), Some(rest)) = (&ctx.mock, r.path.strip_prefix("/mock-stripe/")) {
+        let rest: Vec<String> = rest.split('/').map(String::from).collect();
+        let rest: Vec<&str> = rest.iter().map(String::as_str).collect();
+        if rest.first() == Some(&"v1") {
+            return mock.api(&r, &rest);
+        }
+    }
     if post && r.path != "/webhooks/stripe" && r.origin.as_deref() != Some(ctx.origin()) {
         return Resp::text(403, "cross-origin form submission rejected");
     }
@@ -723,6 +752,10 @@ async fn route(r: Req, ctx: &Arc<Ctx>) -> Resp {
         (true, ["login"]) => login(r, ctx).await,
         (true, ["logout"]) => logout(r, ctx).await,
         (true, ["webhooks", "stripe"]) => webhook(r, ctx).await,
+        (_, ["mock-stripe", "pay", id]) => match &ctx.mock {
+            Some(mock) => mock.page(&r, id),
+            None => Resp::not_found(),
+        },
         (_, ["admin", rest @ ..]) => {
             let rest = rest.iter().map(|s| s.to_string()).collect();
             admin(r, rest, ctx).await
@@ -1015,7 +1048,7 @@ async fn admin(r: Req, rest: Vec<String>, ctx: &Arc<Ctx>) -> Resp {
         let order = id.parse().unwrap_or(0);
         return refund(r, token, order, ctx).await;
     }
-    let payments = ctx.stripe.is_some();
+    let payments = ctx.payments();
     ctx.with("admin", move |c| {
         let Some((session, store)) = c.admin(&token)? else {
             return Ok(Resp::redirect("/login"));
@@ -1468,9 +1501,13 @@ async fn checkout(slug: String, cookie: Option<String>, ctx: &Arc<Ctx>) -> Resp 
             if session["id"]
                 .as_str()
                 .is_some_and(|id| stripe::valid_id(id, "cs_"))
-                && session["url"]
-                    .as_str()
-                    .is_some_and(|u| u.starts_with("https://checkout.stripe.com/")) =>
+                && session["url"].as_str().is_some_and(|u| {
+                    u.starts_with("https://checkout.stripe.com/")
+                        || ctx
+                            .mock
+                            .as_ref()
+                            .is_some_and(|m| u.starts_with(&m.pay_prefix()))
+                }) =>
         {
             let id = session["id"].as_str().unwrap_or("").to_owned();
             let url = session["url"].as_str().unwrap_or("").to_owned();
@@ -1760,14 +1797,26 @@ pub fn serve(
     if !(api == "https://api.stripe.com" || api.starts_with("http://127.0.0.1:")) {
         return Err("stripe_api may only point at Stripe or a local test double".into());
     }
-    let stripe = key
-        .map(|k| stripe::Stripe::new(api, k, webhook))
-        .transpose()
-        .map_err(|e| e.to_string())?;
+    let mock = if settings["payments"] == "mock" {
+        Some(mockpay::Mock::open(&dir, port, &public).map_err(|e| e.to_string())?)
+    } else {
+        None
+    };
+    let stripe = match &mock {
+        Some(m) => Some(stripe::Stripe::new(
+            &mockpay::Mock::api_base(port),
+            m.key(),
+            Some(m.webhook_secret()),
+        )),
+        None => key.map(|k| stripe::Stripe::new(api, k, webhook)),
+    }
+    .transpose()
+    .map_err(|e| e.to_string())?;
     let owner = Owner::start(seed.into(), dir.clone()).map_err(|e| e.to_string())?;
     let ctx = Arc::new(Ctx {
         owner,
         stripe,
+        mock,
         config: Config {
             secure: public.starts_with("https://"),
             public,
@@ -1799,8 +1848,8 @@ async fn listen(ctx: Arc<Ctx>, dir: &Path, port: u16) -> io::Result<()> {
     fs::set_permissions(&socket, fs::Permissions::from_mode(0o600))?;
     println!("http://{}", web.local_addr()?);
     eprintln!(
-        "event=start payments={} webhooks={}",
-        ctx.stripe.is_some(),
+        "event=start payments={:?} webhooks={}",
+        ctx.payments(),
         ctx.stripe.as_ref().is_some_and(|s| s.has_webhook())
     );
     tokio::spawn(reconcile(ctx.clone()));

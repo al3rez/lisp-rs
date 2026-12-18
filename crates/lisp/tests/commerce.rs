@@ -939,3 +939,153 @@ fn checkout_is_off_without_a_key_and_bad_secrets_are_refused() {
     assert!(String::from_utf8_lossy(&out.stderr).contains("chmod 600"));
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn mock_payments_run_the_whole_flow_without_stripe() {
+    let fake = stripe_double();
+    let (dir, port) = setup("mock", &fake);
+    for f in ["stripe.key", "stripe-webhook.secret"] {
+        fs::remove_file(dir.join(f)).unwrap();
+    }
+    let settings: Value =
+        serde_json::from_str(&fs::read_to_string(dir.join("bazaar.json")).unwrap()).unwrap();
+    let mut settings = settings;
+    settings["payments"] = "mock".into();
+    settings.as_object_mut().unwrap().remove("stripe_api");
+    fs::write(dir.join("bazaar.json"), settings.to_string()).unwrap();
+    let app = start(&dir, THEME, port);
+    let base = app.base.clone();
+
+    let mut m = Browser::new(&base);
+    m.post(
+        "/signup",
+        &[
+            ("name", "Mock Shop"),
+            ("slug", "mock"),
+            ("email", "mock@example.com"),
+            ("password", "mock password 123"),
+        ],
+    );
+    assert!(m.get("/admin").body.contains("Mock payments"));
+    let csrf = m.get("/admin").csrf();
+    m.post(
+        "/admin/products/new",
+        &[
+            ("csrf", &csrf),
+            ("title", "Print"),
+            ("art", "bloom"),
+            ("status", "active"),
+            ("vid", ""),
+            ("vname", ""),
+            ("vprice", "40"),
+            ("vstock", "1"),
+        ],
+    );
+    let mut shopper = Browser::new(&base);
+    let page = shopper.get("/s/mock/p/print");
+    let at = page.body.find("name=variant value=").unwrap() + 19;
+    let variant: String = page.body[at..]
+        .chars()
+        .take_while(char::is_ascii_digit)
+        .collect();
+    shopper.post(
+        "/s/mock/cart/add",
+        &[("variant", &variant), ("quantity", "1")],
+    );
+    let go = shopper.post("/s/mock/checkout", &[]);
+    let pay = go.location().to_owned();
+    assert!(
+        pay.starts_with(&format!("{base}/mock-stripe/pay/cs_test_mock_")),
+        "{pay}"
+    );
+    let pay_path = &pay[base.len()..];
+
+    // Hosted test checkout: clear labelling, validation, decline, success.
+    let form = shopper.get(pay_path);
+    assert!(
+        form.body.contains("Test checkout.") && form.body.contains("Pay $45.00"),
+        "{}",
+        form.body
+    );
+    let address = [
+        ("email", "ada@example.com"),
+        ("name", "Ada"),
+        ("line1", "1 Main St"),
+        ("city", "Springfield"),
+        ("postal", "12345"),
+        ("country", "US"),
+    ];
+    let mut declined = address.to_vec();
+    declined.push(("card", "4000 0000 0000 0002"));
+    let page = shopper.post(pay_path, &declined);
+    assert_eq!(page.status, 422);
+    assert!(page.body.contains("declined"));
+    let mut wrong = address.to_vec();
+    wrong.push(("card", "5555 5555 5555 4444"));
+    assert!(
+        shopper
+            .post(pay_path, &wrong)
+            .body
+            .contains("4242 4242 4242 4242")
+    );
+    let mut good = address.to_vec();
+    good.push(("card", "4242 4242 4242 4242"));
+    let done = shopper.post(pay_path, &good);
+    assert_eq!(done.status, 303);
+    let order_path = done.location()[base.len()..].to_owned();
+    assert!(order_path.starts_with("/s/mock/order/"));
+    assert!(shopper.get(&order_path).body.contains("Payment received"));
+    assert_eq!(shopper.post(pay_path, &good).status, 410);
+
+    // The signed webhook also arrives and is recorded once.
+    let db = rusqlite::Connection::open(dir.join("bazaar.sqlite3")).unwrap();
+    wait_for(|| {
+        db.query_row("SELECT COUNT(*) FROM events", [], |r| r.get::<_, i64>(0))
+            .unwrap()
+            >= 1
+    });
+
+    // Refund through the mock API; a second refund attempt is refused upstream.
+    let orders = m.get("/admin/orders");
+    let at = orders.body.find("href=/admin/orders/").unwrap() + 19;
+    let id: String = orders.body[at..]
+        .chars()
+        .take_while(char::is_ascii_digit)
+        .collect();
+    assert!(
+        m.get(&format!("/admin/orders/{id}"))
+            .body
+            .contains("ada@example.com")
+    );
+    let refunded = m.post(&format!("/admin/orders/{id}/refund"), &[("csrf", &csrf)]);
+    assert!(refunded.location().ends_with("m=refunded"));
+    wait_for(|| {
+        db.query_row("SELECT COUNT(*) FROM events", [], |r| r.get::<_, i64>(0))
+            .unwrap()
+            >= 2
+    });
+    assert!(m.get("/admin/orders").body.contains("Refunded"));
+
+    // The mock API needs its key, like Stripe's.
+    let mut anon = Browser::new(&base);
+    assert_eq!(
+        anon.send(
+            "POST",
+            "/mock-stripe/v1/refunds",
+            "payment_intent=pi_x",
+            None
+        )
+        .status,
+        401
+    );
+    assert_eq!(
+        anon.get(&format!(
+            "/mock-stripe/v1/checkout/sessions/{}",
+            &pay_path[17..]
+        ))
+        .status,
+        401
+    );
+    drop(app);
+    let _ = fs::remove_dir_all(&dir);
+}

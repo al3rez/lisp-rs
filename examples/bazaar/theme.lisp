@@ -60,7 +60,7 @@
           (if (< 0 count) (str " <span class=badge>" count "</span>") "") "</a></header>"
           "<main>" body "</main>"
           "<footer class=foot><span>" (esc store "name") "</span>"
-          "<span>Payments by Stripe · test mode</span></footer></body></html>")))
+          "<span>Test store · no real payments</span></footer></body></html>")))
 
 (defn price-label (p)
   (if (< 1 (count (map/get p "variants")))

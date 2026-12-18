@@ -260,3 +260,20 @@ columns and payment records, checks a new snapshot and restarts the candidate.
 The previous host only opens its original schema. Keep the original binary
 and a complete backup before upgrading. Restoring that backup discards later
 writes. Never point an older binary at an upgraded database.
+
+### Running an endurance test
+
+```sh
+python3 scripts/bazaar-endurance.py >target/bazaar-embedded.jsonl
+python3 scripts/bazaar-endurance.py --renderer "$verified_binary" >target/bazaar-process.jsonl
+```
+
+Each run takes 48 hours by default. The script copies the binaries into a
+private temporary directory and starts a separate mock store on loopback.
+It checks a persistent Classic cart, merchant product and receipt pages,
+checkout duplication, payment replay, publication and crash recovery.
+The process test kills its own renderer before each publication. A passing
+run must finish with a verified snapshot, a matching payment ledger and a
+final `pass` record. Checkpoints alone indicate progress.
+
+For a quick test append `--seconds 5 --interval 0.25 --publish-every 4 --restart-every 7`.

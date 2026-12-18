@@ -3,7 +3,9 @@
 use super::{
     Value,
     merchant::Program,
-    page_data::{Json, boolean, flag, integer, list, number, object, optional, put, string, take_products, text},
+    page_data::{
+        Json, boolean, child, flag, integer, list, number, object, optional, put, string, take_products, text,
+    },
     pages::field,
 };
 use std::collections::BTreeSet;
@@ -37,7 +39,11 @@ impl Saved {
         } else {
             self.0.remove(&id);
         }
-        Some(self.0.iter().map(i64::to_string).collect::<Vec<_>>().join("."))
+        Some(self.encoded())
+    }
+
+    pub fn encoded(&self) -> String {
+        self.0.iter().map(i64::to_string).collect::<Vec<_>>().join(".")
     }
 }
 
@@ -232,5 +238,22 @@ pub fn catalog(mut program: Option<&mut Program>, store: &Json, data: &mut Json)
     }
     put(data, "products", list(visible.split_off(featured)));
     put(data, "featured", list(visible));
+    Ok(())
+}
+
+// Compute the same customer-facing store fields for the standalone CLI,
+// native renderer and embedded host. Editor controls are added separately.
+pub fn decorate(view: &str, program: Option<&mut Program>, store: &mut Json, data: &mut Json) -> Result<(), String> {
+    if view == "home" {
+        catalog(program, store, data)?;
+        for name in ["query", "saved"] {
+            if let Some(value) = child(data, name) {
+                put(store, name, value.clone());
+            }
+        }
+    } else if let Some(live) = program {
+        put(data, "banner_html", banner(live, store)?);
+    }
+    put(store, "banner_html", child(data, "banner_html").cloned().unwrap_or_else(|| optional(None)));
     Ok(())
 }

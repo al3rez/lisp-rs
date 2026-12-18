@@ -112,8 +112,16 @@ fn build(source: &str, version: i64) -> Result<Release> {
     let stylesheet = external.as_ref().map(|_| draft.css.clone());
     let program = draft.finish(&theme.url, &design_css.url)?;
     let renderer = if let Some((path, bindings)) = external {
-        let expected =
-            json!([version, stylesheet, program.design, program.themes, program.accents, program.arts, "classic/2"]);
+        let expected = json!([
+            version,
+            stylesheet,
+            program.design,
+            program.themes,
+            program.accents,
+            program.arts,
+            "classic/2",
+            "merchant/1"
+        ]);
         Some(renderer::Renderer::configure(
             path.into(),
             &bindings,
@@ -191,28 +199,23 @@ impl Core {
         store["cart_count"] = count.into();
         store["release"] = self.release.version.into();
         if self.release.program.design && matches!(view, "home" | "product" | "cart") {
-            let program = self.programs.get(&self.db, id)?;
-            if view == "home" {
-                merchant::catalog(program, &store, &mut data)?;
-                store["query"] = data["query"].clone();
-                store["saved"] = data["saved"].clone();
-            } else if let Some(live) = program {
-                data["banner_html"] = merchant::banner(live, &store)?;
+            let design = self.programs.get(&self.db, id)?;
+            if let Some(worker) = self.release.renderer.as_mut() {
+                let payload =
+                    serde_json::to_string(&("merchant/render", (design.map(|d| &d.source), &store, view, data)))?;
+                return Ok(Resp::html(status, worker.render(&payload, true)?));
             }
-            store["banner_html"] = data["banner_html"].clone();
+            merchant::decorate(view, design.map(|d| &mut d.program), &mut store, &mut data)?;
         }
         Ok(Resp::html(status, self.render_page(view, &store, &data)?))
     }
 
     fn render_page(&mut self, view: &str, store: &Json, data: &Json) -> Result<String> {
-        self.render_lisp("user/render", &[Value::string(view), to_value(store)?, to_value(data)?])
-    }
-
-    fn render_lisp(&mut self, name: &str, args: &[Value]) -> Result<String> {
-        match self.release.renderer.as_mut() {
-            Some(renderer) => renderer.render(name, args),
-            None => Ok(self.release.program.render(name, args)?),
+        if let Some(renderer) = self.release.renderer.as_mut() {
+            let payload = serde_json::to_string(&("user/render", (view, store, data)))?;
+            return renderer.render(&payload, false);
         }
+        Ok(self.release.program.render("user/render", &[Value::string(view), to_value(store)?, to_value(data)?])?)
     }
 
     fn admin(&self, token: &Option<String>) -> Result<Option<(db::Session, Json)>> {

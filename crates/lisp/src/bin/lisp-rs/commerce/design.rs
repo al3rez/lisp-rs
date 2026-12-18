@@ -239,6 +239,13 @@ pub fn page(c: &mut Core, nav: &Nav, r: &Req) -> Result<Resp> {
         let mut program = draft.check(c)?;
         catalog(Some(&mut program), &draft.store, &mut data)?;
         let offer = program.offer(editor.sample, editor.units)?;
+        if let Some(worker) = c.release.renderer.as_mut() {
+            let request = serde_json::to_string(&(
+                "merchant/preview",
+                (&draft.source, &draft.store, &raw, editor.sample, editor.units),
+            ))?;
+            worker.verify(&request, &json!([data, offer.percent, offer.free_shipping]))?;
+        }
         // Exercise the customer view too, without any editing controls.
         c.render_page("home", &draft.store, &data)?;
         let shipping = if offer.free_shipping { 0 } else { db::shipping_for(&draft.store, editor.sample) };

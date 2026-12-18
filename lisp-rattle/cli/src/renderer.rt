@@ -1,8 +1,12 @@
 //! One immutable release per worker. The host switches workers only after
 //! compilation, the release check and metadata comparison all succeed.
 use crate::{Fallible, Image, Value, session};
+use lisp_rattle::catalog;
 use lisp_rattle::classic::Catalog;
+use lisp_rattle::merchant::Program;
+use lisp_rattle::payments::{self, Line};
 use lisp_rattle::theme::{Draft, Theme};
+use std::collections::BTreeMap;
 
 fn load(input: &Value) -> Fallible<((Theme, Catalog), String)> {
     let [version, source, classic, bindings, css, design, items] =
@@ -41,6 +45,7 @@ fn load(input: &Value) -> Fallible<((Theme, Catalog), String)> {
         names(&theme.accents),
         names(&theme.arts),
         Value::string("classic/2"),
+        Value::string("merchant/1"),
     ])
     .to_json()?;
     Ok(((theme, catalog), ready))
@@ -60,7 +65,9 @@ fn classic(theme: &mut Theme, catalog: &Catalog, change: bool, args: &[Value]) -
     let error = if change {
         match catalog.change(&path, &params, state) {
             Ok((dest, next)) => {
-                return Ok(Value::list(vec![Value::int(303), Value::string(&dest), next]).to_json()?);
+                return Ok(
+                    Value::list(vec![Value::int(303), Value::string(&dest), next]).to_json()?,
+                );
             }
             Err(error) => error,
         }
@@ -76,7 +83,105 @@ fn classic(theme: &mut Theme, catalog: &Catalog, change: bool, args: &[Value]) -
     Ok(Value::list(vec![Value::int(i64::from(error.0)), Value::string(error.1)]).to_json()?)
 }
 
+// Store IDs alone cannot identify a design after publish or restore.
+// Every command carries the complete source so a retry starts from scratch.
+#[derive(Default)]
+struct Merchants(BTreeMap<i64, (String, Program)>);
+
+impl Merchants {
+    fn get(&mut self, store: &Value, source: &Value) -> Fallible<Option<&mut Program>> {
+        let id = store
+            .as_object()
+            .and_then(|s| s.get("id"))
+            .and_then(Value::as_int)
+            .ok_or("missing store id")?;
+        if source.is_nil() {
+            self.0.remove(&id);
+            return Ok(None);
+        }
+        let code = source.as_str().ok_or("expected merchant code")?;
+        if !self.0.get(&id).is_some_and(|(old, _)| old == code) {
+            let program = Program::compile(code)?;
+            if self.0.len() >= 16 {
+                self.0.clear();
+            }
+            self.0.insert(id, (code.to_string(), program));
+        }
+        Ok(self.0.get_mut(&id).map(|(_, p)| p))
+    }
+
+    fn run(&mut self, theme: &mut Theme, name: &str, args: &[Value]) -> Fallible<String> {
+        match (name, args) {
+            ("merchant/render", [source, store, view, input]) if theme.design => {
+                let program = self.get(store, source)?;
+                let mut data = match view.as_str() {
+                    Some("home") => {
+                        let [items, query, saved] =
+                            input.as_list().ok_or("expected catalog inputs")?
+                        else {
+                            return Err("invalid catalog inputs".into());
+                        };
+                        let saved = saved.as_str().ok_or("expected saved ids")?;
+                        crate::browse(store, items, &session::pairs(query)?, Some(saved))?
+                    }
+                    Some("product" | "cart") if input.as_object().is_some() => input.clone(),
+                    _ => return Err("invalid merchant view".into()),
+                };
+                let mut store = store.clone();
+                catalog::decorate(
+                    view.as_str().ok_or("missing view")?,
+                    program,
+                    &mut store,
+                    &mut data,
+                )?;
+                let page = theme.render("user/render", &[view.clone(), store, data])?;
+                Ok(Value::string(&page).to_json()?)
+            }
+            ("merchant/preview", [source, store, raw, sample, units]) if theme.design => {
+                // Never install a draft in the published design cache.
+                let mut draft = Program::compile(source.as_str().ok_or("expected draft")?)?;
+                let mut data = raw.clone();
+                catalog::catalog(Some(&mut draft), store, &mut data)?;
+                let offer = draft.offer(
+                    sample.as_int().ok_or("missing sample")?,
+                    units.as_int().ok_or("missing units")?,
+                )?;
+                Ok(Value::list(vec![
+                    data,
+                    Value::int(offer.percent),
+                    Value::boolean(offer.free_shipping),
+                ])
+                .to_json()?)
+            }
+            ("merchant/quote", [source, store, rows]) => {
+                let program = self.get(store, source)?;
+                let mut lines = Vec::new();
+                for row in rows.as_list().ok_or("expected cart")? {
+                    let [price, quantity] = row.as_list().ok_or("expected line")? else {
+                        return Err("expected price and quantity".into());
+                    };
+                    lines.push(Line {
+                        price: price.as_int().ok_or("missing price")?,
+                        quantity: quantity.as_int().ok_or("missing quantity")?,
+                        ..Default::default()
+                    });
+                }
+                let quote = payments::price(program, store, &mut lines)?;
+                Ok(Value::list(vec![
+                    Value::int(quote.subtotal),
+                    Value::int(quote.savings),
+                    Value::int(quote.shipping),
+                    Value::list(lines.iter().map(|l| Value::int(l.price)).collect()),
+                ])
+                .to_json()?)
+            }
+            _ => Err("unknown merchant request".into()),
+        }
+    }
+}
+
 pub fn serve() -> Fallible<()> {
+    let mut merchants = Merchants::default();
     let mut live: Option<(Theme, Catalog)> = None;
     session::lines(4 * 1024 * 1024, |line| {
         let request = Value::from_json(line)?;
@@ -98,6 +203,9 @@ pub fn serve() -> Fallible<()> {
             ("probe", 0) => "\"ready\"".to_owned(),
             ("classic/view", 3) | ("classic/change", 3) => {
                 classic(theme, catalog, name == "classic/change", args)?
+            }
+            ("merchant/render" | "merchant/preview" | "merchant/quote", _) => {
+                merchants.run(theme, name, args)?
             }
             ("user/render", 3) => Value::string(&theme.render(name, args)?).to_json()?,
             _ => return Err("unknown renderer request".into()),

@@ -122,6 +122,12 @@ with subprocess.Popen([{str(worker)!r}, "renderer"], stdin=subprocess.PIPE, stdo
         child.stdin.write(line)
         child.stdin.flush()
         reply = child.stdout.readline()
+        if b'"merchant/quote"' in line and fault.exists():
+            assert fault.read_text() == "unit"
+            fault.unlink()
+            seq, result = json.loads(reply)
+            result[3][0] += 1
+            reply = json.dumps([seq, result], separators=(",", ":")).encode() + b"\\n"
         if b'"classic/change"' in line and fault.exists():
             action = fault.read_text()
             fault.unlink()
@@ -158,6 +164,30 @@ with subprocess.Popen([{str(worker)!r}, "renderer"], stdin=subprocess.PIPE, stdo
         request("/classic/place", cookie, "revision=1")
         assert not fault.exists() and control("status")["renderer"]["restarts"] == 3
         request("/classic/place", cookie, "revision=1", 409)
+        with closing(sqlite3.connect(directory / "bazaar.sqlite3")) as db, db:
+            db.executescript("""
+                INSERT INTO merchants VALUES(1,'shop@example.test','-',0);
+                INSERT INTO stores(merchant,slug,name,theme,accent) VALUES(1,'kiln','Kiln','market','ink');
+                INSERT INTO products VALUES(1,1,'cup','Cup','Handmade','wave','active',0);
+                INSERT INTO variants VALUES(1,1,0,'',1999,5);
+            """)
+            db.execute("INSERT INTO designs(store, version, name, headline, theme, accent, source, created) "
+                       "VALUES(1,1,'Kiln','','market','ink',?,0)",
+                       (Path("examples/bazaar/summer.lisp").read_text(),))
+        assert b"Summer sale" in request("/s/kiln")[0]
+        _, buyer = request("/s/kiln/cart/add", body="variant=1&quantity=2")
+        assert b"$34.00" in request("/s/kiln/cart", buyer)[0]
+        before = control("status")["renderer"]
+        assert before["merchant_views"] == 2 and before["merchant_checks"] == 1
+        # Simulate a wrong unit price even though all three quote totals match.
+        fault.write_text("unit")
+        request("/s/kiln/checkout", buyer, "total=3400", 500)
+        assert not fault.exists() and control("status")["renderer"]["pid"] is None
+        with closing(sqlite3.connect(directory / "bazaar.sqlite3")) as db:
+            assert db.execute("SELECT count(*) FROM orders").fetchone() == (0,)
+            assert db.execute("SELECT stock FROM variants").fetchone() == (5,)
+        request("/s/kiln/checkout", buyer, "total=3400")
+        assert control("status")["renderer"]["merchant_checks"] == 2
     finally:
         app.terminate()
         app.wait(timeout=12)
@@ -166,4 +196,7 @@ with subprocess.Popen([{str(worker)!r}, "renderer"], stdin=subprocess.PIPE, stdo
         session = json.loads(body)
         assert session["rev"] == 2 and session["cart"] == {} and session["wish"] == {}
         assert [order["number"] for order in session["orders"]] == [1002]
+        assert db.execute("SELECT total,savings FROM orders").fetchall() == [(3400, 598)]
+        assert db.execute("SELECT stock FROM variants").fetchone() == (3,)
+    print("Incorrect unit price rejected before reservation, fresh worker recalculated one merchant order")
     print("Stale and foreign results rejected, truncated reply retried with one durable order")

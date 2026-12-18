@@ -465,14 +465,14 @@ pub fn begin_checkout(
     store: &Json,
     order_token: &str,
     expected_total: Option<i64>,
-    program: Option<&mut super::merchant::Program>,
+    price: impl FnOnce(&mut [Line]) -> Result<super::merchant::Quote>,
 ) -> Result<std::result::Result<Pending, String>> {
     let store_id = store["id"].as_i64().unwrap_or(0);
     let mut lines = cart_lines(db, cart, store_id)?;
     if lines.is_empty() {
         return Ok(Err("Your cart is empty.".into()));
     }
-    let super::merchant::Quote { subtotal, shipping, savings } = super::merchant::price(program, store, &mut lines)?;
+    let super::merchant::Quote { subtotal, shipping, savings } = price(&mut lines)?;
     if subtotal + shipping > 99_999_999 {
         return Ok(Err("This order is too large to check out online.".into()));
     }

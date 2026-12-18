@@ -94,26 +94,12 @@ fn run() -> Fallible<()> {
 }
 
 fn catalog(program: &mut lisp_rattle::merchant::Program) -> Fallible<Value> {
-    use lisp_rattle::catalog::{Browse, Saved, catalog};
+    use lisp_rattle::catalog::decorate;
     let input = Value::from_json(&source("-")?)?;
     let fields = input.as_object().ok_or("expected catalog object")?;
-    let mut store = fields
-        .get("store")
-        .and_then(Value::as_object)
-        .ok_or("expected store")?
-        .clone();
-    let slug = store
-        .get("slug")
-        .and_then(Value::as_str)
-        .ok_or("expected store slug")?;
-    let products = fields
-        .get("products")
-        .and_then(Value::as_list)
-        .ok_or("expected products")?;
-    if products.len() > 200 || products.iter().any(|p| p.as_object().is_none()) {
-        return Err("expected up to 200 product objects".into());
-    }
-    let saved = Saved::read(fields.get("saved").and_then(Value::as_str));
+    let mut store = fields.get("store").ok_or("expected store")?.clone();
+    let products = fields.get("products").ok_or("expected products")?;
+    let saved = fields.get("saved").and_then(Value::as_str);
     let mut params = Vec::new();
     if let Some(query) = fields.get("query") {
         for (key, value) in query.as_object().ok_or("expected query object")? {
@@ -123,19 +109,30 @@ fn catalog(program: &mut lisp_rattle::merchant::Program) -> Fallible<Value> {
             ));
         }
     }
-    let mut data = Browse::read(&params, slug).data(products.to_vec(), &saved);
-    catalog(Some(program), &Value::object(store.clone()), &mut data)?;
-    for key in ["query", "saved", "banner_html"] {
-        if let Some(value) = data.as_object().and_then(|row| row.get(key)) {
-            store.insert(key.into(), value.clone());
-        }
-    }
+    let mut data = browse(&store, products, &params, saved)?;
+    decorate("home", Some(program), &mut store, &mut data)?;
     Ok(Value::object(
-        [
-            ("store".into(), Value::object(store)),
-            ("data".into(), data),
-        ]
-        .into_iter()
-        .collect(),
+        [("store".into(), store), ("data".into(), data)]
+            .into_iter()
+            .collect(),
     ))
+}
+
+fn browse(
+    store: &Value,
+    items: &Value,
+    params: &[(String, String)],
+    saved: Option<&str>,
+) -> Fallible<Value> {
+    use lisp_rattle::catalog::{Browse, Saved};
+    let slug = store
+        .as_object()
+        .and_then(|s| s.get("slug"))
+        .and_then(Value::as_str)
+        .ok_or("expected store slug")?;
+    let products = items.as_list().ok_or("expected products")?;
+    if products.len() > 200 || products.iter().any(|p| p.as_object().is_none()) {
+        return Err("expected up to 200 product objects".into());
+    }
+    Ok(Browse::read(params, slug).data(products.to_vec(), &Saved::read(saved)))
 }

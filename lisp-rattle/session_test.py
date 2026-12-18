@@ -179,7 +179,7 @@ for i in range(3, len(rows)):
     if rows[i] != ["error"]:
         assert rows[i][0] == requests[i][0]
         rows[i] = rows[i][1]
-assert rows[2][0] == 9 and len(rows[2][1]) > 100 and rows[2][-1] == "classic/2" and rows[3] == "ready"
+assert rows[2][0] == 9 and len(rows[2][1]) > 100 and rows[2][-2:] == ["classic/2", "merchant/1"] and rows[3] == "ready"
 assert rows[4] == home.rstrip("\n") and rows[5] == [200, "search keeps its release"], result.stderr
 assert rows[6:8] == [["error"], ["error"]] and rows[8] == rows[4]
 assert rows[9] == rows[10] == [303, "/classic/cart", basket]
@@ -188,3 +188,41 @@ paid = rows[11][2]
 assert paid["rev"] == 2 and paid["cart"] == {} and len(paid["orders"]) == 1
 assert rows[13][0] == 409 and rows[14] == ["error"] and rows[15][0] == 404 and rows[16] == rows[5]
 print("Renderer handshake, restricted entry points, output parity and replayable Classic transitions passed")
+
+summer = Path("examples/bazaar/summer.lisp").read_text()
+shop_a = dict(store, id=1)
+shop_b = dict(store, id=2, slug="second")
+browse = ["merchant/render", [summer, shop_a, "home", [[item], [], ""]]]
+quote = ["merchant/quote", [summer, shop_a, [[1999, 2]]]]
+draft = summer.replace("Summer sale", "Private preview").replace("discount 15", "discount 20")
+# Cover maximum merchant field widths in UTF-8, including every variant.
+options = [dict(item["variants"][0], name=str(i) + "茶" * 38) for i in range(12)]
+large = [dict(item, id=i, title=str(i) + "花" * 75, variants=options, description="🌻" * 1000) for i in range(1, 201)]
+cases = [
+    browse, quote,
+    ["merchant/preview", [draft, shop_a, {"products": [item]}, 3998, 2]],
+    browse, ["merchant/render", [None, shop_b, "home", [[item], [], ""]]],
+    ["merchant/quote", [None, shop_b, [[1999, 2]]]],
+    ["merchant/render", [draft, shop_a, "home", [[item], [], ""]]],
+    ["merchant/quote", [draft, shop_a, [[1999, 2]]]], quote, browse,
+    ["merchant/quote", [summer, shop_a, [[-1, 1]]]],
+    ["merchant/preview", ['(defcomponent banner (headline) (fs/read "x"))', shop_a, {"products": []}, 0, 1]],
+    ["merchant/render", [summer, shop_a, "home", [large, [["page", "13"]], ""]]], browse,
+]
+messages = [setup] + [[i, cmd] for i, cmd in enumerate(cases, 1)]
+result = subprocess.run([binary, "renderer"], input="".join(json.dumps(c, ensure_ascii=False) + "\n" for c in messages),
+                        capture_output=True, text=True, timeout=30, check=True)
+replies = [json.loads(line) for line in result.stdout.splitlines()][1:]
+assert len(replies) == len(cases), result.stderr
+for i, reply in enumerate(replies, 1):
+    assert reply[0] == i or reply == ["error"]
+assert replies[10:12] == [["error"], ["error"]]
+assert all(reply != ["error"] for i, reply in enumerate(replies) if i not in (10, 11)), result.stderr
+pages = [r[-1] for r in replies]
+assert pages[0] == pages[3] == pages[9] == pages[13] and "Summer sale" in pages[0]
+assert pages[1] == pages[8] == [3400, 598, 0, [1700]]
+assert pages[2][1:] == [20, True] and "Private preview" in pages[2][0]["banner_html"]
+assert "Summer sale" not in pages[4] and pages[5] == [3998, 0, 500, [1999]]
+assert "Private preview" in pages[6] and pages[7] == [3200, 798, 0, [1600]]
+assert "200花" in pages[12] and "192花" not in pages[12]
+print("Merchant design isolation, maximum catalog, draft validation, per-unit pricing and restore passed")

@@ -87,6 +87,7 @@ def exercise(work, args):
             assert renderer["classic_views"] > 0
             if event == "checkpoint":
                 assert renderer["classic_changes"] == 2
+                assert renderer["merchant_views"] > 0 and renderer["merchant_checks"] > 0
             pids.append(renderer["pid"])
         else:
             assert renderer["mode"] == "embedded"
@@ -107,6 +108,9 @@ def exercise(work, args):
                 INSERT INTO products VALUES(1,1,'cup','Cup','Handmade','wave','active',0);
                 INSERT INTO variants VALUES(1,1,0,'',1200,NULL);
             """)
+            conn.execute("INSERT INTO designs(store, version, name, headline, theme, accent, source, created) "
+                         "VALUES(1,1,'Kiln','','market','ink',?,0)",
+                         ((ROOT / "examples/bazaar/summer.lisp").read_text(),))
         _, visitor, _ = request("/classic/add", post="id=hearts")
         cart = request("/classic/cart", visitor)[0]
         assert visitor and b"Hearts in Atlantis" in cart
@@ -135,6 +139,7 @@ def exercise(work, args):
                 assert request("/classic/place", other, "revision=1")[2] == "/classic/order/1002"
                 request("/classic/place", other, "revision=1", 409)
                 assert b"Hearts in Atlantis" in request("/classic/order/1002", other)[0]
+                assert b"Summer sale" in request("/s/kiln")[0]
                 buy()
                 verify("checkpoint")
             assert b"Cup" in request("/s/kiln/p/cup")[0]

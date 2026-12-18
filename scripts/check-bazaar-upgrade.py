@@ -160,7 +160,7 @@ def rehearse(source, binary, previous, renderer, previous_renderer):
         compare(baseline, candidate)
         with running(binary, candidate, renderer, visitor) as reopened:
             for observed in (status, reopened):
-                for field in ("pid", "renders", "restarts", "classic_views", "classic_changes"):
+                for field in ("pid", "renders", "restarts", "classic_views", "classic_changes", "merchant_views", "merchant_checks"):
                     observed.get("renderer", {}).pop(field, None)
             require(status == reopened, "candidate status changed after restart")
         compare(baseline, candidate)

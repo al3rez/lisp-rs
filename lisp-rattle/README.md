@@ -117,8 +117,8 @@ containment but no privilege isolation. It receives theme code, assets and
 page data over a private socket pair, including the data needed to display
 orders. It receives no inherited environment or database credentials.
 
-Each release loads its catalog once. The host requires a matching
-`classic/2` capability, stylesheet and theme options before switching.
+Each release loads its catalog once. The host requires matching
+`classic/2` and `merchant/1` capabilities, stylesheet and theme options before switching.
 Deploy the host and worker as a pair. Earlier workers fail the handshake.
 
 For Classic, the worker takes path segments, ordered fields and one visitor's
@@ -134,6 +134,17 @@ cookies, expiry, persistence, authentication and merchant payment processing.
 `classic_views` counts successful uncached pages and `classic_changes` counts
 accepted change responses, including no-op redirects. They reset when a
 release is installed and do not count durable orders.
+For merchant stores, the native worker filters and ranks products, paginates,
+runs merchant components and renders the page. The host sends the current
+source on each calculation. The worker caches up to 16 programs by store ID
+and exact source. Private drafts never enter that cache. Design previews
+and checkout require agreement with the host's independent execution of
+the shared functions. A quote includes subtotal, savings, shipping and each
+discounted unit price. Disagreement fails before reservation. Shared logic
+bugs can still affect both executions.
+
+`merchant_views` counts successful uncached merchant catalog, product and
+cart pages. `merchant_checks` counts matching quotes and draft calculations.
 Match the hash with the binary produced by the native gate. A process ID
 alone cannot distinguish the portable preview from a native build.
 

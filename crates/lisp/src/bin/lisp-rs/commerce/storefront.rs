@@ -21,7 +21,7 @@ fn cart_view(c: &mut Core, store: &Json, cart: Option<&str>, message: Option<&st
         None => vec![],
     };
     let merchant::Quote { subtotal, savings, shipping } =
-        merchant::price(c.programs.get(&c.db, id)?, store, &mut lines)?;
+        merchant::price(c.release.renderer.as_mut(), c.programs.get(&c.db, id)?, store, &mut lines)?;
     Ok(json!({
         "lines": lines.iter().map(|l| json!({
             "variant": l.variant, "title": l.title, "handle":l.handle,"art":l.art, "price": l.price,
@@ -123,7 +123,13 @@ fn shop(c: &mut Core, r: &Req, ctx: &Ctx, cookie: Option<&str>, mut saved: Saved
         }
         (false, [] | [""]) => {
             let products = db::products(&c.db, id, true)?;
-            page(c, 200, "home", browse.data(products, &saved))
+            let data = if c.release.program.design && c.release.renderer.is_some() {
+                let query = ["q", "category", "sort", "view", "page"].map(|key| (key, r.query(key)));
+                Json::Array(vec![Json::Array(products), json!(query), saved.encoded().into()])
+            } else {
+                browse.data(products, &saved)
+            };
+            page(c, 200, "home", data)
         }
         (false, ["theme.css"]) => Ok(c.release.theme.reply(&r.uri, &r.headers)),
         (false, ["p", handle]) => match db::product_by_handle(&c.db, id, handle)? {
@@ -198,7 +204,9 @@ async fn checkout(slug: String, cookie: Option<String>, expected_total: Option<i
                     return Ok(Err(Resp::html(409, page)));
                 }
                 let program = c.programs.get(&c.db, store["id"].as_i64().ok_or("missing store")?)?;
-                db::begin_checkout(&mut c.db, &key, &store, &token, expected_total, program)?
+                db::begin_checkout(&mut c.db, &key, &store, &token, expected_total, |lines| {
+                    merchant::price(c.release.renderer.as_mut(), program, &store, lines)
+                })?
             }
         };
         match outcome {

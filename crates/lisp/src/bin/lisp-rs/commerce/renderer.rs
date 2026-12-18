@@ -63,6 +63,8 @@ pub(super) struct Renderer {
     worker: Option<Worker>,
     sequence: i64,
     rendered: u64,
+    merchant_views: u64,
+    merchant_checks: u64,
     classic_views: u64,
     classic_changes: u64,
     restarts: u64,
@@ -116,6 +118,8 @@ impl Renderer {
             worker: None,
             sequence: 0,
             rendered: 0,
+            merchant_views: 0,
+            merchant_checks: 0,
             classic_views: 0,
             classic_changes: 0,
             restarts: 0,
@@ -177,14 +181,25 @@ impl Renderer {
         })
     }
 
-    pub fn render(&mut self, name: &str, args: &[Value]) -> Result<String> {
-        let request = Value::list(vec![Value::string(name), Value::list(args.to_vec())]).to_json()?;
-        let html = self.call(&request, |body| {
+    pub fn verify(&mut self, request: &str, expected: &Json) -> Result<()> {
+        self.call(request, |body| {
+            fail_if!(serde_json::from_str::<Json>(body)? != *expected, "merchant calculation mismatch");
+            Ok(())
+        })?;
+        self.merchant_checks = self.merchant_checks.saturating_add(1);
+        Ok(())
+    }
+
+    pub fn render(&mut self, request: &str, merchant: bool) -> Result<String> {
+        let html = self.call(request, |body| {
             let html: String = serde_json::from_str(body)?;
             fail_if!(html.len() > 2 * 1024 * 1024, "rendered page too large");
             Ok(html)
         })?;
         self.rendered = self.rendered.saturating_add(1);
+        if merchant {
+            self.merchant_views = self.merchant_views.saturating_add(1);
+        }
         Ok(html)
     }
 
@@ -217,6 +232,7 @@ impl Renderer {
 
     pub fn status(&self) -> Json {
         json!({"mode":"process","pid":self.worker.as_ref().map(|w| w.child.id()),
+               "merchant_views":self.merchant_views,"merchant_checks":self.merchant_checks,
                "classic_views":self.classic_views,"classic_changes":self.classic_changes,
                "renders":self.rendered,"restarts":self.restarts,"sha256":self.digest})
     }

@@ -1,19 +1,20 @@
 //! Persistence and wire-format adapter for the shared store program.
 use super::Result;
-pub use super::catalog::{banner, catalog};
-pub use super::payments::{Quote, price};
+pub use super::catalog::{catalog, decorate};
+pub use super::payments::Quote;
+use super::{Json, payments, renderer::Renderer};
 pub use lisp_rs::merchant::{Program, STARTER, slug_ok};
 use rusqlite::OptionalExtension;
 
 // The same owner serializes every request and publication. Evicting a
 // program only costs a recompile. The database holds the authoritative copy.
 #[derive(Default)]
-pub struct Cache(std::collections::HashMap<i64, Option<Program>>);
+pub struct Cache(std::collections::HashMap<i64, Option<Design>>);
 impl Cache {
     pub fn invalidate(&mut self, id: i64) {
         self.0.remove(&id);
     }
-    pub fn get(&mut self, db: &rusqlite::Connection, id: i64) -> Result<Option<&mut Program>> {
+    pub fn get(&mut self, db: &rusqlite::Connection, id: i64) -> Result<Option<&mut Design>> {
         if self.0.len() >= 64 && !self.0.contains_key(&id) {
             self.0.clear();
         }
@@ -25,9 +26,38 @@ impl Cache {
     }
 }
 
-fn current(db: &rusqlite::Connection, id: i64) -> Result<Option<Program>> {
+pub struct Design {
+    pub source: String,
+    pub program: Program,
+}
+
+fn current(db: &rusqlite::Connection, id: i64) -> Result<Option<Design>> {
     let source: Option<String> = db
-        .query_row("SELECT source FROM designs WHERE store=? ORDER BY version DESC LIMIT 1", [id], |r| r.get(0))
+        .prepare_cached("SELECT source FROM designs WHERE store=? ORDER BY version DESC LIMIT 1")?
+        .query_row([id], |r| r.get(0))
         .optional()?;
-    Ok(source.as_deref().map(Program::compile).transpose()?)
+    source.map(|source| Ok(Design { program: Program::compile(&source)?, source })).transpose()
+}
+
+// Verify all cents, including each discounted unit, before stock reservation.
+// The worker never receives cart tokens, credentials or payment identifiers.
+pub fn price(
+    worker: Option<&mut Renderer>,
+    mut design: Option<&mut Design>,
+    store: &Json,
+    lines: &mut [payments::Line],
+) -> Result<Quote> {
+    let original = worker.as_ref().map(|_| lines.iter().map(|l| (l.price, l.quantity)).collect::<Vec<_>>());
+    let quote = payments::price(design.as_mut().map(|d| &mut d.program), store, lines)?;
+    if let (Some(worker), Some(original)) = (worker, original) {
+        let expected = serde_json::json!([
+            quote.subtotal,
+            quote.savings,
+            quote.shipping,
+            lines.iter().map(|l| l.price).collect::<Vec<_>>()
+        ]);
+        let request = serde_json::to_string(&("merchant/quote", (design.map(|d| &d.source), store, original)))?;
+        worker.verify(&request, &expected)?;
+    }
+    Ok(quote)
 }

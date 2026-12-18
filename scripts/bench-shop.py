@@ -1,14 +1,15 @@
-"""Compare two local release binaries with the same catalog and real HTTP clients."""
+"""Compare release binaries or rendering modes with the same catalog and HTTP clients."""
+import argparse
 import hashlib
 import http.client
 import json
 import multiprocessing
+import os
 from pathlib import Path
 import socket
 import sqlite3
 import statistics
 import subprocess
-import sys
 import tempfile
 import time
 
@@ -84,15 +85,21 @@ def ready(sync):
     barrier = sync
 
 
-def sample(pool, binary, workload):
+def sample(pool, binary, workload, renderer):
     with tempfile.TemporaryDirectory() as directory:
         with socket.socket() as sock:
             sock.bind(("127.0.0.1", 0))
             port = sock.getsockname()[1]
         url = f"http://127.0.0.1:{port}"
         Path(directory, "bazaar.json").write_text(json.dumps({"payments": "mock", "public_url": url}))
+        env = dict(os.environ)
+        if renderer is not None:
+            if renderer:
+                env["LISP_RATTLE_RENDERER"] = renderer
+            else:
+                env.pop("LISP_RATTLE_RENDERER", None)
         app = subprocess.Popen([binary, "bazaar", "examples/bazaar/theme.lisp", directory, str(port)],
-                               cwd=ROOT, stdout=subprocess.PIPE, text=True)
+                               cwd=ROOT, env=env, stdout=subprocess.PIPE, text=True)
         try:
             assert app.stdout.readline().strip() == url
             paths = WORKLOADS[workload]
@@ -100,6 +107,14 @@ def sample(pool, binary, workload):
                 seed(directory)
             runs = pool.starmap(browse, [(port, workload, i) for i in range(CLIENTS)])
             starts, ends, checksums = zip(*runs)
+            if renderer is not None:
+                state = json.loads(subprocess.check_output([binary, "status", directory], cwd=ROOT, timeout=10))
+                worker = state["renderer"]
+                if renderer:
+                    assert worker["mode"] == "process" and worker["renders"] > 0 and worker["restarts"] == 0
+                    assert worker["sha256"] == hashlib.sha256(Path(renderer).read_bytes()).hexdigest()
+                else:
+                    assert worker["mode"] == "embedded"
             return CLIENTS * CYCLES * len(paths) / (max(ends) - min(starts)), checksums
         finally:
             app.terminate()
@@ -107,18 +122,30 @@ def sample(pool, binary, workload):
 
 
 if __name__ == "__main__":
-    binaries = sys.argv[1:] or ["target/release/lisp-rs"]
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("binaries", nargs="*", default=["target/release/lisp-rs"])
+    parser.add_argument("--renderer", type=Path, help="compare one host in embedded and worker modes")
+    args = parser.parse_args()
+    if not __debug__:
+        parser.error("requires Python assertions")
+    if args.renderer:
+        if len(args.binaries) != 1:
+            parser.error("--renderer requires a single host")
+        cases = {"embedded": (args.binaries[0], ""), "worker": (args.binaries[0], str(args.renderer.resolve(strict=True)))}
+    else:
+        cases = {binary: (binary, None) for binary in args.binaries}
     with multiprocessing.Pool(CLIENTS, ready, (multiprocessing.Barrier(CLIENTS),)) as pool:
         for workload in WORKLOADS:
             print(workload, flush=True)
-            runs = {b: [] for b in binaries}
+            runs = {b: [] for b in cases}
             reference = None
             for i in range(3):
-                for binary in binaries[::(-1 if i % 2 else 1)]:
-                    rate, bodies = sample(pool, binary, workload)
+                for label in (reversed(cases) if i % 2 else cases):
+                    binary, renderer = cases[label]
+                    rate, bodies = sample(pool, binary, workload, renderer)
                     if reference is None:
                         reference = bodies
                     assert bodies == reference, "response body mismatch"
-                    runs[binary].append(rate)
+                    runs[label].append(rate)
             for binary, rates in runs.items():
                 print(binary, round(statistics.median(rates)), "requests/s", [round(r) for r in rates], flush=True)

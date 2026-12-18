@@ -273,3 +273,69 @@ passed 360,000 reads, 40,000 edits and 20,000 concurrent publications in
 66.58 seconds on the packed 100-product SQLite editor. It checked request
 and error counters, release retention, readiness and recovered catalog values
 after a forced restart. This throughput does not describe the replicated mode.
+
+## Native Bazaar rendering
+
+2026-12-19, private mock store, release 6. The macOS arm64 host was built
+from `54250b6`. The Rattle executable came from `a429576`, whose only
+additional change enabled constant evaluation for the CLI build rule.
+The Rattle compiler was built on x86-64 Linux from upstream revision
+`3237c1496bb7566637d2bacf51c67d8c984d4e56`. Its stage 4 and 5 builds
+matched. The Rattle CLI used O3 and the default proof checks. Rebuilding
+from a clean source archive with the same Bazel cache gave the same SHA-256.
+
+| Artifact | SHA-256 |
+| --- | --- |
+| Rattle compiler | `f33002fbf311d44a0c1d4df229dbcbed5bdb06e401a992fb12f615fdc35747e0` |
+| Rattle CLI and verdict executable | `1741e909025dab9c1a1ebaf22e84eaa90920c3801f597a664396270b8f8547e3` |
+| Cargo store host | `cf4b8d3dec96b988b766632bf605e9b8df9ea75ccd849522bf715ff2ad10c00d` |
+
+The native gate checked the resource debit contract, built the executable
+and passed 14 engine tests plus five external CLI tests. The release host
+passed 96 tests on each of macOS and Linux. All eight Linux commerce tests
+also passed with the verified CLI as the renderer. The Mac ran the same Linux
+binary in a local, network-disabled container. A disposable shop retained 12
+synthetic paid orders across 12 renderer terminations and five host restarts.
+Chrome exercised both shops, 34 photos, 11 departments, eight viewport
+widths and two mock payments. A separate 48-hour test started after those
+checks. No long-duration pass is claimed here.
+
+On the private store, the executable behind the running worker matched the
+verdict hash. Two uncached HTTPS requests to Classic and Fieldwork advanced
+the same worker's render count by two. The store, products, variants, orders,
+order items, mock sessions, mock refunds, events and releases matched the
+pre-switch snapshot in both directions. Payments stayed in mock mode.
+
+### Comparing renderers
+
+From the repository root, use the [native build and launcher instructions](lisp-rattle/README.md)
+and run the following against disposable fixtures.
+
+```sh
+python3 lisp-rattle/renderer_test.py "$host" "$launcher"
+python3 scripts/bench-shop.py "$host" --renderer "$launcher"
+python3 scripts/bazaar-endurance.py --host "$host" --renderer "$launcher"
+```
+
+Median HTTP requests per second on this Mac with eight loopback clients,
+80 measured cycles and three alternating samples. The benchmark checks
+response hashes, rendering mode, launcher identity and restart count.
+
+| Workload | Embedded | Native Linux worker on Mac |
+| --- | ---: | ---: |
+| Classic | 51,741 | 29,749 |
+| Classic with cart | 47,603 | 28,799 |
+| Merchant | 46,425 | 45,868 |
+| Uncached search | 30,558 | 4,318 |
+
+The worker measurements include JSON transport, process scheduling and x86
+translation. They cannot establish the cost of the compiler alone. The
+container engine must be available when the store starts. Keep the previous
+host and configuration for rollback. Both hosts here use schema 3. Switch
+back using the current database to preserve subsequent purchases.
+
+**Scope remains private evaluation.** The Rattle verdict covers the compiled
+program under the toolchain's assumptions. It does not establish business
+correctness, secure deployment or high availability. The trusted Rust host,
+SQLite, Docker, the bootstrap and machine translation remain outside the
+application proof. See [release review](SECURITY-REVIEW.md) for open checks.

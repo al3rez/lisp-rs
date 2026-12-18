@@ -125,3 +125,30 @@ persistence, authentication, checkout and payment processing. Inspect
 `status` for the process ID, executable SHA-256, render count and restarts.
 Match the hash with the binary produced by the native gate. A process ID
 alone cannot distinguish the portable preview from a native build.
+
+### Local Linux worker on a different host architecture
+
+With a trusted local Docker engine that runs Linux amd64 and an existing
+amd64 image containing `/bin/sh` and `sha256sum`, generate a private
+launcher. Use the SHA-256 of the CLI from the trusted native build. Keep
+its binary and launcher at fixed paths in an owner-controlled directory.
+
+```sh
+python3 scripts/local-renderer.py "$cli" "$digest" "$launcher" --image "$local_image"
+python3 lisp-rattle/renderer_test.py target/release/lisp-rs "$launcher"
+python3 scripts/bazaar-endurance.py --renderer "$launcher"
+```
+
+The launcher pins the local image ID, never pulls, and checks the mounted
+executable inside each container. It mounts only that executable read-only.
+The container has no network, a read-only root, no Linux capabilities, one
+CPU and 256 MiB of memory. The worker must be executable by UID 65534.
+The host and Docker engine remain trusted. Verify the container can start
+within the host's three-second handshake deadline. Docker availability
+becomes a store dependency. Test forced shutdown and confirm containers
+exit on lost stdin before enabling this mode.
+
+With a launcher, the PID, hash and RSS observed by the host refer to the
+launcher or Docker client. Check container memory separately. Run the
+tests with the exact binary that will serve the store. A portable build
+can exercise emulation and isolation but cannot verify native compilation.

@@ -3,10 +3,129 @@
 //! request and serializes transitions with the durable session write.
 use super::{
     forms::clean,
+    merchant::Program,
     page_data::{Json, array, asset_url, child, is_object, list, number, object, optional, put, signed, string, text},
     pages::{e, field, money},
-    payments::Line,
+    payments::{self, Line},
 };
+
+// Legacy clients send either no confirmation fields or just a total.
+// Never downgrade an invalid or duplicate field to an unconfirmed checkout.
+#[derive(Default)]
+pub struct Review {
+    pub total: Option<i64>,
+    pub basket: Option<String>,
+}
+
+impl Review {
+    pub fn parse(fields: &[(String, String)]) -> Result<Self, &'static str> {
+        let mut review = Self::default();
+        for (key, value) in fields {
+            match key.as_str() {
+                "total" if review.total.is_none() && value.bytes().all(|b| b.is_ascii_digit()) => {
+                    review.total = Some(value.parse().map_err(|_| "invalid total")?);
+                }
+                "review"
+                    if review.basket.is_none() && value.len() == 64 && value.bytes().all(|b| b.is_ascii_hexdigit()) =>
+                {
+                    review.basket = Some(value.clone());
+                }
+                "review" | "total" => return Err("invalid confirmation"),
+                _ => {}
+            }
+        }
+        if review.basket.is_some() && review.total.is_none() {
+            return Err("missing total");
+        }
+        Ok(review)
+    }
+}
+
+// Only inventory facts and the expected amount cross the worker boundary.
+// Customer-facing titles, the order token and the review digest stay local.
+pub struct Plan {
+    pub quote: payments::Quote,
+    pub outcome: Result<Vec<i64>, Refusal>,
+}
+
+pub enum Refusal {
+    Empty,
+    Large,
+    Changed,
+    Short(usize),
+}
+
+impl Refusal {
+    pub fn message(&self, lines: &[Line]) -> String {
+        match self {
+            Self::Empty => "Your cart is empty.".into(),
+            Self::Large => "This order is too large to check out online.".into(),
+            Self::Changed => "Your total changed. Review the new price before checking out.".into(),
+            Self::Short(i) => {
+                let line = &lines[*i];
+                format!("Only {} of {} left. Update your cart and try again.", line.stock.unwrap_or(0), line.title)
+            }
+        }
+    }
+}
+
+pub fn plan(
+    program: Option<&mut Program>,
+    store: &Json,
+    lines: &mut [Line],
+    expected: Option<i64>,
+) -> Result<Plan, String> {
+    let mut seen = std::collections::BTreeSet::new();
+    if lines.len() > super::cart::MAX_LINES
+        || lines.iter().any(|l| {
+            l.variant <= 0
+                || !seen.insert(l.variant)
+                || !(1..=99).contains(&l.quantity)
+                || !(1..=10_000_000).contains(&l.price)
+                || l.stock.is_some_and(|n| n < 0)
+        })
+        || expected.is_some_and(|n| n < 0)
+    {
+        return Err("invalid checkout inputs".into());
+    }
+    // The price function applies the published program once, in place.
+    let quote = payments::price(program, store, lines)?;
+    let total = quote.subtotal + quote.shipping;
+    let outcome = if lines.is_empty() {
+        Err(Refusal::Empty)
+    } else if total > 99_999_999 {
+        Err(Refusal::Large)
+    } else if expected.is_some_and(|n| n != total) {
+        Err(Refusal::Changed)
+    } else if let Some(i) = lines.iter().position(|l| l.stock.is_some_and(|n| n < l.quantity)) {
+        Err(Refusal::Short(i))
+    } else {
+        Ok(lines.iter().map(|l| if l.stock.is_some() { l.quantity } else { 0 }).collect())
+    };
+    Ok(Plan { quote, outcome })
+}
+
+impl Plan {
+    pub fn report(&self, lines: &[Line]) -> Json {
+        let decision = match &self.outcome {
+            Ok(units) => list(vec![
+                string("reserve"),
+                list(lines.iter().zip(units).map(|(l, n)| list(vec![signed(l.variant), signed(*n)])).collect()),
+            ]),
+            Err(Refusal::Empty) => string("empty"),
+            Err(Refusal::Large) => string("large"),
+            Err(Refusal::Changed) => string("changed"),
+            Err(Refusal::Short(i)) => list(vec![string("short"), signed(lines[*i].variant)]),
+        };
+        list(vec![
+            signed(self.quote.subtotal),
+            signed(self.quote.savings),
+            signed(self.quote.shipping),
+            list(lines.iter().map(|l| signed(l.price)).collect()),
+            decision,
+        ])
+    }
+}
 
 pub struct Pending {
     pub expires: i64,

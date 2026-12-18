@@ -276,7 +276,10 @@
                     "<dt class=total>Total</dt><dd class=total>" (money (map/get data "total")) "</dd></dl>"
                     (if (and (> (map/get data "shipping") 0) (< 0 (map/get store "free_over")))
                       (str "<p class=muted>Free shipping from " (money (map/get store "free_over")) " before discounts.</p>") "")
-                    "<form method=post action=\"" b "/checkout\"><input type=hidden name=total value=" (map/get data "total") "><button class=primary>Check out</button></form>"
+                    "<form method=post action=\"" b "/checkout\"><input type=hidden name=total value=" (map/get data "total") ">"
+                    (if (map/get data "review")
+                      (str "<input type=hidden name=review value=\"" (esc data "review") "\">") "")
+                    "<button class=primary>Check out</button></form>"
                     "<p class=muted>Test checkout only. Use 4242 4242 4242 4242. No real charge is made.</p>"))
             "</section>"))))
 

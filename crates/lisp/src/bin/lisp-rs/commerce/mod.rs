@@ -125,7 +125,8 @@ fn build(source: &str, version: i64) -> Result<Release> {
             "merchant/1",
             "search/1",
             "payments/1",
-            "cart/2"
+            "cart/2",
+            "checkout/1"
         ]);
         Some(renderer::Renderer::configure(
             path.into(),

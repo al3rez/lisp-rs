@@ -533,7 +533,7 @@ read!(cart_lines(db, token: &str, store: i64) -> Vec<Line>,
 many "SELECT v.id, p.title || CASE WHEN v.name='' THEN '' ELSE ' — ' || v.name END,
                  v.price, c.quantity, v.stock,p.handle,p.art
           FROM cart_items c JOIN variants v ON v.id=c.variant JOIN products p ON p.id=v.product
-          WHERE c.cart=? AND p.store=? AND p.status='active' ORDER BY p.title, v.position",
+          WHERE c.cart=? AND p.store=? AND p.status='active' ORDER BY p.title, v.position, v.id",
 |row| {
     let (variant, title, price, quantity, stock, handle, art) = row.try_into()?;
     Ok(Line { variant, title, price, quantity, stock, handle, art })
@@ -559,22 +559,26 @@ pub fn begin_checkout(
     cart: &str,
     store: &Json,
     order_token: &str,
-    expected_total: Option<i64>,
-    price: impl FnOnce(&mut [Line]) -> Result<super::merchant::Quote>,
+    plan: impl FnOnce(&mut [Line]) -> Result<super::checkout::Plan>,
+    reviewed: Option<&str>,
 ) -> Result<std::result::Result<Pending, String>> {
-    let store_id = store["id"].as_i64().unwrap_or(0);
-    let mut lines = cart_lines(db, cart, store_id)?;
-    if lines.is_empty() {
-        return Ok(Err("Your cart is empty.".into()));
-    }
-    let super::merchant::Quote { subtotal, shipping, savings } = price(&mut lines)?;
-    if subtotal + shipping > 99_999_999 {
-        return Ok(Err("This order is too large to check out online.".into()));
-    }
-    if expected_total.is_some_and(|total| total != subtotal + shipping) {
-        return Ok(Err("Your total changed. Review the new price before checking out.".into()));
-    }
+    let store_id = store["id"].as_i64().ok_or("missing store")?;
+    // Read the lines and reserve against one SQLite snapshot. An intervening
+    // writer must cause the transaction to fail instead of buying a new cart.
     let tx = db.transaction()?;
+    let mut lines = cart_lines(&tx, cart, store_id)?;
+    let plan = plan(&mut lines)?;
+    let reserved = match plan.outcome {
+        Ok(units) => units,
+        Err(reason) => return Ok(Err(reason.message(&lines))),
+    };
+    if let Some(expected) = reviewed
+        && expected != super::merchant::review(store_id, &lines, &plan.quote)?
+    {
+        return Ok(Err("Your cart changed. Review the items before checking out.".into()));
+    }
+    let super::merchant::Quote { subtotal, shipping, savings } = plan.quote;
+    fail_if!(reserved.len() != lines.len(), "invalid reservation count");
     let number: i64 =
         tx.query_row("UPDATE stores SET next_order=next_order+1 WHERE id=? RETURNING next_order-1", [store_id], |r| {
             r.get(0)
@@ -597,23 +601,14 @@ pub fn begin_checkout(
         ],
     )?;
     let order = tx.last_insert_rowid();
-    for l in &lines {
-        let reserved = if l.stock.is_some() {
-            if tx.execute(
+    for (l, reserved) in lines.iter().zip(reserved) {
+        if reserved > 0 {
+            let updated = tx.execute(
                 "UPDATE variants SET stock=stock-? WHERE id=? AND stock>=?",
-                params![l.quantity, l.variant, l.quantity],
-            )? != 1
-            {
-                return Ok(Err(format!(
-                    "Only {} of {} left. Update your cart and try again.",
-                    l.stock.unwrap_or(0),
-                    l.title
-                )));
-            }
-            l.quantity
-        } else {
-            0
-        };
+                params![reserved, l.variant, reserved],
+            )?;
+            fail_if!(updated != 1, "inventory changed during checkout");
+        }
         tx.execute(
             "INSERT INTO order_items VALUES(?,?,?,?,?,?)",
             params![order, l.variant, l.title, l.price, l.quantity, reserved],

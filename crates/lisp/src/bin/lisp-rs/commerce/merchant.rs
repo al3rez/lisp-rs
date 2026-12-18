@@ -2,7 +2,7 @@
 use super::Result;
 pub use super::catalog::{catalog, decorate};
 pub use super::payments::Quote;
-use super::{Json, payments, renderer::Renderer};
+use super::{Json, checkout, payments, renderer::Renderer};
 pub use lisp_rs::merchant::{Program, STARTER, slug_ok};
 use rusqlite::OptionalExtension;
 
@@ -60,4 +60,31 @@ pub fn price(
         worker.verify(&request, &expected)?;
     }
     Ok(quote)
+}
+
+pub fn plan(
+    worker: Option<&mut Renderer>,
+    mut design: Option<&mut Design>,
+    store: &Json,
+    lines: &mut [payments::Line],
+    total: Option<i64>,
+) -> Result<checkout::Plan> {
+    let original =
+        worker.as_ref().map(|_| lines.iter().map(|l| (l.variant, l.price, l.quantity, l.stock)).collect::<Vec<_>>());
+    let plan = checkout::plan(design.as_mut().map(|d| &mut d.program), store, lines, total)?;
+    if let (Some(worker), Some(original)) = (worker, original) {
+        let request =
+            serde_json::to_string(&("merchant/checkout", (design.map(|d| &d.source), store, original, total)))?;
+        worker.verify_checkout(&request, &plan.report(lines))?;
+    }
+    Ok(plan)
+}
+
+// Optimistic concurrency for the browser. A stock change alone does not
+// invalidate an offer when the requested quantity remains available.
+pub fn review(store: i64, lines: &[payments::Line], quote: &Quote) -> Result<String> {
+    use sha2::{Digest, Sha256};
+    let items = lines.iter().map(|l| (l.variant, &l.title, &l.handle, &l.art, l.quantity, l.price)).collect::<Vec<_>>();
+    let bytes = serde_json::to_vec(&(store, items, quote.subtotal, quote.shipping, quote.savings))?;
+    Ok(hex::encode(Sha256::digest(bytes)))
 }

@@ -1,11 +1,11 @@
 //! One immutable release per worker. The host switches workers only after
 //! compilation, the release check and metadata comparison all succeed.
 use crate::{Fallible, Image, Value, session};
-use lisp_rattle::{cart, catalog};
 use lisp_rattle::classic::Catalog;
 use lisp_rattle::merchant::Program;
 use lisp_rattle::payments::{self, Line};
 use lisp_rattle::theme::{Draft, Theme};
+use lisp_rattle::{cart, catalog, checkout};
 use std::collections::BTreeMap;
 
 fn load(input: &Value) -> Fallible<((Theme, Catalog), String)> {
@@ -49,6 +49,7 @@ fn load(input: &Value) -> Fallible<((Theme, Catalog), String)> {
         Value::string("search/1"),
         Value::string("payments/1"),
         Value::string("cart/2"),
+        Value::string("checkout/1"),
     ])
     .to_json()?;
     Ok(((theme, catalog), ready))
@@ -223,6 +224,39 @@ impl Merchants {
                 ])
                 .to_json()?)
             }
+            ("merchant/checkout", [source, store, rows, expected]) => {
+                let rows = rows
+                    .as_list()
+                    .filter(|a| a.len() <= cart::MAX_LINES)
+                    .ok_or("invalid checkout")?;
+                let optional = |v: &Value| -> Fallible<Option<i64>> {
+                    if v.is_nil() {
+                        Ok(None)
+                    } else {
+                        Ok(Some(v.as_int().ok_or("expected an integer")?))
+                    }
+                };
+                let mut lines = Vec::with_capacity(rows.len());
+                for row in rows {
+                    let Some([id, price, quantity, stock]) = row.as_list() else {
+                        return Err("invalid inventory row".into());
+                    };
+                    lines.push(Line {
+                        variant: id.as_int().ok_or("missing variant")?,
+                        price: price.as_int().ok_or("missing price")?,
+                        quantity: quantity.as_int().ok_or("missing quantity")?,
+                        stock: optional(stock)?,
+                        ..Default::default()
+                    });
+                }
+                let plan = checkout::plan(
+                    self.get(store, source)?,
+                    store,
+                    &mut lines,
+                    optional(expected)?,
+                )?;
+                Ok(plan.report(&lines).to_json()?)
+            }
             ("merchant/quote", [source, store, rows]) => {
                 let program = self.get(store, source)?;
                 let mut lines = Vec::new();
@@ -273,16 +307,29 @@ pub fn serve() -> Fallible<()> {
         let reply = match (name, args.len()) {
             (cart::ADD | cart::EDIT | cart::RETAIN | cart::PAID, 2) => {
                 let rows = |value: &Value| -> Fallible<Vec<cart::Row>> {
-                    let list = value.as_list().filter(|a| a.len() <= cart::MAX_LINES).ok_or("invalid cart")?;
+                    let list = value
+                        .as_list()
+                        .filter(|a| a.len() <= cart::MAX_LINES)
+                        .ok_or("invalid cart")?;
                     let mut rows = Vec::with_capacity(list.len());
                     for item in list {
-                        let Some([id, count]) = item.as_list() else { return Err("expected cart row".into()) };
-                        rows.push((id.as_int().ok_or("expected variant")?, count.as_int().ok_or("expected count")?));
+                        let Some([id, count]) = item.as_list() else {
+                            return Err("expected cart row".into());
+                        };
+                        rows.push((
+                            id.as_int().ok_or("expected variant")?,
+                            count.as_int().ok_or("expected count")?,
+                        ));
                     }
                     Ok(rows)
                 };
                 let next = cart::change(name, &rows(&args[0])?, &rows(&args[1])?)?;
-                Value::list(next.into_iter().map(|(id, n)| Value::list(vec![Value::int(id), Value::int(n)])).collect()).to_json()?
+                Value::list(
+                    next.into_iter()
+                        .map(|(id, n)| Value::list(vec![Value::int(id), Value::int(n)]))
+                        .collect(),
+                )
+                .to_json()?
             }
             ("probe", 0) => "\"ready\"".to_owned(),
             ("payment/session" | "payment/refunds", 2) => {
@@ -294,9 +341,10 @@ pub fn serve() -> Fallible<()> {
             ("classic/view", 3) | ("classic/change", 3) => {
                 classic(theme, catalog, name == "classic/change", args)?
             }
-            ("merchant/render" | "merchant/preview" | "merchant/quote", _) => {
-                merchants.run(theme, name, args)?
-            }
+            (
+                "merchant/render" | "merchant/preview" | "merchant/quote" | "merchant/checkout",
+                _,
+            ) => merchants.run(theme, name, args)?,
             ("user/render", 3) => Value::string(&theme.render(name, args)?).to_json()?,
             _ => return Err("unknown renderer request".into()),
         };

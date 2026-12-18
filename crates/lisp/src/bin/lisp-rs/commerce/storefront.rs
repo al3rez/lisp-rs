@@ -22,9 +22,11 @@ fn cart_view(c: &mut Core, store: &Json, cart: Option<&str>, message: Option<&st
         Some(token) => db::cart_lines(&c.db, &cart_key(token, id), id)?,
         None => vec![],
     };
-    let merchant::Quote { subtotal, savings, shipping } =
-        merchant::price(c.release.renderer.as_mut(), c.programs.get(&c.db, id)?, store, &mut lines)?;
+    let quote = merchant::price(c.release.renderer.as_mut(), c.programs.get(&c.db, id)?, store, &mut lines)?;
+    let review = merchant::review(id, &lines, &quote)?;
+    let merchant::Quote { subtotal, savings, shipping } = quote;
     Ok(json!({
+        "review": review,
         "lines": lines.iter().map(|l| json!({
             "variant": l.variant, "title": l.title, "handle":l.handle,"art":l.art, "price": l.price,
             "quantity": l.quantity, "line": l.price * l.quantity,
@@ -46,8 +48,10 @@ pub(super) async fn storefront(r: Req, ctx: &Arc<Ctx>) -> Resp {
     };
     match (post, rest) {
         (true, ["checkout"]) => {
-            let total = field(&r.form, "total").parse().ok();
-            return checkout(slug.into(), cookie, total, ctx).await;
+            let Ok(review) = super::checkout::Review::parse(&r.form) else {
+                return Resp::text(422, "Invalid checkout confirmation.");
+            };
+            return checkout(slug.into(), cookie, review, ctx).await;
         }
         (false, ["order", token]) => return order_page(slug.into(), token.to_string(), false, false, ctx).await,
         (_, ["cancelled", token]) => {
@@ -163,7 +167,7 @@ fn shop(c: &mut Core, r: &Req, ctx: &Ctx, cookie: Option<&str>, mut saved: Saved
     }
 }
 
-async fn checkout(slug: String, cookie: Option<String>, expected_total: Option<i64>, ctx: &Arc<Ctx>) -> Resp {
+async fn checkout(slug: String, cookie: Option<String>, review: super::checkout::Review, ctx: &Arc<Ctx>) -> Resp {
     let Some(cookie) = cookie else {
         return Resp::redirect(format!("/s/{slug}/cart"));
     };
@@ -195,9 +199,14 @@ async fn checkout(slug: String, cookie: Option<String>, expected_total: Option<i
                     return Ok(Err(Resp::html(409, page)));
                 }
                 let program = c.programs.get(&c.db, store["id"].as_i64().ok_or("missing store")?)?;
-                db::begin_checkout(&mut c.db, &key, &store, &token, expected_total, |lines| {
-                    merchant::price(c.release.renderer.as_mut(), program, &store, lines)
-                })?
+                db::begin_checkout(
+                    &mut c.db,
+                    &key,
+                    &store,
+                    &token,
+                    |lines| merchant::plan(c.release.renderer.as_mut(), program, &store, lines, review.total),
+                    review.basket.as_deref(),
+                )?
             }
         };
         match outcome {

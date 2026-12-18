@@ -66,6 +66,7 @@ pub(super) struct Renderer {
     merchant_views: u64,
     merchant_checks: u64,
     cart_checks: u64,
+    checkout_checks: u64,
     payment_checks: u64,
     search_batches: u64,
     search_requests: u64,
@@ -125,6 +126,7 @@ impl Renderer {
             merchant_views: 0,
             merchant_checks: 0,
             cart_checks: 0,
+            checkout_checks: 0,
             payment_checks: 0,
             search_batches: 0,
             search_requests: 0,
@@ -191,6 +193,14 @@ impl Renderer {
         self.compare(r#"["cart/edit",[[[3,2],[4,1]],[[3,0],[4,5]]]]"#, &json!([[4, 5]]))?;
         self.compare(r#"["cart/retain",[[[3,4],[5,2]],[[3,0],[5,8]]]]"#, &json!([[5, 2]]))?;
         self.compare(r#"["cart/paid",[[[3,4],[5,2]],[[3,2],[5,2]]]]"#, &json!([[3, 2]]))?;
+        self.compare(
+            r#"["merchant/checkout",[null,{"id":0,"shipping":20},[[3,40,2,2],[4,1,1,null]],101]]"#,
+            &json!([81, 0, 20, [40, 1], ["reserve", [[3, 2], [4, 0]]]]),
+        )?;
+        self.compare(
+            r#"["merchant/checkout",[null,{"id":0},[[3,40,2,1]],80]]"#,
+            &json!([80, 0, 0, [40], ["short", 3]]),
+        )?;
         // Exercise both payment entry points without recording synthetic decisions
         // as shopper activity or contacting a provider.
         self.compare(
@@ -219,6 +229,12 @@ impl Renderer {
     ) -> Result<()> {
         self.compare(&serde_json::to_string(&(action, (before, items)))?, &json!(expected))?;
         self.cart_checks = self.cart_checks.saturating_add(1);
+        Ok(())
+    }
+
+    pub fn verify_checkout(&mut self, request: &str, expected: &Json) -> Result<()> {
+        self.verify(request, expected)?;
+        self.checkout_checks = self.checkout_checks.saturating_add(1);
         Ok(())
     }
 
@@ -319,7 +335,7 @@ impl Renderer {
     pub fn status(&self) -> Json {
         json!({"mode":"process","pid":self.worker.as_ref().map(|w| w.child.id()),
                "search_batches":self.search_batches,"search_requests":self.search_requests,
-               "cart_checks":self.cart_checks,"payment_checks":self.payment_checks,"merchant_views":self.merchant_views,"merchant_checks":self.merchant_checks,
+               "checkout_checks":self.checkout_checks,"cart_checks":self.cart_checks,"payment_checks":self.payment_checks,"merchant_views":self.merchant_views,"merchant_checks":self.merchant_checks,
                "classic_views":self.classic_views,"classic_changes":self.classic_changes,
                "renders":self.rendered,"restarts":self.restarts,"sha256":self.digest})
     }

@@ -1396,6 +1396,108 @@ fn mock_payments_run_the_whole_flow_without_stripe() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn checkout_rechecks_the_reviewed_items_when_the_total_is_unchanged() {
+    let (dir, port) = setup("review", &stripe_double());
+    for key in ["stripe.key", "stripe-webhook.secret"] {
+        fs::remove_file(dir.join(key)).unwrap();
+    }
+    fs::write(
+        dir.join("bazaar.json"),
+        json!({"public_url":format!("http://127.0.0.1:{port}"),"payments":"mock"}).to_string(),
+    )
+    .unwrap();
+    let app = start(&dir, THEME, port);
+    let mut merchant = Browser::new(&app.base);
+    let mut buyer = Browser::new(&app.base);
+    merchant.post(
+        "/signup",
+        &[
+            ("name", "Display"),
+            ("slug", "display"),
+            ("email", "display@example.org"),
+            ("password", "example password 1234"),
+        ],
+    );
+    let csrf = merchant.get("/admin").csrf();
+    for title in ["Print", "Frame"] {
+        assert_eq!(
+            merchant
+                .post(
+                    "/admin/products/new",
+                    &[
+                        ("csrf", &csrf),
+                        ("title", title),
+                        ("art", "grid"),
+                        ("status", "active"),
+                        ("vid", ""),
+                        ("vname", ""),
+                        ("vprice", "40"),
+                        ("vstock", "1"),
+                    ]
+                )
+                .status,
+            303
+        );
+    }
+    let form = |cart: &Page| {
+        let (_, tail) = cart
+            .body
+            .split_once("name=review value=\"")
+            .expect("checkout review");
+        tail.split_once('"').unwrap().0.to_owned()
+    };
+    let checkout = "/s/display/checkout";
+    let cart = "/s/display/cart";
+    let add = "/s/display/cart/add";
+    assert_eq!(buyer.post(add, &[("variant", "1")]).status, 303);
+    let original = form(&buyer.get(cart));
+    assert_eq!(original.len(), 64);
+    for invalid in [
+        vec![("total", "")],
+        vec![("total", "4e3")],
+        vec![("total", "-1")],
+        vec![("total", "9223372036854775808")],
+        vec![("total", "4500"), ("total", "4500")],
+        vec![("total", "4500"), ("review", "short")],
+        vec![("review", &original)],
+        vec![
+            ("total", "4500"),
+            ("review", &original),
+            ("review", &original),
+        ],
+    ] {
+        assert_eq!(buyer.post(checkout, &invalid).status, 422);
+    }
+    let mut second = buyer.clone();
+    assert_eq!(second.post(cart, &[("remove", "1")]).status, 303);
+    assert_eq!(second.post(add, &[("variant", "2")]).status, 303);
+    let stale = buyer.post(checkout, &[("total", "4500"), ("review", &original)]);
+    assert_eq!(stale.status, 409);
+    assert!(stale.body.contains("Your cart changed.") && stale.body.contains("Frame"));
+    let updated = form(&stale);
+    assert_ne!(original, updated);
+    let db = rusqlite::Connection::open(dir.join("bazaar.sqlite3")).unwrap();
+    let count = |sql| db.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap();
+    assert_eq!(count("SELECT COUNT(*) FROM orders"), 0);
+    assert_eq!(count("SELECT SUM(stock) FROM variants"), 2);
+    assert_eq!(count("SELECT next_order FROM stores"), 1001);
+    let go = buyer.post(checkout, &[("total", "4500"), ("review", &updated)]);
+    assert_eq!(go.status, 303);
+    assert!(
+        buyer
+            .get(go.location().strip_prefix(&app.base).unwrap())
+            .body
+            .contains("Frame")
+    );
+    assert_eq!(count("SELECT variant FROM order_items"), 2);
+    assert_eq!(count("SELECT stock FROM variants WHERE id=1"), 1);
+    assert_eq!(count("SELECT stock FROM variants WHERE id=2"), 0);
+    drop(db);
+    drop(app);
+    fs::remove_dir_all(dir).unwrap();
+}
+
 fn revision(page: &Page) -> String {
     let (_, tail) = page
         .body

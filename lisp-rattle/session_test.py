@@ -185,7 +185,7 @@ for i in range(3, len(rows)):
     if rows[i] != ["error"]:
         assert rows[i][0] == requests[i][0]
         rows[i] = rows[i][1]
-assert rows[2][0] == 9 and len(rows[2][1]) > 100 and rows[2][-5:] == ["classic/2", "merchant/1", "search/1", "payments/1", "cart/2"] and rows[3] == "ready"
+assert rows[2][0] == 9 and len(rows[2][1]) > 100 and rows[2][-6:] == ["classic/2", "merchant/1", "search/1", "payments/1", "cart/2", "checkout/1"] and rows[3] == "ready"
 assert rows[4] == home.rstrip("\n") and rows[5] == [200, "search keeps its release"], result.stderr
 assert rows[6:8] == [["error"], ["error"]] and rows[8] == rows[4]
 assert rows[9] == rows[10] == [303, "/classic/cart", basket]
@@ -296,3 +296,38 @@ replies = [json.loads(line) for line in result.stdout.splitlines()][1:]
 assert replies[:3] == [[1, [[3, 2]]], [2, [[4, 7]]], [3, [[1, 2]]]], result.stderr
 assert replies[3:-1] == [["error"]] * 5 and replies[-1] == [9, [[1, 99]] + full[1:]]
 print("Native cart add, quantity edits, receipt deduction, row limits and rejection recovery passed")
+
+def checkout(rows, expected=None, program=None):
+    return ["merchant/checkout", [program, shop_a, rows, expected]]
+
+
+basket = [[10, 1999, 2, 2]]
+unlimited = [[9, 101, 2, None], [2, 200, 1, 5]]
+plans = [
+    checkout(basket, 3400, summer),
+    checkout(unlimited, 902),
+    checkout([[10, 1999, 2, 1]], 3400, summer),
+    checkout(basket, 3401, summer),
+    checkout([[1, 10_000_000, 10, None]]),
+    checkout([]),
+    checkout(basket * 2), checkout([[1, 25, 1, -1]]), checkout([[1, 25, 0, None]]),
+    checkout([[1, 25, 100, None]]), checkout([[i, 101, 1, 1] for i in range(1, 52)]),
+    checkout([[1, 25, 1, "unknown"]]), checkout(basket, -1), checkout(basket, "3400"),
+    checkout([[2, 1, 1, 0], [3, 1, 1, None]], 502),
+    checkout(basket, 3400, summer),
+]
+messages = [setup] + [[i, cmd] for i, cmd in enumerate(plans, 1)]
+result = subprocess.run([binary, "renderer"], input="".join(json.dumps(c) + "\n" for c in messages),
+                        capture_output=True, text=True, timeout=30, check=True)
+replies = [json.loads(line) for line in result.stdout.splitlines()][1:]
+assert replies[:6] == [
+    [1, [3400, 598, 0, [1700], ["reserve", [[10, 2]]]]],
+    [2, [402, 0, 500, [101, 200], ["reserve", [[9, 0], [2, 1]]]]],
+    [3, [3400, 598, 0, [1700], ["short", 10]]],
+    [4, [3400, 598, 0, [1700], "changed"]],
+    [5, [100_000_000, 0, 0, [10_000_000], "large"]],
+    [6, [0, 0, 0, [], "empty"]],
+], replies[:6]
+assert replies[6:14] == [["error"]] * 8, replies[6:14]
+assert replies[14:] == [[15, [2, 0, 500, [1, 1], ["short", 2]]], [16, replies[0][1]]]
+print("Checkout stock, unlimited inventory, exact units, stale price and invalid baskets passed")

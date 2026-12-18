@@ -196,12 +196,20 @@ with subprocess.Popen([{str(worker)!r}, "renderer"], stdin=subprocess.PIPE, stdo
             seq, result = json.loads(reply)
             result[1] += 1
             reply = json.dumps([seq, result], separators=(",", ":")).encode() + b"\\n"
-        if b'"merchant/quote"' in line and fault.exists():
-            assert fault.read_text() == "unit"
-            fault.unlink()
-            seq, result = json.loads(reply)
-            result[3][0] += 1
-            reply = json.dumps([seq, result], separators=(",", ":")).encode() + b"\\n"
+        if b'"merchant/checkout"' in line:
+            seq, (op, (source, store, rows, expected)) = json.loads(line)
+            if store["id"]:
+                assert rows == [[1,1999,2,5]] and expected == 3400
+                assert b"bz_cart" not in line and b"shop@example.test" not in line
+            if fault.exists() and fault.read_text() in ("unit", "reserved", "variant", "probe-stock"):
+                mode = fault.read_text()
+                fault.unlink()
+                seq, result = json.loads(reply)
+                if mode == "unit":
+                    result[3][0] += 1
+                else:
+                    result[4][1][0][int(mode == "reserved")] += 1
+                reply = json.dumps([seq, result], separators=(",", ":")).encode() + b"\\n"
         if b'"classic/search"' in line and fault.exists():
             action = fault.read_text()
             fault.unlink()
@@ -282,15 +290,24 @@ with subprocess.Popen([{str(worker)!r}, "renderer"], stdin=subprocess.PIPE, stdo
         assert b"$34.00" in request("/s/kiln/cart", buyer)[0]
         before = control("status")["renderer"]
         assert before["merchant_views"] == 2 and before["merchant_checks"] == 1
-        # Simulate a wrong unit price even though all three quote totals match.
-        fault.write_text("unit")
-        request("/s/kiln/checkout", buyer, "total=3400", 500)
-        assert not fault.exists() and control("status")["renderer"]["pid"] is None
-        with closing(sqlite3.connect(directory / "bazaar.sqlite3")) as db:
-            assert db.execute("SELECT count(*) FROM orders").fetchone() == (0,)
-            assert db.execute("SELECT stock FROM variants").fetchone() == (5,)
+        # Keep totals intact while altering one price, stock count or variant.
+        for action in ("unit", "reserved", "variant"):
+            fault.write_text(action)
+            request("/s/kiln/checkout", buyer, "total=3400", 500)
+            state = control("status")["renderer"]
+            assert not fault.exists() and state["pid"] is None and state["checkout_checks"] == 0
+            with closing(sqlite3.connect(directory / "bazaar.sqlite3")) as db:
+                assert db.execute("SELECT count(*) FROM orders").fetchone() == (0,)
+                assert db.execute("SELECT next_order FROM stores").fetchone() == (1001,)
+                assert db.execute("SELECT stock FROM variants").fetchone() == (5,)
         request("/s/kiln/checkout", buyer, "total=3400")
         assert control("status")["renderer"]["merchant_checks"] == 2
+        assert control("status")["renderer"]["checkout_checks"] == 1
+        fault.write_text("probe-stock")
+        failed = subprocess.run([host, "probe", directory], capture_output=True, timeout=12)
+        assert failed.returncode != 0 and not fault.exists() and control("status")["renderer"]["pid"] is None
+        assert control("probe")["ready"] and control("status")["renderer"]["checkout_checks"] == 1
+        print("Checkout rejected wrong price, variant and stock counts without opening an order")
         editor = "bz_session=" + session_key
         page = request("/admin/design", editor)[0].decode()
         revision = re.search(r'name=revision value="([^"]+)"', page).group(1)

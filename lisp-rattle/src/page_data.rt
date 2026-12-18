@@ -1,4 +1,4 @@
-//! Read-only page inputs for standalone rendering.
+//! Immutable Lisp page data for standalone rendering.
 pub use crate::{Value as Json, escape_html};
 
 pub fn asset_url(path: &str) -> &str {
@@ -21,4 +21,34 @@ pub fn boolean(row: &Json, key: &str) -> Option<bool> {
     row.as_object()
         .and_then(|m| m.get(key))
         .and_then(Json::as_bool)
+}
+
+pub fn object<const N: usize>(fields: [(&str, Json); N]) -> Json {
+    Json::object(fields.into_iter().map(|(k, v)| (k.to_owned(), v)).collect())
+}
+
+pub fn put(row: &mut Json, key: &str, value: Json) {
+    let mut fields = row.as_object().cloned().unwrap_or_default();
+    fields.insert(key.into(), value);
+    *row = Json::object(fields);
+}
+
+pub fn take_products(row: &mut Json) -> Option<Vec<Json>> {
+    array(row, "products").map(<[Json]>::to_vec)
+}
+
+pub fn string(s: &str) -> Json {
+    Json::string(s)
+}
+pub fn integer(n: usize) -> Json {
+    Json::int(n as i64)
+}
+pub fn flag(b: bool) -> Json {
+    Json::boolean(b)
+}
+pub fn list(items: Vec<Json>) -> Json {
+    Json::list(items)
+}
+pub fn optional(s: Option<String>) -> Json {
+    s.as_deref().map(string).unwrap_or_else(Json::nil)
 }

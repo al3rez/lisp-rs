@@ -44,9 +44,15 @@ Set `socket` to the path printed in the first terminal. The server listens on lo
 END
 ```
 
+`catalog MERCHANT` accepts a JSON object containing a store, up to 200 products, optional query fields and saved product IDs on stdin. It applies the merchant program, ranks featured items, paginates and adds captions. Pipe its result to the theme renderer.
+
+```sh
+"$bin" catalog examples/bazaar/summer.lisp < catalog.json | "$bin" render examples/bazaar/theme.lisp home
+```
+
 `render THEME VIEW` takes an object with `store` and `data` on stdin. It runs the release check and prints rendered HTML. `orders FILE` takes an object with `store` and `orders`. `offer FILE CENTS UNITS` evaluates a restricted merchant promotion. [The executable examples](session_test.py) cover all of these commands and reload a running shop.
 
-The [Cargo adapter](../crates/lisp/src/lib.rs) compiles the shared modules with rustc and uses `checked_sub` for the contracted debit. Cargo also builds the existing operational host. It still owns SQLite, backup and restore, etcd, HTTP admission, TLS clients, authentication, asset packaging, catalog queries, payment transport and the mock processor. The Rattle CLI does not replace those services. It rejects `LISP_MAX_AS_MIB` because the host memory limiter is unavailable there. Rattle panics abort the process. Keep untrusted workloads isolated and keep using the existing service for durable state.
+The [Cargo adapter](../crates/lisp/src/lib.rs) compiles the shared modules with rustc and uses `checked_sub` for the contracted debit. Cargo also builds the existing operational host. It still owns SQLite, backup and restore, etcd, HTTP admission, TLS clients, authentication, asset packaging, database queries, payment transport and the mock processor. The Rattle CLI does not replace those services. It rejects `LISP_MAX_AS_MIB` because the host memory limiter is unavailable there. Rattle panics abort the process. Keep untrusted workloads isolated and keep using the existing service for durable state.
 
 ## Build and check with Rattle
 

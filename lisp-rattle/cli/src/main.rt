@@ -1,15 +1,15 @@
 #![dialect(Rust)]
 
-mod live;
-mod session;
-
-use lisp_rattle::Image;
-use std::env;
-use std::path::Path;
 mod console;
 mod control;
+mod live;
 mod metrics;
+mod session;
+
 use console::{Fallible, SOURCE_LIMIT, repl, source};
+use lisp_rattle::{Image, Value};
+use std::env;
+use std::path::Path;
 
 fn main() {
     if let Err(problem) = run() {
@@ -26,14 +26,19 @@ fn run() -> Fallible<()> {
         );
     }
     let args: Vec<String> = env::args().skip(1).collect();
-    let usage = "Usage: lisp-rattle [FILE|-] | serve FILE SOCKET | send SOCKET | app FILE | metrics SOCKET | render THEME VIEW | orders FILE | offer FILE CENTS UNITS";
+    let usage = "Usage: lisp-rattle [FILE|-] | serve FILE SOCKET | send SOCKET | app FILE | metrics SOCKET | catalog MERCHANT | render THEME VIEW | orders FILE | offer FILE CENTS UNITS";
     match args.as_slice() {
         [] => repl(&mut Image::new())?,
         [flag] if flag == "--help" || flag == "-h" => println!("{usage}"),
         [file] => println!("{}", Image::new().eval(file, &source(file)?)?),
         [cmd, file] if cmd == "app" && file != "-" => session::serve(source(file)?)?,
+        [cmd, file] if cmd == "catalog" && file != "-" => {
+            let source = source(file)?;
+            let mut program = lisp_rattle::merchant::Program::compile(&source)?;
+            println!("{}", catalog(&mut program)?.to_json()?);
+        }
         [cmd, file, view] if cmd == "render" && file != "-" => {
-            use lisp_rattle::{Value, theme};
+            use lisp_rattle::theme;
             let draft = theme::Draft::compile(Image::new(), &source(file)?, 1)?;
             let mut theme = draft.finish("theme.css", "/admin/design.css")?;
             let input = Value::from_json(&source("-")?)?;
@@ -49,7 +54,7 @@ fn run() -> Fallible<()> {
             );
         }
         [cmd, file] if cmd == "orders" => {
-            use lisp_rattle::{Value, pages};
+            use lisp_rattle::pages;
             let data = Value::from_json(&source(file)?)?;
             let fields = data.as_object().ok_or("expected store and orders")?;
             let store = fields.get("store").ok_or("expected store")?;
@@ -82,4 +87,51 @@ fn run() -> Fallible<()> {
         _ => return Err(usage.into()),
     }
     Ok(())
+}
+
+fn catalog(program: &mut lisp_rattle::merchant::Program) -> Fallible<Value> {
+    use lisp_rattle::catalog::{Browse, Saved, catalog};
+    let input = Value::from_json(&source("-")?)?;
+    let fields = input.as_object().ok_or("expected catalog object")?;
+    let mut store = fields
+        .get("store")
+        .and_then(Value::as_object)
+        .ok_or("expected store")?
+        .clone();
+    let slug = store
+        .get("slug")
+        .and_then(Value::as_str)
+        .ok_or("expected store slug")?;
+    let products = fields
+        .get("products")
+        .and_then(Value::as_list)
+        .ok_or("expected products")?;
+    if products.len() > 200 || products.iter().any(|p| p.as_object().is_none()) {
+        return Err("expected up to 200 product objects".into());
+    }
+    let saved = Saved::read(fields.get("saved").and_then(Value::as_str));
+    let mut params = Vec::new();
+    if let Some(query) = fields.get("query") {
+        for (key, value) in query.as_object().ok_or("expected query object")? {
+            params.push((
+                key.clone(),
+                value.as_str().ok_or("expected query text")?.into(),
+            ));
+        }
+    }
+    let mut data = Browse::read(&params, slug).data(products.to_vec(), &saved);
+    catalog(Some(program), &Value::object(store.clone()), &mut data)?;
+    for key in ["query", "saved", "banner_html"] {
+        if let Some(value) = data.as_object().and_then(|row| row.get(key)) {
+            store.insert(key.into(), value.clone());
+        }
+    }
+    Ok(Value::object(
+        [
+            ("store".into(), Value::object(store)),
+            ("data".into(), data),
+        ]
+        .into_iter()
+        .collect(),
+    ))
 }

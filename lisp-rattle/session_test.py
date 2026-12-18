@@ -63,3 +63,26 @@ home = subprocess.check_output([binary, "render", "examples/bazaar/theme.lisp", 
 assert all(t in home for t in ["Sample &lt;Shop&gt;", "Mug &lt;one&gt;", "$18.00", "theme.css"])
 assert "Mug <one>" not in home
 print("Bazaar theme validation and storefront rendering passed")
+
+
+def catalog(query):
+    products = [dict(item, id=i, title=f"Item {i}", price_from=3000 + i) for i in range(1, 18)]
+    products.append(dict(item, id=18, title="茶 & 50%+"))
+    payload = {"store": store, "products": products, "query": query, "saved": "3.18"}
+    return json.loads(subprocess.check_output(
+        [binary, "catalog", "examples/bazaar/summer.lisp"], text=True, input=json.dumps(payload)))
+
+
+first = catalog({})
+assert [p["id"] for p in first["data"]["featured"]] == [18]
+assert first["data"]["next"] == 2 and len(first["data"]["products"]) == 15
+assert [p["id"] for p in catalog({"page": "2"})["data"]["products"]] == [16, 17]
+saved = catalog({"view": "saved", "sort": "high"})
+assert [p["id"] for p in saved["data"]["products"]] == [3, 18]
+search = catalog({"q": "茶 & 50%+", "ignore": "X"})
+assert search["data"]["suffix"] == "?q=%E8%8C%B6+%26+50%25%2B&page=1"
+assert search["data"]["count"] == 1
+html = subprocess.check_output([binary, "render", "examples/bazaar/theme.lisp", "home"],
+                               text=True, input=json.dumps(first))
+assert "Summer sale" in html and "Ready to ship" in html
+print("Catalog selection, links, pagination and merchant theme rendering passed")

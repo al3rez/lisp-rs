@@ -20,6 +20,7 @@ macro_rules! on_owner {
 mod accounts;
 mod admin;
 mod assets;
+#[path = "../../../../../../lisp-rattle/src/catalog.rt"]
 mod catalog;
 mod classic;
 mod db;

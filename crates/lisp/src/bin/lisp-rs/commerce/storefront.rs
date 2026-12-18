@@ -104,7 +104,7 @@ fn shop(c: &mut Core, r: &Req, ctx: &Ctx, cookie: Option<&str>, mut saved: Saved
             page(c, 200, "closed", json!({}))
         };
     }
-    let browse = Browse::read(r, slug);
+    let browse = Browse::read(&r.query, slug);
     match (post, rest) {
         (true, ["save", handle]) => {
             let Some(p) = db::product_by_handle(&c.db, id, handle)? else {

@@ -46,7 +46,7 @@ pub fn put(row: &mut Json, key: &str, value: Json) {
 }
 
 pub fn take_products(row: &mut Json) -> Option<Vec<Json>> {
-    array(row, "products").map(<[Json]>::to_vec)
+    array(row, "products").map(|products| products.to_vec())
 }
 
 pub fn string(s: &str) -> Json {

@@ -125,7 +125,7 @@ pub fn serve(mut image: Image, path: &str) -> io::Result<()> {
         let result = match action {
             Action::Request(path) => image.call("user/handle", &[Value::string(&path)]).map(|v| {
                 v.as_str()
-                    .map(str::to_owned)
+                    .map(String::from)
                     .unwrap_or_else(|| v.to_string())
             }),
             Action::Reload(source) if source.trim() == "LISP/1 METRICS" => {

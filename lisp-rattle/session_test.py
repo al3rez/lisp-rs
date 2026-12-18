@@ -185,7 +185,7 @@ for i in range(3, len(rows)):
     if rows[i] != ["error"]:
         assert rows[i][0] == requests[i][0]
         rows[i] = rows[i][1]
-assert rows[2][0] == 9 and len(rows[2][1]) > 100 and rows[2][-5:] == ["classic/2", "merchant/1", "search/1", "payments/1", "cart/1"] and rows[3] == "ready"
+assert rows[2][0] == 9 and len(rows[2][1]) > 100 and rows[2][-5:] == ["classic/2", "merchant/1", "search/1", "payments/1", "cart/2"] and rows[3] == "ready"
 assert rows[4] == home.rstrip("\n") and rows[5] == [200, "search keeps its release"], result.stderr
 assert rows[6:8] == [["error"], ["error"]] and rows[8] == rows[4]
 assert rows[9] == rows[10] == [303, "/classic/cart", basket]

@@ -189,6 +189,7 @@ impl Renderer {
         })?;
         self.compare(r#"["cart/add",[[[3,98]],[[3,2]]]]"#, &json!([[3, 99]]))?;
         self.compare(r#"["cart/edit",[[[3,2],[4,1]],[[3,0],[4,5]]]]"#, &json!([[4, 5]]))?;
+        self.compare(r#"["cart/retain",[[[3,4],[5,2]],[[3,0],[5,8]]]]"#, &json!([[5, 2]]))?;
         self.compare(r#"["cart/paid",[[[3,4],[5,2]],[[3,2],[5,2]]]]"#, &json!([[3, 2]]))?;
         // Exercise both payment entry points without recording synthetic decisions
         // as shopper activity or contacting a provider.

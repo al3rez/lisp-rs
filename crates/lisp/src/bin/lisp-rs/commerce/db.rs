@@ -165,6 +165,17 @@ pub fn upgrade(db: &mut Connection) -> Result<()> {
         check(&tx)?;
         tx.commit()?;
     }
+    // Additive companion table. Historical receipts and stock reservations
+    // remain immutable. A zero here survives removal and later re-addition.
+    if (1..=SCHEMA).contains(&version) {
+        db.execute_batch(
+            "CREATE TABLE IF NOT EXISTS cart_deductions(
+            order_id INTEGER NOT NULL REFERENCES orders(id) ON DELETE CASCADE,
+            variant INTEGER NOT NULL REFERENCES variants(id) ON DELETE CASCADE,
+            units INTEGER NOT NULL CHECK(units BETWEEN 0 AND 99),
+            PRIMARY KEY(order_id,variant))",
+        )?;
+    }
     Ok(())
 }
 
@@ -392,7 +403,41 @@ read!(cart_store(db, key: &str) -> Option<i64>,
 read!(cart_rows(db, token: &str) -> Vec<cart::Row>,
     many "SELECT variant,quantity FROM cart_items WHERE cart=? ORDER BY variant LIMIT 51", |r| r.try_into());
 read!(receipt_rows(db, order: i64) -> Vec<cart::Row>,
-    many "SELECT variant,quantity FROM order_items WHERE order_id=? AND variant IS NOT NULL ORDER BY variant LIMIT 51", |r| r.try_into());
+    many "SELECT i.variant,COALESCE(d.units,i.quantity) FROM order_items i
+          LEFT JOIN cart_deductions d ON d.order_id=i.order_id AND d.variant=i.variant
+          WHERE i.order_id=? AND i.variant IS NOT NULL AND COALESCE(d.units,1)>0 ORDER BY i.variant LIMIT 51", |r| r.try_into());
+
+fn units(rows: &[cart::Row], id: i64) -> Option<i64> {
+    rows.binary_search_by_key(&id, |r| r.0).ok().map(|i| rows[i].1)
+}
+
+// The same cart can change while a hosted checkout is in progress. Track
+// reductions separately from the receipt so later additions survive payment.
+fn retain_original(tx: &Transaction, worker: Option<&mut Renderer>, key: &str, edits: &[cart::Row]) -> Result<()> {
+    let order: Option<i64> = tx
+        .prepare_cached("SELECT id FROM orders WHERE cart=? AND status='pending'")?
+        .query_row([key], |r| r.get(0))
+        .optional()?;
+    let Some(order) = order else { return Ok(()) };
+    let previous = receipt_rows(tx, order)?;
+    let retained = cart::change(cart::RETAIN, &previous, edits)?;
+    if let Some(worker) = worker {
+        worker.verify_cart(cart::RETAIN, &previous, edits, &retained)?;
+    }
+    for (id, n) in previous {
+        let remaining = units(&retained, id).unwrap_or(0);
+        if remaining < n {
+            let changed = tx
+                .prepare_cached(
+                    "INSERT INTO cart_deductions VALUES(?,?,?)
+                ON CONFLICT(order_id,variant) DO UPDATE SET units=excluded.units",
+                )?
+                .execute(params![order, id, remaining])?;
+            fail_if!(changed != 1, "cart deduction write failed");
+        }
+    }
+    Ok(())
+}
 
 // Only the authenticated cart key is used for storage. The worker sees
 // ordered numeric rows and never chooses a store, cart token or SQL key.
@@ -413,8 +458,8 @@ fn apply_cart(
         worker.verify_cart(action, &before, items, &next)?;
     }
     for &(id, _) in items {
-        let old = before.binary_search_by_key(&id, |r| r.0).ok().map(|i| before[i].1);
-        let new = next.binary_search_by_key(&id, |r| r.0).ok().map(|i| next[i].1);
+        let old = units(&before, id);
+        let new = units(&next, id);
         if old == new {
             continue;
         }
@@ -430,7 +475,7 @@ fn apply_cart(
 
 pub fn edit_cart(
     db: &mut Connection,
-    worker: Option<&mut Renderer>,
+    mut worker: Option<&mut Renderer>,
     key: &str,
     store: i64,
     action: &str,
@@ -457,6 +502,9 @@ pub fn edit_cart(
         return Ok(true);
     }
     fail_if!(owner != Some(store), "cart store mismatch");
+    if action == cart::EDIT {
+        retain_original(&tx, worker.as_deref_mut(), key, items)?;
+    }
     if !apply_cart(&tx, worker, key, action, items)? {
         return Ok(false);
     }
@@ -587,6 +635,7 @@ pub fn expire(db: &mut Connection, order: i64, session: Option<&str>) -> Result<
              SELECT variant FROM order_items WHERE order_id=? AND reserved>0)",
         params![order, order],
     )?;
+    tx.execute("DELETE FROM cart_deductions WHERE order_id=?", [order])?;
     tx.commit()?;
     Ok(true)
 }
@@ -638,6 +687,7 @@ pub fn mark_paid(
         fail_if!(owner.is_some_and(|id| id != store), "receipt cart store mismatch");
         let receipt = receipt_rows(&tx, id)?;
         apply_cart(&tx, worker, &key, cart::PAID, &receipt)?;
+        tx.execute("DELETE FROM cart_deductions WHERE order_id=?", [id])?;
     }
     tx.commit()?;
     Ok(Ok(true))
@@ -818,6 +868,55 @@ mod tests {
         db.execute_batch("DROP TRIGGER fail_second").unwrap();
         assert!(edit_cart(&mut db, None, "a", 1, cart::EDIT, &[(1, 0), (2, 3), (3, 4)]).unwrap());
         assert_eq!(cart_rows(&db, "a").unwrap(), [(2, 3)]);
+    }
+
+    #[test]
+    fn expiry_restores_reserved_stock_and_keeps_the_edited_cart() {
+        let mut db = pending(1);
+        db.execute_batch(
+            "INSERT INTO carts VALUES('a',1,0);
+            INSERT INTO cart_items VALUES('a',1,2);
+            UPDATE orders SET cart='a',session='cs_one' WHERE id=1;
+            INSERT INTO order_items VALUES(1,1,'v',50,2,2);",
+        )
+        .unwrap();
+        edit_cart(&mut db, None, "a", 1, cart::EDIT, &[(1, 1)]).unwrap();
+        assert_eq!(receipt_rows(&db, 1).unwrap(), [(1, 1)]);
+        assert!(expire(&mut db, 1, Some("cs_one")).unwrap());
+        assert!(!expire(&mut db, 1, Some("cs_one")).unwrap());
+        assert_eq!(cart_rows(&db, "a").unwrap(), [(1, 1)]);
+        assert_eq!(receipt_rows(&db, 1).unwrap(), [(1, 2)]);
+        assert_eq!(db.query_row("SELECT stock FROM variants WHERE id=1", [], |r| r.get::<_, i64>(0)).unwrap(), 2);
+    }
+
+    #[test]
+    fn pending_reductions_survive_reopen_without_changing_receipts() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("cart.db");
+        let db = pending(1);
+        db.execute_batch(
+            "INSERT INTO variants(product,position,name,price,stock) VALUES(1,2,'other',100,5);
+            INSERT INTO carts VALUES('a',1,0);
+            INSERT INTO cart_items VALUES('a',1,2),('a',2,2);
+            UPDATE orders SET cart='a',session='cs_one' WHERE id=1;
+            INSERT INTO order_items VALUES(1,1,'v',25,2,2),(1,2,'other',25,2,2);",
+        )
+        .unwrap();
+        db.execute("VACUUM INTO ?", [path.to_str().unwrap()]).unwrap();
+        let mut db = Connection::open(&path).unwrap();
+        edit_cart(&mut db, None, "a", 1, cart::EDIT, &[(1, 0), (2, 1)]).unwrap();
+        edit_cart(&mut db, None, "a", 1, cart::ADD, &[(1, 1)]).unwrap();
+        edit_cart(&mut db, None, "a", 1, cart::EDIT, &[(1, 2), (2, 4)]).unwrap();
+        drop(db);
+        let mut db = Connection::open(&path).unwrap();
+        upgrade(&mut db).unwrap();
+        assert_eq!(receipt_rows(&db, 1).unwrap(), [(2, 1)]);
+        let paid = Paid { amount: 100, currency: "usd", email: "", ship_to: "", payment_intent: "pi_one" };
+        assert!(mark_paid(&db, None, "cs_one", &paid).unwrap().unwrap());
+        assert!(!mark_paid(&db, None, "cs_one", &paid).unwrap().unwrap());
+        assert_eq!(cart_rows(&db, "a").unwrap(), [(1, 2), (2, 3)]);
+        assert_eq!(receipt_rows(&db, 1).unwrap(), [(1, 2), (2, 2)]);
+        assert_eq!(db.query_row("SELECT COUNT(*) FROM cart_deductions", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
     }
 
     #[test]

@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 
 pub const ADD: &str = "cart/add";
 pub const EDIT: &str = "cart/edit";
+pub const RETAIN: &str = "cart/retain";
 pub const PAID: &str = "cart/paid";
 pub const MAX_LINES: usize = 50;
 pub type Row = (i64, i64);
@@ -68,8 +69,8 @@ fn valid(rows: &[Row], min: i64) -> bool {
 // consumes only the purchased units, even after subsequent additions.
 pub fn change(action: &str, before: &[Row], items: &[Row]) -> Result<Vec<Row>, &'static str> {
     if !valid(before, 1)
-        || !valid(items, if action == EDIT { 0 } else { 1 })
-        || !matches!(action, ADD | EDIT | PAID)
+        || !valid(items, if matches!(action, EDIT | RETAIN) { 0 } else { 1 })
+        || !matches!(action, ADD | EDIT | RETAIN | PAID)
         || (action == ADD && items.len() != 1)
     {
         return Err("invalid cart transition");
@@ -80,6 +81,9 @@ pub fn change(action: &str, before: &[Row], items: &[Row]) -> Result<Vec<Row>, &
         let next = match action {
             ADD => (old + count).min(99),
             EDIT if old > 0 => count,
+            // Edits during checkout can only reduce the units still owed
+            // by the original cart. Re-adding later must never restore them.
+            RETAIN => old.min(count),
             PAID => old - count,
             _ => continue,
         };

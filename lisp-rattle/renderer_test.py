@@ -169,7 +169,7 @@ with subprocess.Popen([{str(worker)!r}, "renderer"], stdin=subprocess.PIPE, stdo
         if fault.exists() and fault.read_text() == "saved" and b'"merchant/render"' in line:
             assert json.loads(line)[1][1][3][2] == "1"
             fault.unlink()
-        if any(op in line for op in (b'"cart/add"', b'"cart/edit"', b'"cart/paid"')):
+        if any(op in line for op in (b'"cart/add"', b'"cart/edit"', b'"cart/paid"', b'"cart/retain"')):
             seq, (op, (before, items)) = json.loads(line)
             for rows in (before, items):
                 assert all(len(row) == 2 and all(type(n) is int for n in row) for row in rows)
@@ -342,12 +342,21 @@ with subprocess.Popen([{str(worker)!r}, "renderer"], stdin=subprocess.PIPE, stdo
             assert db.execute("SELECT status FROM orders").fetchone() == ("pending",)
             assert db.execute("SELECT quantity FROM cart_items").fetchone() == (2,)
             assert db.execute("SELECT COUNT(*) FROM events").fetchone() == (0,)
+            fault.write_text("cart/retain")
+            request("/s/kiln/cart", buyer, "q1=2&remove=1", 500)
+            assert not fault.exists() and control("status")["renderer"]["pid"] is None
+            assert db.execute("SELECT quantity FROM cart_items").fetchall() == [(2,)]
+            assert db.execute("SELECT count(*) FROM cart_deductions").fetchone() == (0,)
+            request("/s/kiln/cart", buyer, "q1=2&remove=1")
+            assert db.execute("SELECT units FROM cart_deductions").fetchall() == [(0,)]
             request("/s/kiln/cart/add", buyer, "variant=1&quantity=1")
             deliver(*event, payload)
             deliver(*event, payload)
             assert db.execute("SELECT status FROM orders").fetchone() == ("paid",)
             assert db.execute("SELECT quantity FROM cart_items").fetchall() == [(1,)]
-            assert control("status")["renderer"]["cart_checks"] == 5
+            assert db.execute("SELECT quantity FROM order_items").fetchall() == [(2,)]
+            assert db.execute("SELECT count(*) FROM cart_deductions").fetchone() == (0,)
+            assert control("status")["renderer"]["cart_checks"] == 7
             assert db.execute("SELECT count(*) FROM events").fetchone() == (1,)
             db.execute("INSERT INTO mock_refunds(id,intent) VALUES('re_fixture','pi_fixture')")
             db.commit()
@@ -375,7 +384,7 @@ with subprocess.Popen([{str(worker)!r}, "renderer"], stdin=subprocess.PIPE, stdo
         failed = subprocess.run([host, "probe", directory], capture_output=True, timeout=12)
         assert failed.returncode and not fault.exists() and control("status")["renderer"]["pid"] is None
         assert control("probe")["ready"]
-        assert control("status")["renderer"]["cart_checks"] == 5
+        assert control("status")["renderer"]["cart_checks"] == 7
         print("Incorrect cart writes and paid deductions rolled back, new additions survived settlement")
         print("Readiness rejects a faulty refund calculation and recovers with a fresh worker")
         print("Payment and refund discrepancies blocked, private fields omitted, retries applied exactly once")

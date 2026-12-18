@@ -145,6 +145,9 @@ fn cart_transitions_bound_and_preserve_unrelated_lines() {
     for invalid in [vec![(1, 1), (1, 2)], vec![(2, 4), (1, 1)], vec![(2, 100)], vec![(1, -1)]] {
         assert!(change(EDIT, &old, &invalid).is_err());
     }
+    let kept = change(RETAIN, &old, &[(1, 0), (3, 5)]).unwrap();
+    assert_eq!(kept, vec![(3, 5)]);
+    assert_eq!(change(RETAIN, &kept, &[(1, 2), (3, 7)]).unwrap(), kept);
     assert!(change(ADD, &old, &[]).is_err());
     assert!(change(PAID, &old, &[(1, 0)]).is_err());
     assert!(change("cart/other", &old, &[]).is_err());

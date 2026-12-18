@@ -48,7 +48,7 @@ fn load(input: &Value) -> Fallible<((Theme, Catalog), String)> {
         Value::string("merchant/1"),
         Value::string("search/1"),
         Value::string("payments/1"),
-        Value::string("cart/1"),
+        Value::string("cart/2"),
     ])
     .to_json()?;
     Ok(((theme, catalog), ready))
@@ -271,7 +271,7 @@ pub fn serve() -> Fallible<()> {
         let name = entry.as_str().ok_or("expected entry point")?;
         let args = args.as_list().ok_or("expected arguments")?;
         let reply = match (name, args.len()) {
-            (cart::ADD | cart::EDIT | cart::PAID, 2) => {
+            (cart::ADD | cart::EDIT | cart::RETAIN | cart::PAID, 2) => {
                 let rows = |value: &Value| -> Fallible<Vec<cart::Row>> {
                     let list = value.as_list().filter(|a| a.len() <= cart::MAX_LINES).ok_or("invalid cart")?;
                     let mut rows = Vec::with_capacity(list.len());

@@ -27,12 +27,12 @@ pub struct Loaded {
 
 fn record(version: i64, code: &str, state: &str) -> String {
     let body = format!("{version}\n{code}\n{state}");
-    format!("LISP-IMAGE-1 {}\n{body}", sha256(&body))
+    format!("LISP-IMAGE-2 {}\n{body}", sha256(&body))
 }
 
 fn parse(record: &str) -> Fallible<(i64, &str, &str)> {
     let (header, body) = record.split_once('\n').ok_or("short image")?;
-    if header != format!("LISP-IMAGE-1 {}", sha256(body)) || record.len() > STATE_LIMIT {
+    if header != format!("LISP-IMAGE-2 {}", sha256(body)) || record.len() > STATE_LIMIT {
         return Err("invalid state record".into());
     }
     let (v, rest) = body.split_once('\n').ok_or("missing version")?;
@@ -121,7 +121,7 @@ fn create(path: &Path) -> Fallible<File> {
     Ok(file)
 }
 
-fn read_private(path: &Path, uid: u32, limit: usize) -> Fallible<String> {
+fn read_private(path: &Path, uid: u32, limit: usize) -> Fallible<(String, Stamp)> {
     let expected = stamp(path, uid)?;
     // O_NOFOLLOW | O_NONBLOCK, including the macOS portable preview.
     let flags = match std::env::consts::OS {
@@ -136,7 +136,7 @@ fn read_private(path: &Path, uid: u32, limit: usize) -> Fallible<String> {
     if identity(&file.metadata()?, uid)? != expected {
         return Err("file changed during open".into());
     }
-    Ok(console::read(file, limit)?)
+    Ok((console::read(file, limit)?, expected))
 }
 
 pub struct Disk {
@@ -209,29 +209,29 @@ impl Disk {
 
     fn stamps(&self, version: i64) -> Fallible<(Stamp, Stamp)> {
         Ok((
-            stamp(&Path::new(".").join(HEAD), self.uid)?,
-            stamp(&Path::new(".").join(bank_name(version)), self.uid)?,
+            stamp(Path::new(HEAD), self.uid)?,
+            stamp(Path::new(bank_name(version)), self.uid)?,
         ))
     }
 
-    fn read(&self, name: &str, limit: usize) -> Fallible<String> {
-        let path = Path::new(".").join(name);
-        read_private(&path, self.uid, limit)
+    fn read(&self, name: &str, limit: usize) -> Fallible<(String, Stamp)> {
+        read_private(Path::new(name), self.uid, limit)
     }
 
-    fn records(&self) -> Fallible<(String, String)> {
-        let head = self.read(HEAD, STATE_LIMIT)?;
+    fn records(&self) -> Fallible<(String, String, Stamp, Stamp)> {
+        let (head, a) = self.read(HEAD, STATE_LIMIT)?;
         let (v, _, _) = parse(&head)?;
-        Ok((head, self.read(bank_name(v), BANK_LIMIT)?))
+        let (bank, b) = self.read(bank_name(v), BANK_LIMIT)?;
+        self.guard()?;
+        Ok((head, bank, a, b))
     }
 
     pub fn load(&mut self) -> Fallible<Loaded> {
-        let (head, bank) = self.records()?;
+        let (head, bank, a, b) = self.records()?;
         let loaded = decode(&head, &bank)?;
-        let (a, b) = self.stamps(loaded.version)?;
         self.current = Some((loaded.version, sha256(&bank), a, b));
         // A killed writer can leave an incomplete stage. It is never read.
-        let stage = Path::new(".").join(STAGE);
+        let stage = Path::new(STAGE);
         match fs::symlink_metadata(&stage) {
             // Snapshot creation can be interrupted after linking the final name.
             Ok(m) if m.is_file() && private(&m, self.uid) && m.nlink() <= 2 => {
@@ -242,11 +242,12 @@ impl Disk {
             Err(e) => return Err(e.into()),
         }
         self.lock.sync_all()?;
+        self.guard()?;
         Ok(loaded)
     }
 
-    fn stage(&self, bytes: &str) -> Fallible<PathBuf> {
-        let path = Path::new(".").join(STAGE);
+    fn stage(&self, bytes: &str) -> Fallible<File> {
+        let path = Path::new(STAGE);
         let mut file = create(&path)?;
         if let Err(e) = file
             .write_all(bytes.as_bytes())
@@ -255,7 +256,7 @@ impl Disk {
             let _ = fs::remove_file(&path);
             return Err(e.into());
         }
-        Ok(path)
+        Ok(file)
     }
 
     pub fn publish(
@@ -282,32 +283,35 @@ impl Disk {
             bank.push_str(prior);
         }
         let check = sha256(&bank);
-        let path = self.stage(&bank)?;
-        if let Err(e) = fs::rename(&path, Path::new(".").join(bank_name(v))) {
-            let _ = fs::remove_file(path);
+        let file = self.stage(&bank)?;
+        if let Err(e) = fs::rename(STAGE, bank_name(v)) {
+            let _ = fs::remove_file(STAGE);
             return Err(e.into());
         }
         self.lock.sync_all()?;
-        self.commit(v, check, data)
+        self.commit(v, check, identity(&file.metadata()?, self.uid)?, data)
     }
 
     pub fn save(&mut self, data: &str) -> Fallible<()> {
-        let (v, check, _, _) = self.current.clone().ok_or("missing committed release")?;
-        self.commit(v, check, data)
+        let (v, check, _, bank) = self.current.clone().ok_or("missing committed release")?;
+        self.commit(v, check, bank, data)
     }
 
-    fn commit(&mut self, v: i64, check: String, data: &str) -> Fallible<()> {
+    fn commit(&mut self, v: i64, check: String, bank: Stamp, data: &str) -> Fallible<()> {
         self.guard()?;
         let head = record(v, &check, data);
         if head.len() > STATE_LIMIT {
             return Err("state exceeds record limit".into());
         }
-        let path = self.stage(&head)?;
+        let file = self.stage(&head)?;
         self.uncertain = true;
-        fs::rename(path, Path::new(".").join(HEAD))?;
+        if stamp(Path::new(bank_name(v)), self.uid)? != bank {
+            return Err("source bank changed before commit".into());
+        }
+        fs::rename(STAGE, HEAD)?;
         self.lock.sync_all()?;
-        let (a, b) = self.stamps(v)?;
-        self.current = Some((v, check, a, b));
+        let head = identity(&file.metadata()?, self.uid)?;
+        self.current = Some((v, check, head, bank));
         // A failure here leaves the session on the old version. Only a
         // fresh open can reconcile that session with the committed files.
         self.check_files()?;
@@ -316,12 +320,13 @@ impl Disk {
     }
 
     pub fn verify(&self, state: &str) -> Fallible<()> {
-        let (head, bank) = self.records()?;
+        let (head, bank, _, _) = self.records()?;
         let (v, check, _, _) = self.current.clone().ok_or("missing committed release")?;
         if head != record(v, &check, state) || sha256(&bank) != check {
             return Err("running image and storage disagree".into());
         }
-        fs::remove_file(self.stage("probe")?)?;
+        self.stage("probe")?;
+        fs::remove_file(STAGE)?;
         self.lock.sync_all()?;
         Ok(())
     }
@@ -329,20 +334,23 @@ impl Disk {
     pub fn snapshot(&self, name: &str) -> Fallible<(String, String)> {
         lisp_rattle::release::validate_snapshot_name(name)?;
         let path = format!("snapshot-{name}.image");
-        let (head, bank) = self.records()?;
+        let (head, bank, _, _) = self.records()?;
         decode(&head, &bank)?;
         let archive = format!("{}\n{head}{bank}", head.len());
         let staged = self.stage(&archive)?;
-        let result = fs::hard_link(&staged, Path::new(".").join(&path));
-        fs::remove_file(staged)?;
+        let result = fs::hard_link(STAGE, &path);
+        fs::remove_file(STAGE)?;
         result?;
         self.lock.sync_all()?;
         self.guard()?;
+        if identity(&staged.metadata()?, self.uid)? != stamp(Path::new(&path), self.uid)? {
+            return Err("snapshot changed during publication".into());
+        }
         Ok((path, sha256(&archive)))
     }
 
     pub fn restore(&mut self, snapshot: &Path, expected: &str) -> Fallible<()> {
-        let text = read_private(snapshot, self.uid, STATE_LIMIT + BANK_LIMIT + 16)?;
+        let (text, _) = read_private(snapshot, self.uid, STATE_LIMIT + BANK_LIMIT + 16)?;
         if sha256(&text) != expected {
             return Err("snapshot SHA-256 mismatch".into());
         }

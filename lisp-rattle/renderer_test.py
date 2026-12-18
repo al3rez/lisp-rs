@@ -2,6 +2,8 @@
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 import hashlib
+import hmac
+import time
 import sqlite3
 import http.client
 import json
@@ -25,11 +27,11 @@ def control(*args):
     return json.loads(subprocess.check_output([host, args[0], directory, *args[1:]], timeout=12))
 
 
-def request(path, cookie="", body=None, status=None):
+def request(path, cookie="", body=None, status=None, headers=None):
     conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
     try:
         conn.request("POST" if body else "GET", path, body=body, headers={
-            "Origin": origin, "Content-Type": "application/x-www-form-urlencoded", "Cookie": cookie,
+            "Origin": origin, "Content-Type": "application/x-www-form-urlencoded", "Cookie": cookie, **(headers or {}),
         })
         reply = conn.getresponse()
         assert reply.status == (status or (303 if body else 200)), reply.status
@@ -135,6 +137,16 @@ with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
         app.terminate()
         app.wait(timeout=12)
 
+def deliver(kind, key, data, status=200):
+    # Only the throwaway mock store and its own randomly generated secret.
+    event = json.dumps(dict(type=kind, id=key, data=dict(object=data))).encode()
+    stamp = str(int(time.time()))
+    secret = (directory / "mock-webhook.secret").read_bytes()
+    mac = hmac.digest(secret, stamp.encode() + b"." + event, "sha256").hex()
+    request("/webhooks/stripe", body=event, status=status, headers={
+        "Content-Type": "application/json", "Stripe-Signature": f"t={stamp},v1={mac}"})
+
+
 # Exercise failures after the real worker computes a checkout but before the
 # host sees a complete response. Keep all test data in a disposable directory.
 with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
@@ -157,6 +169,20 @@ with subprocess.Popen([{str(worker)!r}, "renderer"], stdin=subprocess.PIPE, stdo
         if fault.exists() and fault.read_text() == "saved" and b'"merchant/render"' in line:
             assert json.loads(line)[1][1][3][2] == "1"
             fault.unlink()
+        if b'"payment/session"' in line or b'"payment/refunds"' in line:
+            seq, (op, (total, facts)) = json.loads(line)
+            if total == 101:
+                fault.with_name(op.split("/")[1] + ".probe").touch()
+            else:
+                assert total == 3400
+                if op == "payment/session":
+                    assert facts == dict(status="complete", payment="paid", amount=3400, usd=True, intent=True)
+                else:
+                    assert facts == dict(rows=[dict(amount=3400, status="succeeded")])
+            if fault.exists() and fault.read_text() == op:
+                fault.unlink()
+                wrong = ["expired", 0] if op == "payment/session" else ["refunded", 3399]
+                reply = json.dumps([seq, wrong], separators=(",", ":")).encode() + b"\\n"
         if b'"merchant/preview"' in line and fault.exists():
             assert fault.read_text() == "draft"
             fault.unlink()
@@ -262,6 +288,59 @@ with subprocess.Popen([{str(worker)!r}, "renderer"], stdin=subprocess.PIPE, stdo
             assert not fault.exists() and control("status")["renderer"]["pid"] is None
             assert b"/classic/camera.jpg" in request("/classic/search?q=camera")[0]
         print("Mismatched and missing search replies rejected, fresh worker recovered")
+
+        # Supply provider snapshots explicitly to avoid racing the mock's background webhooks.
+        with closing(sqlite3.connect(directory / "bazaar.sqlite3")) as db:
+            session_id, payload = db.execute("SELECT id,body FROM mock_sessions").fetchone()
+            payload = dict(json.loads(payload), status="complete", payment_status="paid",
+                           payment_intent="pi_fixture", customer_details={"email": "private@example.test"})
+            event = ("checkout.session.completed", "evt_settle")
+            for invalid in [dict(payment_status="no_payment_required"), dict(payment_intent=None),
+                            dict(currency="eur"), dict(amount_total=3399), dict(status="expired")]:
+                deliver(*event, dict(payload, **invalid), 500)
+            deliver("checkout.session.expired", "evt_mixed", payload, 500)
+            deliver("checkout.session.expired", "evt_mixed",
+                    dict(payload, status="expired", payment_status="unpaid", amount_total=3300), 500)
+            assert db.execute("SELECT count(*) FROM events").fetchone() == (0,)
+            db.execute("UPDATE mock_sessions SET body=?,intent='pi_fixture' WHERE id=?",
+                       (json.dumps(payload), session_id))
+            db.commit()
+            fault.write_text("payment/session")
+            deliver(*event, payload, 500)
+            assert not fault.exists() and control("status")["renderer"]["pid"] is None
+            assert db.execute("SELECT status FROM orders").fetchone() == ("pending",)
+            assert db.execute("SELECT stock FROM variants").fetchone() == (3,)
+            assert db.execute("SELECT quantity FROM cart_items").fetchone() == (2,)
+            assert db.execute("SELECT count(*) FROM events").fetchone() == (0,)
+            deliver(*event, payload)
+            deliver(*event, payload)
+            assert db.execute("SELECT status FROM orders").fetchone() == ("paid",)
+            assert db.execute("SELECT count(*) FROM cart_items").fetchone() == (0,)
+            assert db.execute("SELECT count(*) FROM events").fetchone() == (1,)
+            db.execute("INSERT INTO mock_refunds(id,intent) VALUES('re_fixture','pi_fixture')")
+            db.commit()
+            refund = ("charge.refunded", "evt_refund", dict(payment_intent="pi_fixture"))
+            fault.write_text("payment/refunds")
+            deliver(*refund, 503)
+            assert not fault.exists() and control("status")["renderer"]["pid"] is None
+            ledger = "SELECT status,refunded_amount,refund_sync FROM orders"
+            assert db.execute(ledger).fetchone() == ("paid", 0, 1)
+            assert db.execute("SELECT count(*) FROM events").fetchone() == (1,)
+            deliver(*refund)
+            deliver(*refund)
+            assert db.execute(ledger).fetchone() == ("refunded", 3400, 0)
+            assert db.execute("SELECT count(*) FROM events").fetchone() == (2,)
+            assert control("status")["renderer"]["payment_checks"] == 2
+        assert control("probe")["ready"]
+        assert (directory / "session.probe").exists() and (directory / "refunds.probe").exists()
+        assert control("status")["renderer"]["payment_checks"] == 2
+        fault.write_text("payment/refunds")
+        failed = subprocess.run([host, "probe", directory], capture_output=True, timeout=12)
+        assert failed.returncode != 0 and not fault.exists() and control("status")["renderer"]["pid"] is None
+        assert control("probe")["ready"]
+        assert control("status")["renderer"]["payment_checks"] == 2
+        print("Readiness rejects a faulty refund calculation and recovers with a fresh worker")
+        print("Payment and refund discrepancies blocked, private fields omitted, retries applied exactly once")
     finally:
         app.terminate()
         app.wait(timeout=12)

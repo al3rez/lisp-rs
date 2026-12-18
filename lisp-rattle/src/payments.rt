@@ -2,7 +2,7 @@
 //! records and handles all network, signature and persistence operations.
 use super::{
     merchant::Program,
-    page_data::{Json, array, boolean, number, text},
+    page_data::{Json, array, boolean, flag, list, number, object, signed, string, text},
 };
 type Result<T> = std::result::Result<T, String>;
 
@@ -55,30 +55,94 @@ pub fn price(program: Option<&mut Program>, store: &Json, lines: &mut [Line]) ->
 }
 
 pub fn valid_id(id: &str, prefix: &str) -> bool {
-    id.starts_with(prefix) && id.len() <= 255 && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    id.starts_with(prefix)
+        && id.len() > prefix.len()
+        && id.len() <= 255
+        && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
 }
 
-// Webhook order is not guaranteed. Sum unique successful refunds in a
-// fresh provider response, never a delivery's cumulative amount.
-pub fn refund_totals(list: &Json, intent: &str, total: i64) -> Result<(&'static str, i64)> {
-    fail_if!(boolean(list, "has_more") != Some(false), "incomplete refund history");
-    let rows = array(list, "data").ok_or("missing refunds")?;
-    fail_if!(rows.is_empty(), "no confirmed refund record");
+// Project authenticated records onto the small set of facts that may cross
+// the worker socket. No URL, personal data, metadata or provider ID is needed.
+pub fn session_facts(session: &Json) -> Result<Json> {
+    let status = text(session, "status").ok_or("missing session status")?;
+    let payment = text(session, "payment_status").unwrap_or("");
+    fail_if!(!matches!(status, "open" | "complete" | "expired"), "unknown session status");
+    fail_if!(!matches!(payment, "" | "paid" | "unpaid" | "no_payment_required"), "unknown payment status");
+    Ok(object([
+        ("status", string(status)),
+        ("payment", string(payment)),
+        ("amount", signed(number(session, "amount_total").unwrap_or(-1))),
+        ("usd", flag(text(session, "currency") == Some("usd"))),
+        ("intent", flag(text(session, "payment_intent").is_some_and(|id| valid_id(id, "pi_")))),
+    ]))
+}
+
+// Only the host can bind a provider record to its order. Validate identity
+// and completeness before discarding the identifiers.
+pub fn refund_facts(history: &Json, intent: &str) -> Result<Json> {
+    fail_if!(!valid_id(intent, "pi_"), "invalid payment intent");
+    fail_if!(boolean(history, "has_more") != Some(false), "incomplete refund history");
+    let rows = array(history, "data").ok_or("missing refunds")?;
+    fail_if!(rows.is_empty() || rows.len() > 100, "invalid refund history length");
     let mut ids = std::collections::HashSet::new();
-    let mut pending = false;
-    let mut amount = 0i64;
+    let mut facts = Vec::with_capacity(rows.len());
     for row in rows {
         let id = text(row, "id").ok_or("missing refund id")?;
-        let cents = number(row, "amount").ok_or("missing refund amount")?;
+        let amount = number(row, "amount").ok_or("missing refund amount")?;
+        let status = text(row, "status").ok_or("missing refund status")?;
         fail_if!(
             !valid_id(id, "re_")
                 || !ids.insert(id)
                 || text(row, "currency") != Some("usd")
-                || text(row, "payment_intent") != Some(intent)
-                || cents <= 0
-                || cents > total,
+                || text(row, "payment_intent") != Some(intent),
             "invalid refund"
         );
+        facts.push(object([("amount", signed(amount)), ("status", string(status))]));
+    }
+    Ok(object([("rows", list(facts))]))
+}
+
+// The host and native worker apply this same decision to the same inputs.
+// Returning an error keeps the event retryable and preserves the reservation.
+pub fn decide(kind: &str, total: i64, facts: &Json) -> Result<(&'static str, i64)> {
+    fail_if!(total < 0, "invalid order total");
+    match kind {
+        "payment/session" => match (text(facts, "status"), text(facts, "payment")) {
+            (Some("open"), Some("unpaid" | "")) | (Some("complete"), Some("unpaid")) => Ok(("pending", 0)),
+            (Some("expired"), Some("unpaid")) => {
+                fail_if!(
+                    number(facts, "amount") != Some(total) || boolean(facts, "usd") != Some(true),
+                    "expired session does not match order"
+                );
+                Ok(("expired", 0))
+            }
+            (Some("complete"), Some(payment @ ("paid" | "no_payment_required"))) => {
+                fail_if!(
+                    number(facts, "amount") != Some(total) || boolean(facts, "usd") != Some(true),
+                    "order amount or currency mismatch"
+                );
+                fail_if!(
+                    total > 0 && (payment != "paid" || boolean(facts, "intent") != Some(true)),
+                    "missing payment for nonzero order"
+                );
+                Ok(("paid", total))
+            }
+            _ => Err("inconsistent session status".into()),
+        },
+        "payment/refunds" => refund_decision(facts, total),
+        _ => Err("unknown payment decision".into()),
+    }
+}
+
+// Recompute from the complete list regardless of webhook delivery order.
+fn refund_decision(facts: &Json, total: i64) -> Result<(&'static str, i64)> {
+    let rows = array(facts, "rows").ok_or("missing refunds")?;
+    fail_if!(rows.is_empty() || rows.len() > 100, "invalid refund history length");
+    let mut pending = false;
+    let mut amount = 0i64;
+    for row in rows {
+        let cents = number(row, "amount").ok_or("missing refund amount")?;
+        fail_if!(cents <= 0 || cents > total, "invalid refund amount");
         match text(row, "status") {
             Some("succeeded") => amount = amount.checked_add(cents).ok_or("refund overflow")?,
             Some("pending" | "requires_action") => pending = true,
@@ -97,4 +161,10 @@ pub fn refund_totals(list: &Json, intent: &str, total: i64) -> Result<(&'static 
         "failed"
     };
     Ok((state, amount))
+}
+
+// Standalone library callers can check a record without serializing the facts.
+#[allow(dead_code)]
+pub fn refund_totals(history: &Json, intent: &str, total: i64) -> Result<(&'static str, i64)> {
+    decide("payment/refunds", total, &refund_facts(history, intent)?)
 }

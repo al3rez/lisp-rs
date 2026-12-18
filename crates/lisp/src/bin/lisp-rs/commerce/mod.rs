@@ -121,7 +121,8 @@ fn build(source: &str, version: i64) -> Result<Release> {
             program.arts,
             "classic/2",
             "merchant/1",
-            "search/1"
+            "search/1",
+            "payments/1"
         ]);
         Some(renderer::Renderer::configure(
             path.into(),

@@ -118,7 +118,7 @@ page data over a private socket pair, including the data needed to display
 orders. It receives no inherited environment or database credentials.
 
 Each release loads its catalog once. The host requires matching
-`classic/2`, `merchant/1` and `search/1` capabilities, stylesheet and theme options before switching.
+`classic/2`, `merchant/1`, `search/1` and `payments/1` capabilities, stylesheet and theme options before switching.
 Deploy the host and worker as a pair. Earlier workers fail the handshake.
 
 For Classic, the worker takes path segments, ordered fields and one visitor's
@@ -150,6 +150,17 @@ and checkout require agreement with the host's independent execution of
 the shared functions. A quote includes subtotal, savings, shipping and each
 discounted unit price. Disagreement fails before reservation. Shared logic
 bugs can still affect both executions.
+
+The host authenticates checkout responses, identifies the pending order
+and checks that the refund history is complete and belongs to the original
+payment. For payment decisions it sends only the expected total, amounts,
+status fields and facts about currency and intent validity. The native
+worker and host must agree on both the state and the exact amount before
+the order can settle, expire or record refund credit. A discrepancy leaves
+the event retryable. The `probe` command runs fixed paid and partially
+refunded examples through the worker without issuing any payment request.
+Only real reconciliations increment `payment_checks`. This counter includes
+pending responses and is independent of the number of completed orders.
 
 `merchant_views` counts successful uncached merchant catalog, product and
 cart pages. `merchant_checks` counts matching quotes and draft calculations.

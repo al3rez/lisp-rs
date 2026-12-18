@@ -1,6 +1,8 @@
 //! Shopper routes, stock reservations and payment reconciliation.
 use super::catalog::{Browse, Saved};
-use super::{Core, Ctx, Json, PageKey, Req, Resp, Result, cart_key, db, field, merchant, random_token, stripe};
+use super::{
+    Core, Ctx, Json, PageKey, Req, Resp, Result, cart_key, db, field, merchant, payments, random_token, stripe,
+};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::{sync::Arc, time::Duration};
@@ -271,23 +273,32 @@ async fn checkout(slug: String, cookie: Option<String>, expected_total: Option<i
     }
 }
 
+fn decision(c: &mut Core, kind: &str, total: i64, facts: Json) -> Result<(&'static str, i64)> {
+    let expected = payments::decide(kind, total, &facts)?;
+    if let Some(worker) = c.release.renderer.as_mut() {
+        let request = serde_json::to_string(&(kind, (total, facts)))?;
+        worker.verify_payment(&request, &json!(expected))?;
+    }
+    Ok(expected)
+}
+
 /// Apply a Checkout Session read from Stripe (or from a verified webhook).
 fn apply(c: &mut Core, session: &Json) -> Result<()> {
     let Some(id) = session["id"].as_str() else {
         return Ok(());
     };
-    let order: Option<i64> =
-        rusqlite::OptionalExtension::optional(
-            c.db.query_row("SELECT id FROM orders WHERE session=?", [id], |r| r.get(0)),
-        )?;
-    let Some(order) = order else {
-        return Ok(());
-    };
-    match (session["status"].as_str(), session["payment_status"].as_str()) {
-        (Some("complete"), Some("paid" | "no_payment_required")) => {
+    let pending: Option<(i64, i64)> = rusqlite::OptionalExtension::optional(c.db.query_row(
+        "SELECT id,total FROM orders WHERE session=? AND status='pending'",
+        [id],
+        |r| r.try_into(),
+    ))?;
+    let Some((order, total)) = pending else { return Ok(()) };
+    let (outcome, amount) = decision(c, "payment/session", total, payments::session_facts(session)?)?;
+    match outcome {
+        "paid" => {
             let (email, ship_to) = super::checkout::customer(session);
             let paid = db::Paid {
-                amount: session["amount_total"].as_i64().unwrap_or(-1),
+                amount,
                 currency: session["currency"].as_str().unwrap_or(""),
                 email: &email,
                 ship_to: &ship_to,
@@ -299,12 +310,13 @@ fn apply(c: &mut Core, session: &Json) -> Result<()> {
                 Err(problem) => return Err(problem.into()),
             }
         }
-        (Some("expired"), _) => {
+        "expired" => {
             if db::expire(&mut c.db, order, Some(id))? {
                 eprintln!("event=expired order={order}");
             }
         }
-        _ => {}
+        "pending" => {}
+        _ => return Err("unexpected session decision".into()),
     }
     Ok(())
 }
@@ -391,15 +403,16 @@ pub(super) async fn sync_refund(ctx: &Arc<Ctx>, intent: &str) -> Result<&'static
         .ok_or("owner unavailable")??
         .ok_or("refund before payment")?;
     let list = stripe.refunds(intent).await?;
-    let (state, amount) = stripe::refund_totals(&list, intent, total)?;
+    let facts = payments::refund_facts(&list, intent)?;
     let key = intent.to_owned();
-    let saved = ctx
-        .owner
-        .run(move |c| db::record_refund(&c.db, &key, revision, state, amount))
+    ctx.owner
+        .run(move |c| -> Result<_> {
+            let (state, amount) = decision(c, "payment/refunds", total, facts)?;
+            fail_if!(!db::record_refund(&c.db, &key, revision, state, amount)?, "refund changed during refresh");
+            Ok(state)
+        })
         .await
-        .ok_or("owner unavailable")??;
-    fail_if!(!saved, "refund changed during refresh");
-    Ok(state)
+        .ok_or("owner unavailable")?
 }
 
 pub(super) async fn webhook(r: Req, ctx: &Arc<Ctx>) -> Resp {
@@ -440,11 +453,17 @@ pub(super) async fn webhook(r: Req, ctx: &Arc<Ctx>) -> Resp {
             return Ok(ok);
         }
         let object = &event["data"]["object"];
-        match event["type"].as_str().unwrap_or("") {
-            "checkout.session.completed" | "checkout.session.async_payment_succeeded" | "checkout.session.expired" => {
-                apply(c, object)?
-            }
-            _ => {}
+        let kind = event["type"].as_str().unwrap_or("");
+        if matches!(
+            kind,
+            "checkout.session.completed" | "checkout.session.async_payment_succeeded" | "checkout.session.expired"
+        ) {
+            let status = if kind == "checkout.session.expired" { "expired" } else { "complete" };
+            fail_if!(
+                object["status"] != status || !object["id"].as_str().is_some_and(|id| stripe::valid_id(id, "cs_")),
+                "inconsistent checkout event"
+            );
+            apply(c, object)?;
         }
         db::first_event(&c.db, &id)?;
         Ok(ok)

@@ -185,7 +185,7 @@ for i in range(3, len(rows)):
     if rows[i] != ["error"]:
         assert rows[i][0] == requests[i][0]
         rows[i] = rows[i][1]
-assert rows[2][0] == 9 and len(rows[2][1]) > 100 and rows[2][-3:] == ["classic/2", "merchant/1", "search/1"] and rows[3] == "ready"
+assert rows[2][0] == 9 and len(rows[2][1]) > 100 and rows[2][-4:] == ["classic/2", "merchant/1", "search/1", "payments/1"] and rows[3] == "ready"
 assert rows[4] == home.rstrip("\n") and rows[5] == [200, "search keeps its release"], result.stderr
 assert rows[6:8] == [["error"], ["error"]] and rows[8] == rows[4]
 assert rows[9] == rows[10] == [303, "/classic/cart", basket]
@@ -212,6 +212,32 @@ assert json.loads(result.stdout.splitlines()[1]) == [
 ], result.stderr
 assert json.loads(result.stdout.splitlines()[2]) == [2, None]
 print("Renderer handshake, restricted entry points, output parity and replayable Classic transitions passed")
+
+paid_facts = dict(status="complete", payment="paid", amount=3400, usd=True, intent=True)
+refund_rows = [dict(status="succeeded", amount=200), dict(status="requires_action", amount=3200)]
+cases = [
+    ["payment/session", [3400, paid_facts]],
+    ["payment/session", [3400, dict(paid_facts, payment="unpaid")]],
+    ["payment/session", [3400, dict(paid_facts, status="expired", payment="unpaid", intent=False)]],
+    ["payment/session", [0, dict(paid_facts, amount=0, payment="no_payment_required", intent=False)]],
+    ["payment/refunds", [3400, dict(rows=refund_rows)]],
+    ["payment/refunds", [3400, dict(rows=refund_rows[:1])]],
+    ["payment/session", [3399, paid_facts]],
+    ["payment/session", [3400, dict(paid_facts, intent=False)]],
+    ["payment/session", [3400, dict(paid_facts, payment="no_payment_required")]],
+    ["payment/session", [3400, dict(paid_facts, status="expired")]],
+    ["payment/refunds", [100, dict(rows=refund_rows)]],
+    ["payment/refunds", [3400, dict(rows=[])]],
+    ["payment/session", [3400, paid_facts]],
+]
+messages = [setup] + [[i, cmd] for i, cmd in enumerate(cases, 1)]
+result = subprocess.run([binary, "renderer"], input="".join(json.dumps(c) + "\n" for c in messages),
+                        capture_output=True, text=True, timeout=30, check=True)
+replies = [json.loads(line) for line in result.stdout.splitlines()][1:]
+assert replies[:6] == [[1, ["paid", 3400]], [2, ["pending", 0]], [3, ["expired", 0]],
+                       [4, ["paid", 0]], [5, ["pending", 200]], [6, ["partial", 200]]]
+assert replies[6:12] == [["error"]] * 6 and replies[12:] == [[13, ["paid", 3400]]]
+print("Payment decisions, invalid completion rejection and refund accounting passed")
 
 summer = Path("examples/bazaar/summer.lisp").read_text()
 shop_a = dict(store, id=1)

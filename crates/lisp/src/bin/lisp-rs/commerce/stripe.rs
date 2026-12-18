@@ -13,7 +13,9 @@ pub struct Stripe {
     webhook: Option<String>,
 }
 
-pub use super::payments::{refund_totals, valid_id};
+#[cfg(test)]
+use super::payments::refund_totals;
+pub use super::payments::valid_id;
 
 impl Stripe {
     pub fn new(base: &str, key: String, webhook: Option<String>) -> Result<Self> {

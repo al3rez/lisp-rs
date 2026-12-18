@@ -65,6 +65,7 @@ pub(super) struct Renderer {
     rendered: u64,
     merchant_views: u64,
     merchant_checks: u64,
+    payment_checks: u64,
     search_batches: u64,
     search_requests: u64,
     classic_views: u64,
@@ -122,6 +123,7 @@ impl Renderer {
             rendered: 0,
             merchant_views: 0,
             merchant_checks: 0,
+            payment_checks: 0,
             search_batches: 0,
             search_requests: 0,
             classic_views: 0,
@@ -182,14 +184,34 @@ impl Renderer {
         self.call(r#"["probe",[]]"#, |body| {
             fail_if!(body != r#""ready""#, "renderer not ready");
             Ok(())
+        })?;
+        // Exercise both live entry points without recording synthetic decisions
+        // as shopper activity or contacting a provider.
+        self.compare(
+            r#"["payment/session",[101,{"status":"complete","payment":"paid","amount":101,"usd":true,"intent":true}]]"#,
+            &json!(["paid", 101]),
+        )?;
+        self.compare(
+            r#"["payment/refunds",[101,{"rows":[{"status":"succeeded","amount":40},{"status":"pending","amount":61}]}]]"#,
+            &json!(["pending",40]),
+        )
+    }
+
+    fn compare(&mut self, request: &str, expected: &Json) -> Result<()> {
+        self.call(request, |body| {
+            fail_if!(serde_json::from_str::<Json>(body)? != *expected, "worker calculation mismatch");
+            Ok(())
         })
     }
 
+    pub fn verify_payment(&mut self, request: &str, expected: &Json) -> Result<()> {
+        self.compare(request, expected)?;
+        self.payment_checks = self.payment_checks.saturating_add(1);
+        Ok(())
+    }
+
     pub fn verify(&mut self, request: &str, expected: &Json) -> Result<()> {
-        self.call(request, |body| {
-            fail_if!(serde_json::from_str::<Json>(body)? != *expected, "merchant calculation mismatch");
-            Ok(())
-        })?;
+        self.compare(request, expected)?;
         self.merchant_checks = self.merchant_checks.saturating_add(1);
         Ok(())
     }
@@ -279,7 +301,7 @@ impl Renderer {
     pub fn status(&self) -> Json {
         json!({"mode":"process","pid":self.worker.as_ref().map(|w| w.child.id()),
                "search_batches":self.search_batches,"search_requests":self.search_requests,
-               "merchant_views":self.merchant_views,"merchant_checks":self.merchant_checks,
+               "payment_checks":self.payment_checks,"merchant_views":self.merchant_views,"merchant_checks":self.merchant_checks,
                "classic_views":self.classic_views,"classic_changes":self.classic_changes,
                "renders":self.rendered,"restarts":self.restarts,"sha256":self.digest})
     }

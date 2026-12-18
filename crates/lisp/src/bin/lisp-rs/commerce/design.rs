@@ -106,6 +106,21 @@ struct Editor<'a> {
 }
 
 impl Editor<'_> {
+    // The retry form must work even when no rendering worker is available.
+    fn unavailable(&mut self, c: &Core, nav: &Nav, draft: &Draft) -> Result<Resp> {
+        eprintln!("event=request_failed step=design_preview");
+        self.error = Some("Preview unavailable. Nothing was published. Retry your draft below.".into());
+        let controls = self.controls(c, draft, "Preview unavailable")?;
+        let form = format!(
+            r#"<form method=post action=/admin/design>{controls}
+            <label>Store name<input name=name required maxlength=60 value="{}"></label>
+            <label>Headline<input name=headline maxlength=120 value="{}"></label></form>"#,
+            e(draft.store["name"].as_str().unwrap_or_default()),
+            e(draft.store["headline"].as_str().unwrap_or_default())
+        );
+        Ok(Resp::html(503, pages::admin(nav, "Design preview", None, &form)))
+    }
+
     fn controls(&self, c: &Core, draft: &Draft, preview: &str) -> Result<String> {
         let store = &draft.store;
         let mut q =
@@ -235,29 +250,35 @@ pub fn page(c: &mut Core, nav: &Nav, r: &Req) -> Result<Resp> {
     let mut data = raw.clone();
     draft.store["release"] = c.release.version.into();
     draft.store["cart_count"] = 0.into();
-    let checked = (|| -> Result<String> {
+    let checked = (|| -> Result<_> {
         let mut program = draft.check(c)?;
         catalog(Some(&mut program), &draft.store, &mut data)?;
-        let offer = program.offer(editor.sample, editor.units)?;
-        if let Some(worker) = c.release.renderer.as_mut() {
-            let request = serde_json::to_string(&(
-                "merchant/preview",
-                (&draft.source, &draft.store, &raw, editor.sample, editor.units),
-            ))?;
-            worker.verify(&request, &json!([data, offer.percent, offer.free_shipping]))?;
-        }
-        // Exercise the customer view too, without any editing controls.
-        c.render_page("home", &draft.store, &data)?;
-        let shipping = if offer.free_shipping { 0 } else { db::shipping_for(&draft.store, editor.sample) };
-        Ok(format!("{}% off · {} shipping", offer.percent, pages::money(shipping)))
+        Ok(program.offer(editor.sample, editor.units)?)
     })();
     let preview = match checked {
-        Ok(_) if publish => {
-            draft.publish(&mut c.db, &live, version)?;
-            c.programs.invalidate(id);
-            return Ok(Resp::redirect("/admin/design?m=published"));
+        Ok(offer) => {
+            if let Some(worker) = c.release.renderer.as_mut() {
+                let request = serde_json::to_string(&(
+                    "merchant/preview",
+                    (&draft.source, &draft.store, &raw, editor.sample, editor.units),
+                ))?;
+                if worker.verify(&request, &json!([data, offer.percent, offer.free_shipping])).is_err() {
+                    return editor.unavailable(c, nav, &draft);
+                }
+            }
+            // A failed customer render must never publish the draft.
+            draft.store["banner_html"] = data["banner_html"].clone();
+            if c.render_page("home", &draft.store, &data).is_err() {
+                return editor.unavailable(c, nav, &draft);
+            }
+            if publish {
+                draft.publish(&mut c.db, &live, version)?;
+                c.programs.invalidate(id);
+                return Ok(Resp::redirect("/admin/design?m=published"));
+            }
+            let shipping = if offer.free_shipping { 0 } else { db::shipping_for(&draft.store, editor.sample) };
+            format!("{}% off · {} shipping", offer.percent, pages::money(shipping))
         }
-        Ok(text) => text,
         Err(err) => {
             editor.error = Some(err.to_string());
             data = raw;
@@ -269,6 +290,8 @@ pub fn page(c: &mut Core, nav: &Nav, r: &Req) -> Result<Resp> {
     };
     draft.store["banner_html"] = data["banner_html"].clone();
     draft.store["controls"] = editor.controls(c, &draft, &preview)?.into();
-    let html = c.render_page("home", &draft.store, &data)?;
+    let Ok(html) = c.render_page("home", &draft.store, &data) else {
+        return editor.unavailable(c, nav, &draft);
+    };
     Ok(Resp::html(if editor.error.is_some() { 422 } else { 200 }, html))
 }

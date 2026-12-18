@@ -125,7 +125,8 @@ fn shop(c: &mut Core, r: &Req, ctx: &Ctx, cookie: Option<&str>, mut saved: Saved
             let products = db::products(&c.db, id, true)?;
             let data = if c.release.program.design && c.release.renderer.is_some() {
                 let query = ["q", "category", "sort", "view", "page"].map(|key| (key, r.query(key)));
-                Json::Array(vec![Json::Array(products), json!(query), saved.encoded().into()])
+                let ids = saved.for_products(&products);
+                Json::Array(vec![Json::Array(products), json!(query), ids.into()])
             } else {
                 browse.data(products, &saved)
             };

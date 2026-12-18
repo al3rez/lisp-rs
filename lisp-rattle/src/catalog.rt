@@ -42,7 +42,13 @@ impl Saved {
         Some(self.encoded())
     }
 
-    pub fn encoded(&self) -> String {
+    // The saved cookie spans stores. Send only IDs in this active catalog.
+    pub fn for_products(&self, products: &[Json]) -> String {
+        let ids = products.iter().filter_map(|p| number(p, "id")).filter(|id| self.0.contains(id));
+        Self(ids.collect()).encoded()
+    }
+
+    fn encoded(&self) -> String {
         self.0.iter().map(i64::to_string).collect::<Vec<_>>().join(".")
     }
 }

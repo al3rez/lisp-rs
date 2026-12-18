@@ -8,6 +8,8 @@ import os
 from pathlib import Path
 import shutil
 import signal
+import re
+import urllib.parse
 import socket
 import subprocess
 import sys
@@ -122,6 +124,15 @@ with subprocess.Popen([{str(worker)!r}, "renderer"], stdin=subprocess.PIPE, stdo
         child.stdin.write(line)
         child.stdin.flush()
         reply = child.stdout.readline()
+        if fault.exists() and fault.read_text() == "saved" and b'"merchant/render"' in line:
+            assert json.loads(line)[1][1][3][2] == "1"
+            fault.unlink()
+        if b'"merchant/preview"' in line and fault.exists():
+            assert fault.read_text() == "draft"
+            fault.unlink()
+            seq, result = json.loads(reply)
+            result[1] += 1
+            reply = json.dumps([seq, result], separators=(",", ":")).encode() + b"\\n"
         if b'"merchant/quote"' in line and fault.exists():
             assert fault.read_text() == "unit"
             fault.unlink()
@@ -174,7 +185,12 @@ with subprocess.Popen([{str(worker)!r}, "renderer"], stdin=subprocess.PIPE, stdo
             db.execute("INSERT INTO designs(store, version, name, headline, theme, accent, source, created) "
                        "VALUES(1,1,'Kiln','','market','ink',?,0)",
                        (Path("examples/bazaar/summer.lisp").read_text(),))
-        assert b"Summer sale" in request("/s/kiln")[0]
+            session_key = "a" * 64
+            db.execute("INSERT INTO sessions VALUES(?,1,?,strftime('%s','now')+600)",
+                       (hashlib.sha256(session_key.encode()).hexdigest(), "b" * 64))
+        fault.write_text("saved")
+        assert b"Summer sale" in request("/s/kiln?view=saved", "bz_saved=1.8.41")[0]
+        assert not fault.exists()
         _, buyer = request("/s/kiln/cart/add", body="variant=1&quantity=2")
         assert b"$34.00" in request("/s/kiln/cart", buyer)[0]
         before = control("status")["renderer"]
@@ -188,6 +204,19 @@ with subprocess.Popen([{str(worker)!r}, "renderer"], stdin=subprocess.PIPE, stdo
             assert db.execute("SELECT stock FROM variants").fetchone() == (5,)
         request("/s/kiln/checkout", buyer, "total=3400")
         assert control("status")["renderer"]["merchant_checks"] == 2
+        editor = "bz_session=" + session_key
+        page = request("/admin/design", editor)[0].decode()
+        revision = re.search(r'name=revision value="([^"]+)"', page).group(1)
+        source = Path("examples/bazaar/summer.lisp").read_text().replace("Summer sale", "Private sale")
+        form = dict(action="publish", csrf="b" * 64, source=source, revision=revision, theme="market",
+                    accent="ink", name='Shop "A"', headline="<Draft>", sample="39.98", units=2)
+        fault.write_text("draft")
+        failed = request("/admin/design", editor, urllib.parse.urlencode(form), 503)[0]
+        assert not fault.exists() and b"Nothing was published" in failed and b"Private sale" in failed
+        assert b"&lt;Draft&gt;" in failed and b"Shop &quot;A&quot;" in failed
+        assert b"Summer sale" in request("/s/kiln?q=cup")[0]
+        request("/admin/design", editor, urllib.parse.urlencode(form))
+        assert b"Private sale" in request("/s/kiln?q=cup")[0]
     finally:
         app.terminate()
         app.wait(timeout=12)
@@ -198,5 +227,6 @@ with subprocess.Popen([{str(worker)!r}, "renderer"], stdin=subprocess.PIPE, stdo
         assert [order["number"] for order in session["orders"]] == [1002]
         assert db.execute("SELECT total,savings FROM orders").fetchall() == [(3400, 598)]
         assert db.execute("SELECT stock FROM variants").fetchone() == (3,)
+    print("Saved IDs scoped to active products, draft mismatch returned a retryable 503 without publishing")
     print("Incorrect unit price rejected before reservation, fresh worker recalculated one merchant order")
     print("Stale and foreign results rejected, truncated reply retried with one durable order")

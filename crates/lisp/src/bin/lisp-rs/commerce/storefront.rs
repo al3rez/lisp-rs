@@ -64,7 +64,7 @@ pub(super) async fn storefront(r: Req, ctx: &Arc<Ctx>) -> Resp {
     } else {
         None
     };
-    let catalog = !post && matches!(rest, [] | ["p", _]) && r.query("q").is_empty();
+    let catalog = !post && matches!(rest, [] | ["p", _] | ["cart"]) && r.query("q").is_empty();
     let sender = ctx.clone();
     let mut resp = ctx
         .with("storefront", move |c| {

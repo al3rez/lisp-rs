@@ -121,6 +121,7 @@ def exercise(work, args):
                     worker = control("status")["renderer"]["pid"]
                     assert worker > 1
                     os.kill(worker, signal.SIGKILL)
+                    assert b"Hearts in Atlantis" in request("/classic/checkout", visitor)[0]
                     assert request("/classic/cart", visitor)[0] == cart
                     assert control("status")["renderer"]["restarts"] == 1
                     worker_kills += 1

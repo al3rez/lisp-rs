@@ -56,7 +56,10 @@ with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
         cart, _ = request("/classic/cart", cookie)
         assert b"Hearts in Atlantis" in cart
         assert control("status")["renderer"]["renders"] > 0
+        checkout = request("/classic/checkout", cookie)[0]
         os.kill(initial["pid"], signal.SIGKILL)
+        # Checkout always reaches the renderer, even with a warm cart cache.
+        assert request("/classic/checkout", cookie)[0] == checkout
         assert request("/classic/cart", cookie)[0] == cart
         alive = control("status")["renderer"]
         assert alive["pid"] != initial["pid"] and alive["restarts"] == 1

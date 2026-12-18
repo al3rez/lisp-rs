@@ -17,6 +17,7 @@ macro_rules! asset {
 pub(super) const SOURCE: &str = include_str!(asset!("store.lisp"));
 const ITEMS: &str = include_str!(asset!("catalog.json"));
 thread_local! {
+    static GUEST: Value = Value::from_json(EMPTY).expect("empty visitor session");
     static CATALOG: Catalog = Catalog::load(ITEMS).expect("bundled classic catalog");
 }
 
@@ -72,16 +73,21 @@ fn serve(core: &mut Core, ctx: &Ctx, req: &Req, token: Option<String>) -> Result
             .optional()?,
         None => None,
     };
-    let session = || Value::from_json(stored.as_deref().unwrap_or(EMPTY));
+    let session = || match stored.as_deref() {
+        Some(data) => Value::from_json(data),
+        None => Ok(GUEST.with(Clone::clone)),
+    };
     if req.method != "POST" {
         // Check expiry first. Equal revisions can have different bids and wishlists.
         let dept = req.query("dept");
         let key = match &parts[..] {
-            [] | ["item", _] | ["search"] if req.query("q").is_empty() && dept.len() <= 40 => Some(PageKey::Classic(
-                req.uri.path().into(),
-                dept.to_owned(),
-                stored.as_ref().map(|s| Sha256::digest(s).into()),
-            )),
+            [] | ["item", _] | ["search"] | ["cart"] if req.query("q").is_empty() && dept.len() <= 40 => {
+                Some(PageKey::Classic(
+                    req.uri.path().into(),
+                    dept.to_owned(),
+                    stored.as_ref().map(|s| Sha256::digest(s).into()),
+                ))
+            }
             _ => None,
         };
         return core.catalog_page(key, |c| {

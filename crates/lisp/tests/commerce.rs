@@ -1200,6 +1200,14 @@ fn mock_payments_run_the_whole_flow_without_stripe() {
     );
     let pay_path = &pay[base.len()..];
 
+    // A cached cart must follow the customer and the database revision.
+    assert!(shopper.get("/s/mock/cart").body.contains("$40.00"));
+    assert!(
+        !Browser::new(&base)
+            .get("/s/mock/cart")
+            .body
+            .contains("$40.00")
+    );
     // A double-click must not reserve stock or start payment twice.
     let duplicate = shopper.post("/s/mock/checkout", &[]);
     assert_eq!(duplicate.status, 409);
@@ -1210,6 +1218,7 @@ fn mock_payments_run_the_whole_flow_without_stripe() {
         &[("variant", &variant), ("quantity", "2")],
     );
 
+    assert!(shopper.get("/s/mock/cart").body.contains("$120.00"));
     // Hosted test checkout: clear labelling, validation, decline, success.
     let form = shopper.get(pay_path);
     assert!(
@@ -1837,6 +1846,18 @@ fn classic_shopping_survives_a_live_release_and_restart() {
             .post("/classic/quantity", &[("id", "hearts"), ("quantity", "-2")])
             .status,
         400
+    );
+    assert!(
+        shopper
+            .get("/classic/cart")
+            .body
+            .contains("Hearts in Atlantis")
+    );
+    assert!(
+        !bidder
+            .get("/classic/cart")
+            .body
+            .contains("Hearts in Atlantis")
     );
     // Equal revision, different state. A cache keyed only by revision leaks the bid.
     assert!(shopper.get("/classic/item/poster").body.contains("$12.50"));

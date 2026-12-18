@@ -1,7 +1,7 @@
 //! Shopper routes, stock reservations and payment reconciliation.
 use super::catalog::{Browse, Saved};
 use super::{
-    Core, Ctx, Json, PageKey, Req, Resp, Result, cart_key, db, field, merchant, payments, random_token, stripe,
+    Core, Ctx, Json, PageKey, Req, Resp, Result, cart, cart_key, db, field, merchant, payments, random_token, stripe,
 };
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -146,30 +146,18 @@ fn shop(c: &mut Core, r: &Req, ctx: &Ctx, cookie: Option<&str>, mut saved: Saved
             let data = cart_view(c, &store, cookie, notice(r.query("m")))?;
             page(c, 200, "cart", data)
         }
-        (true, ["cart", "add"]) => {
-            let key = cart_key(cookie.unwrap_or_default(), id);
-            let variant = field(&r.form, "variant").parse().unwrap_or(0);
-            let quantity = field(&r.form, "quantity").parse().unwrap_or(1);
-            if db::add_to_cart(&c.db, &key, id, variant, quantity)? {
-                Ok(Resp::redirect(format!("{base}/cart?m=added")))
-            } else {
-                page(c, 404, "missing", json!({}))
+        (true, ["cart", "add"] | ["cart"]) => {
+            let action = if rest.len() == 2 { cart::ADD } else { cart::EDIT };
+            let items = match cart::parse(action, &r.form) {
+                Ok(items) => items,
+                Err(message) => return Ok(Resp::text(422, message)),
+            };
+            let key = cart_key(cookie.ok_or("missing cart cookie")?, id);
+            if !db::edit_cart(&mut c.db, c.release.renderer.as_mut(), &key, id, action, &items)? {
+                return page(c, 404, "missing", json!({}));
             }
-        }
-        (true, ["cart"]) => {
-            let key = cart_key(cookie.unwrap_or_default(), id);
-            if db::cart_store(&c.db, &key)? == Some(id) {
-                for (k, v) in &r.form {
-                    if let Some(variant) = k.strip_prefix('q').and_then(|v| v.parse().ok()) {
-                        let quantity = v.trim().parse().unwrap_or(0);
-                        db::set_quantity(&c.db, &key, variant, quantity)?;
-                    }
-                }
-                if let Ok(variant) = field(&r.form, "remove").parse() {
-                    db::set_quantity(&c.db, &key, variant, 0)?;
-                }
-            }
-            Ok(Resp::redirect(format!("{base}/cart?m=updated")))
+            let notice = if action == cart::ADD { "added" } else { "updated" };
+            Ok(Resp::redirect(format!("{base}/cart?m={notice}")))
         }
         _ => page(c, 404, "missing", json!({})),
     }
@@ -304,7 +292,7 @@ fn apply(c: &mut Core, session: &Json) -> Result<()> {
                 ship_to: &ship_to,
                 payment_intent: session["payment_intent"].as_str().unwrap_or(""),
             };
-            match db::mark_paid(&c.db, id, &paid)? {
+            match db::mark_paid(&c.db, c.release.renderer.as_mut(), id, &paid)? {
                 Ok(true) => eprintln!("event=paid order={order}"),
                 Ok(false) => {}
                 Err(problem) => return Err(problem.into()),

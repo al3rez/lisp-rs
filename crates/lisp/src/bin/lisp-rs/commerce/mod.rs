@@ -20,6 +20,8 @@ macro_rules! on_owner {
 mod accounts;
 mod admin;
 mod assets;
+#[path = "../../../../../../lisp-rattle/src/cart.rt"]
+mod cart;
 #[path = "../../../../../../lisp-rattle/src/catalog.rt"]
 mod catalog;
 #[path = "../../../../../../lisp-rattle/src/checkout.rt"]
@@ -122,7 +124,8 @@ fn build(source: &str, version: i64) -> Result<Release> {
             "classic/2",
             "merchant/1",
             "search/1",
-            "payments/1"
+            "payments/1",
+            "cart/1"
         ]);
         Some(renderer::Renderer::configure(
             path.into(),

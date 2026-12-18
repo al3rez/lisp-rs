@@ -65,6 +65,7 @@ pub(super) struct Renderer {
     rendered: u64,
     merchant_views: u64,
     merchant_checks: u64,
+    cart_checks: u64,
     payment_checks: u64,
     search_batches: u64,
     search_requests: u64,
@@ -123,6 +124,7 @@ impl Renderer {
             rendered: 0,
             merchant_views: 0,
             merchant_checks: 0,
+            cart_checks: 0,
             payment_checks: 0,
             search_batches: 0,
             search_requests: 0,
@@ -185,7 +187,10 @@ impl Renderer {
             fail_if!(body != r#""ready""#, "renderer not ready");
             Ok(())
         })?;
-        // Exercise both live entry points without recording synthetic decisions
+        self.compare(r#"["cart/add",[[[3,98]],[[3,2]]]]"#, &json!([[3, 99]]))?;
+        self.compare(r#"["cart/edit",[[[3,2],[4,1]],[[3,0],[4,5]]]]"#, &json!([[4, 5]]))?;
+        self.compare(r#"["cart/paid",[[[3,4],[5,2]],[[3,2],[5,2]]]]"#, &json!([[3, 2]]))?;
+        // Exercise both payment entry points without recording synthetic decisions
         // as shopper activity or contacting a provider.
         self.compare(
             r#"["payment/session",[101,{"status":"complete","payment":"paid","amount":101,"usd":true,"intent":true}]]"#,
@@ -202,6 +207,18 @@ impl Renderer {
             fail_if!(serde_json::from_str::<Json>(body)? != *expected, "worker calculation mismatch");
             Ok(())
         })
+    }
+
+    pub fn verify_cart(
+        &mut self,
+        action: &str,
+        before: &[super::cart::Row],
+        items: &[super::cart::Row],
+        expected: &[super::cart::Row],
+    ) -> Result<()> {
+        self.compare(&serde_json::to_string(&(action, (before, items)))?, &json!(expected))?;
+        self.cart_checks = self.cart_checks.saturating_add(1);
+        Ok(())
     }
 
     pub fn verify_payment(&mut self, request: &str, expected: &Json) -> Result<()> {
@@ -301,7 +318,7 @@ impl Renderer {
     pub fn status(&self) -> Json {
         json!({"mode":"process","pid":self.worker.as_ref().map(|w| w.child.id()),
                "search_batches":self.search_batches,"search_requests":self.search_requests,
-               "payment_checks":self.payment_checks,"merchant_views":self.merchant_views,"merchant_checks":self.merchant_checks,
+               "cart_checks":self.cart_checks,"payment_checks":self.payment_checks,"merchant_views":self.merchant_views,"merchant_checks":self.merchant_checks,
                "classic_views":self.classic_views,"classic_changes":self.classic_changes,
                "renders":self.rendered,"restarts":self.restarts,"sha256":self.digest})
     }

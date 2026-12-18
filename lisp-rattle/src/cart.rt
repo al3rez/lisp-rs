@@ -1,0 +1,96 @@
+//! Pure merchant cart transitions. Only integer variant IDs and unit counts cross
+//! the worker boundary. The host authenticates the cart and checks store ownership.
+use std::collections::BTreeMap;
+
+pub const ADD: &str = "cart/add";
+pub const EDIT: &str = "cart/edit";
+pub const PAID: &str = "cart/paid";
+pub const MAX_LINES: usize = 50;
+pub type Row = (i64, i64);
+
+fn number(text: &str) -> Result<i64, &'static str> {
+    text.trim().parse().map_err(|_| "Invalid cart number.")
+}
+
+// A remove button submits the other quantity controls too. It overrides the
+// matching control only after the entire form has been validated.
+pub fn parse(action: &str, fields: &[(String, String)]) -> Result<Vec<Row>, &'static str> {
+    let mut rows = BTreeMap::new();
+    let (mut variant, mut quantity, mut remove) = (None, None, None);
+    for (key, value) in fields {
+        match (action, key.as_str()) {
+            (ADD, "variant") if variant.is_none() => variant = Some(number(value)?),
+            (ADD, "quantity") if quantity.is_none() => quantity = Some(number(value)?),
+            (EDIT, "remove") if remove.is_none() => remove = Some(number(value)?),
+            (ADD, "variant" | "quantity") | (EDIT, "remove") => {
+                return Err("Duplicate cart field.");
+            }
+            (EDIT, name) if name.starts_with('q') => {
+                let id = number(&name[1..])?;
+                let count = number(value)?;
+                if id <= 0 || count < 0 || rows.insert(id, count.min(99)).is_some() {
+                    return Err("Invalid cart quantity.");
+                }
+            }
+            _ => {}
+        }
+    }
+    if action == ADD {
+        let id = variant.ok_or("Missing variant.")?;
+        let count = quantity.unwrap_or(1);
+        if id <= 0 || count <= 0 {
+            return Err("Invalid cart item.");
+        }
+        return Ok(vec![(id, count.min(99))]);
+    }
+    if action != EDIT {
+        return Err("Unknown cart action.");
+    }
+    if let Some(id) = remove {
+        if id <= 0 {
+            return Err("Invalid cart item.");
+        }
+        rows.insert(id, 0);
+    }
+    if rows.len() > MAX_LINES {
+        return Err("Too many cart items.");
+    }
+    Ok(rows.into_iter().collect())
+}
+
+fn valid(rows: &[Row], min: i64) -> bool {
+    rows.len() <= MAX_LINES
+        && rows.iter().all(|&(id, count)| id > 0 && count >= min && count <= 99)
+        && rows.windows(2).all(|pair| pair[0].0 < pair[1].0)
+}
+
+// Both inputs and the resulting cart are ordered by variant ID. A receipt
+// consumes only the purchased units, even after subsequent additions.
+pub fn change(action: &str, before: &[Row], items: &[Row]) -> Result<Vec<Row>, &'static str> {
+    if !valid(before, 1)
+        || !valid(items, if action == EDIT { 0 } else { 1 })
+        || !matches!(action, ADD | EDIT | PAID)
+        || (action == ADD && items.len() != 1)
+    {
+        return Err("invalid cart transition");
+    }
+    let mut cart: BTreeMap<i64, i64> = before.iter().copied().collect();
+    for &(id, count) in items {
+        let old = cart.get(&id).copied().unwrap_or(0);
+        let next = match action {
+            ADD => (old + count).min(99),
+            EDIT if old > 0 => count,
+            PAID => old - count,
+            _ => continue,
+        };
+        if next <= 0 {
+            cart.remove(&id);
+        } else {
+            cart.insert(id, next);
+        }
+    }
+    if cart.len() > MAX_LINES {
+        return Err("cart full");
+    }
+    Ok(cart.into_iter().collect())
+}

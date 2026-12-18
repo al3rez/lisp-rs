@@ -6,6 +6,7 @@ pub mod app;
 mod budget;
 mod builtins;
 mod bytecode;
+pub mod cart;
 pub mod catalog;
 pub mod checkout;
 pub mod classic;

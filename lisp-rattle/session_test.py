@@ -185,7 +185,7 @@ for i in range(3, len(rows)):
     if rows[i] != ["error"]:
         assert rows[i][0] == requests[i][0]
         rows[i] = rows[i][1]
-assert rows[2][0] == 9 and len(rows[2][1]) > 100 and rows[2][-4:] == ["classic/2", "merchant/1", "search/1", "payments/1"] and rows[3] == "ready"
+assert rows[2][0] == 9 and len(rows[2][1]) > 100 and rows[2][-5:] == ["classic/2", "merchant/1", "search/1", "payments/1", "cart/1"] and rows[3] == "ready"
 assert rows[4] == home.rstrip("\n") and rows[5] == [200, "search keeps its release"], result.stderr
 assert rows[6:8] == [["error"], ["error"]] and rows[8] == rows[4]
 assert rows[9] == rows[10] == [303, "/classic/cart", basket]
@@ -276,3 +276,23 @@ assert "Summer sale" not in pages[4] and pages[5] == [3998, 0, 500, [1999]]
 assert "Private preview" in pages[6] and pages[7] == [3200, 798, 0, [1600]]
 assert "200花" in pages[12] and "192花" not in pages[12]
 print("Merchant design isolation, maximum catalog, draft validation, per-unit pricing and restore passed")
+
+full = [[i, 1] for i in range(1, 51)]
+changes = [
+    ["cart/add", [[], [[3, 2]]]],
+    ["cart/edit", [[[3, 2], [4, 6]], [[3, 0], [4, 7], [5, 1]]]],
+    ["cart/paid", [[[1, 5], [2, 7]], [[1, 3], [2, 8]]]],
+    ["cart/add", [full, [[51, 1]]]],
+    ["cart/edit", [[[1, 1]], [[1, 1], [1, 2]]]],
+    ["cart/add", [[], [[3, "1"]]]],
+    ["cart/paid", [[], [[3, 0]]]],
+    ["cart/edit", [[], [[1, 1, 2]]]],
+    ["cart/add", [full, [[1, 99]]]],
+]
+messages = [setup] + [[i, cmd] for i, cmd in enumerate(changes, 1)]
+result = subprocess.run([binary, "renderer"], input="".join(json.dumps(c) + "\n" for c in messages),
+                        capture_output=True, text=True, timeout=30, check=True)
+replies = [json.loads(line) for line in result.stdout.splitlines()][1:]
+assert replies[:3] == [[1, [[3, 2]]], [2, [[4, 7]]], [3, [[1, 2]]]], result.stderr
+assert replies[3:-1] == [["error"]] * 5 and replies[-1] == [9, [[1, 99]] + full[1:]]
+print("Native cart add, quantity edits, receipt deduction, row limits and rejection recovery passed")

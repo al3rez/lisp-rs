@@ -62,6 +62,8 @@ def exercise(work, args):
     def buy():
         nonlocal orders
         _, buyer, _ = request("/s/kiln/cart/add", post="variant=1&quantity=1")
+        request("/s/kiln/cart", buyer, "q1=2")
+        request("/s/kiln/cart", buyer, "q1=1")
         pay = request("/s/kiln/checkout", buyer, "")[2]
         assert pay.startswith(origin + "/mock-stripe/pay/")
         request("/s/kiln/checkout", buyer, "", 409)
@@ -88,6 +90,7 @@ def exercise(work, args):
             assert renderer["classic_views"] > 0 and renderer["search_requests"] > 0
             if event == "checkpoint":
                 assert renderer["classic_changes"] == 2 and renderer["payment_checks"] >= 1
+                assert renderer["cart_checks"] == 4
                 assert renderer["merchant_views"] > 0 and renderer["merchant_checks"] > 0
             pids.append(renderer["pid"])
         else:

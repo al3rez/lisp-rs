@@ -169,6 +169,13 @@ with subprocess.Popen([{str(worker)!r}, "renderer"], stdin=subprocess.PIPE, stdo
         if fault.exists() and fault.read_text() == "saved" and b'"merchant/render"' in line:
             assert json.loads(line)[1][1][3][2] == "1"
             fault.unlink()
+        if any(op in line for op in (b'"cart/add"', b'"cart/edit"', b'"cart/paid"')):
+            seq, (op, (before, items)) = json.loads(line)
+            for rows in (before, items):
+                assert all(len(row) == 2 and all(type(n) is int for n in row) for row in rows)
+            if fault.exists() and fault.read_text() == op:
+                fault.unlink()
+                reply = json.dumps([seq, [[99, 1]]], separators=(",", ":")).encode() + b"\\n"
         if b'"payment/session"' in line or b'"payment/refunds"' in line:
             seq, (op, (total, facts)) = json.loads(line)
             if total == 101:
@@ -256,7 +263,22 @@ with subprocess.Popen([{str(worker)!r}, "renderer"], stdin=subprocess.PIPE, stdo
         fault.write_text("saved")
         assert b"Summer sale" in request("/s/kiln?view=saved", "bz_saved=1.8.41")[0]
         assert not fault.exists()
+        fault.write_text("cart/add")
+        request("/s/kiln/cart/add", body="variant=1&quantity=2", status=500)
+        assert not fault.exists() and control("status")["renderer"]["pid"] is None
+        with closing(sqlite3.connect(directory / "bazaar.sqlite3")) as db:
+            assert db.execute("SELECT COUNT(*) FROM carts").fetchone() == (0,)
         _, buyer = request("/s/kiln/cart/add", body="variant=1&quantity=2")
+        for invalid in ("q1=", "q1=1&q1=2", "q1=3&q2=oops", "q1=-1"):
+            request("/s/kiln/cart", buyer, invalid, 422)
+        fault.write_text("cart/edit")
+        request("/s/kiln/cart", buyer, "q1=3", 500)
+        assert not fault.exists() and control("status")["renderer"]["pid"] is None
+        with closing(sqlite3.connect(directory / "bazaar.sqlite3")) as db:
+            assert db.execute("SELECT variant,quantity FROM cart_items").fetchall() == [(1,2)]
+        request("/s/kiln/cart", buyer, "q1=3")
+        request("/s/kiln/cart", buyer, "q1=2")
+        assert control("status")["renderer"]["cart_checks"] == 3
         assert b"$34.00" in request("/s/kiln/cart", buyer)[0]
         before = control("status")["renderer"]
         assert before["merchant_views"] == 2 and before["merchant_checks"] == 1
@@ -314,10 +336,18 @@ with subprocess.Popen([{str(worker)!r}, "renderer"], stdin=subprocess.PIPE, stdo
             assert db.execute("SELECT stock FROM variants").fetchone() == (3,)
             assert db.execute("SELECT quantity FROM cart_items").fetchone() == (2,)
             assert db.execute("SELECT count(*) FROM events").fetchone() == (0,)
+            fault.write_text("cart/paid")
+            deliver(*event, payload, 500)
+            assert not fault.exists() and control("status")["renderer"]["pid"] is None
+            assert db.execute("SELECT status FROM orders").fetchone() == ("pending",)
+            assert db.execute("SELECT quantity FROM cart_items").fetchone() == (2,)
+            assert db.execute("SELECT COUNT(*) FROM events").fetchone() == (0,)
+            request("/s/kiln/cart/add", buyer, "variant=1&quantity=1")
             deliver(*event, payload)
             deliver(*event, payload)
             assert db.execute("SELECT status FROM orders").fetchone() == ("paid",)
-            assert db.execute("SELECT count(*) FROM cart_items").fetchone() == (0,)
+            assert db.execute("SELECT quantity FROM cart_items").fetchall() == [(1,)]
+            assert control("status")["renderer"]["cart_checks"] == 5
             assert db.execute("SELECT count(*) FROM events").fetchone() == (1,)
             db.execute("INSERT INTO mock_refunds(id,intent) VALUES('re_fixture','pi_fixture')")
             db.commit()
@@ -332,15 +362,21 @@ with subprocess.Popen([{str(worker)!r}, "renderer"], stdin=subprocess.PIPE, stdo
             deliver(*refund)
             assert db.execute(ledger).fetchone() == ("refunded", 3400, 0)
             assert db.execute("SELECT count(*) FROM events").fetchone() == (2,)
-            assert control("status")["renderer"]["payment_checks"] == 2
+            assert control("status")["renderer"]["payment_checks"] == 3
         assert control("probe")["ready"]
         assert (directory / "session.probe").exists() and (directory / "refunds.probe").exists()
-        assert control("status")["renderer"]["payment_checks"] == 2
+        assert control("status")["renderer"]["payment_checks"] == 3
         fault.write_text("payment/refunds")
         failed = subprocess.run([host, "probe", directory], capture_output=True, timeout=12)
         assert failed.returncode != 0 and not fault.exists() and control("status")["renderer"]["pid"] is None
         assert control("probe")["ready"]
-        assert control("status")["renderer"]["payment_checks"] == 2
+        assert control("status")["renderer"]["payment_checks"] == 3
+        fault.write_text("cart/edit")
+        failed = subprocess.run([host, "probe", directory], capture_output=True, timeout=12)
+        assert failed.returncode and not fault.exists() and control("status")["renderer"]["pid"] is None
+        assert control("probe")["ready"]
+        assert control("status")["renderer"]["cart_checks"] == 5
+        print("Incorrect cart writes and paid deductions rolled back, new additions survived settlement")
         print("Readiness rejects a faulty refund calculation and recovers with a fresh worker")
         print("Payment and refund discrepancies blocked, private fields omitted, retries applied exactly once")
     finally:

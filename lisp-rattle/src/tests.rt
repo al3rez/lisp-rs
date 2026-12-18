@@ -130,3 +130,34 @@ fn delayed_checkout_waits_for_consistent_success() {
     assert!(!session_event("unrelated", &unpaid).unwrap());
     assert_eq!(decide("payment/session", 1200, &session_facts(&unpaid).unwrap()).unwrap(), ("pending", 0));
 }
+
+#[test]
+fn cart_transitions_bound_and_preserve_unrelated_lines() {
+    use crate::cart::*;
+    let full: Vec<Row> = (1..=50).map(|id| (id, 1)).collect();
+    assert!(change(ADD, &full, &[(51, 1)]).is_err());
+    let raised = change(ADD, &full, &[(1, 99)]).unwrap();
+    assert_eq!(raised[0], (1, 99));
+    assert_eq!(change(PAID, &raised, &[(1, 98)]).unwrap(), full);
+    let old = [(1, 2), (3, 6)];
+    assert_eq!(change(EDIT, &old, &[(1, 0), (2, 1)]).unwrap(), vec![(3, 6)]);
+    assert_eq!(change(PAID, &old, &[(1, 5), (2, 3), (3, 4)]).unwrap(), vec![(3, 2)]);
+    for invalid in [vec![(1, 1), (1, 2)], vec![(2, 4), (1, 1)], vec![(2, 100)], vec![(1, -1)]] {
+        assert!(change(EDIT, &old, &invalid).is_err());
+    }
+    assert!(change(ADD, &old, &[]).is_err());
+    assert!(change(PAID, &old, &[(1, 0)]).is_err());
+    assert!(change("cart/other", &old, &[]).is_err());
+}
+
+#[test]
+fn cart_forms_reject_ambiguous_or_invalid_quantities() {
+    use crate::cart::*;
+    let field = |k: &str, v: &str| (k.to_string(), v.to_string());
+    assert_eq!(parse(ADD, &[field("variant","4")]).unwrap(), vec![(4,1)]);
+    assert!(parse(ADD, &[field("variant","4"),field("variant","5")]).is_err());
+    assert!(parse(EDIT, &[field("q1","2"),field("q2","")]).is_err());
+    assert!(parse(EDIT, &[field("q1","2"),field("q01","0")]).is_err());
+    let edits = [field("remove","5"),field("q5","1"),field("q2","3")];
+    assert_eq!(parse(EDIT, &edits).unwrap(), vec![(2,3),(5,0)]);
+}

@@ -9,8 +9,10 @@ pub use super::storage::DbResult as Result;
 pub const SCHEMA: i64 = 3;
 pub const MAX_PRODUCTS: i64 = 200;
 use super::{
+    cart,
     forms::{ProductInput, Settings},
     pages::Summary,
+    renderer::Renderer,
 };
 pub const CHECKOUT_SECONDS: i64 = 31 * 60;
 
@@ -385,51 +387,82 @@ fn replace_variants(tx: &Transaction, product: i64, list: &[(Option<i64>, String
 
 // ---------------------------------------------------------------- carts
 
-pub fn ensure_cart(db: &Connection, token: &str, store: i64) -> Result<()> {
-    db.execute(
-        "INSERT INTO carts VALUES(?,?,?) ON CONFLICT(token) DO UPDATE SET updated=excluded.updated",
-        params![token, store, now()],
-    )?;
-    Ok(())
-}
-
-read!(cart_store(db, token: &str) -> Option<i64>,
+read!(cart_store(db, key: &str) -> Option<i64>,
     optional "SELECT store FROM carts WHERE token=?", |r| r.get(0));
+read!(cart_rows(db, token: &str) -> Vec<cart::Row>,
+    many "SELECT variant,quantity FROM cart_items WHERE cart=? ORDER BY variant LIMIT 51", |r| r.try_into());
+read!(receipt_rows(db, order: i64) -> Vec<cart::Row>,
+    many "SELECT variant,quantity FROM order_items WHERE order_id=? AND variant IS NOT NULL ORDER BY variant LIMIT 51", |r| r.try_into());
 
-/// Add to a cart only if the variant belongs to an active product of this store.
-pub fn add_to_cart(db: &Connection, token: &str, store: i64, variant: i64, quantity: i64) -> Result<bool> {
-    let ok = db
-        .prepare(
-            "SELECT 1 FROM variants v JOIN products p ON p.id=v.product
-             WHERE v.id=? AND p.store=? AND p.status='active'",
-        )?
-        .exists(params![variant, store])?;
-    if !ok {
-        return Ok(false);
+// Only the authenticated cart key is used for storage. The worker sees
+// ordered numeric rows and never chooses a store, cart token or SQL key.
+fn apply_cart(
+    tx: &Transaction,
+    worker: Option<&mut Renderer>,
+    key: &str,
+    action: &str,
+    items: &[cart::Row],
+) -> Result<bool> {
+    let before = cart_rows(tx, key)?;
+    let next = match cart::change(action, &before, items) {
+        Ok(rows) => rows,
+        Err("cart full") => return Ok(false),
+        Err(e) => return Err(e.into()),
+    };
+    if let Some(worker) = worker {
+        worker.verify_cart(action, &before, items, &next)?;
     }
-    ensure_cart(db, token, store)?;
-    let lines: i64 = db.query_row("SELECT COUNT(*) FROM cart_items WHERE cart=?", [token], |r| r.get(0))?;
-    if lines >= 50 {
-        return Ok(false);
+    for &(id, _) in items {
+        let old = before.binary_search_by_key(&id, |r| r.0).ok().map(|i| before[i].1);
+        let new = next.binary_search_by_key(&id, |r| r.0).ok().map(|i| next[i].1);
+        if old == new {
+            continue;
+        }
+        let changed = match new {
+            Some(n) => tx.prepare_cached("INSERT INTO cart_items VALUES(?,?,?) ON CONFLICT(cart,variant) DO UPDATE SET quantity=excluded.quantity")?
+                .execute(params![key,id,n])?,
+            None => tx.prepare_cached("DELETE FROM cart_items WHERE cart=? AND variant=?")?.execute(params![key,id])?,
+        };
+        fail_if!(changed != 1, "cart write failed");
     }
-    db.execute(
-        "INSERT INTO cart_items VALUES(?,?,?)
-         ON CONFLICT(cart,variant) DO UPDATE SET quantity=MIN(99, quantity+excluded.quantity)",
-        params![token, variant, quantity.clamp(1, 99)],
-    )?;
     Ok(true)
 }
 
-pub fn set_quantity(db: &Connection, token: &str, variant: i64, quantity: i64) -> Result<()> {
-    if quantity <= 0 {
-        db.execute("DELETE FROM cart_items WHERE cart=? AND variant=?", params![token, variant])?;
+pub fn edit_cart(
+    db: &mut Connection,
+    worker: Option<&mut Renderer>,
+    key: &str,
+    store: i64,
+    action: &str,
+    items: &[cart::Row],
+) -> Result<bool> {
+    let tx = db.transaction()?;
+    if action == cart::ADD {
+        let [(id, _)] = items else { return Err("invalid add".into()) };
+        if !tx
+            .prepare_cached(
+                "SELECT 1 FROM variants v JOIN products p ON p.id=v.product
+             WHERE v.id=? AND p.store=? AND p.status='active'",
+            )?
+            .exists(params![id, store])?
+        {
+            return Ok(false);
+        }
+        tx.execute("INSERT INTO carts VALUES(?,?,?) ON CONFLICT(token) DO NOTHING", params![key, store, now()])?;
     } else {
-        db.execute(
-            "UPDATE cart_items SET quantity=? WHERE cart=? AND variant=?",
-            params![quantity.min(99), token, variant],
-        )?;
+        fail_if!(action != cart::EDIT, "unexpected cart action");
     }
-    Ok(())
+    let owner = cart_store(&tx, key)?;
+    if owner.is_none() && action == cart::EDIT {
+        return Ok(true);
+    }
+    fail_if!(owner != Some(store), "cart store mismatch");
+    if !apply_cart(&tx, worker, key, action, items)? {
+        return Ok(false);
+    }
+    tx.execute("UPDATE carts SET updated=? WHERE token=?", params![now(), key])?;
+    tx.commit()?;
+    Ok(true)
 }
 
 pub use super::payments::{Line, shipping_for};
@@ -567,10 +600,22 @@ pub struct Paid<'a> {
 }
 
 /// Mark paid only when Stripe's captured total matches the order exactly.
-pub fn mark_paid(db: &Connection, session: &str, p: &Paid) -> Result<std::result::Result<bool, String>> {
-    let Some((id, total, status)) = db
-        .query_row("SELECT id,total,status FROM orders WHERE session=?", [session], |r| {
-            Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?))
+pub fn mark_paid(
+    db: &Connection,
+    worker: Option<&mut Renderer>,
+    session: &str,
+    p: &Paid,
+) -> Result<std::result::Result<bool, String>> {
+    let tx = db.unchecked_transaction()?;
+    let Some((id, total, status, key, store)) = tx
+        .query_row("SELECT id,total,status,cart,store FROM orders WHERE session=?", [session], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, i64>(4)?,
+            ))
         })
         .optional()?
     else {
@@ -582,24 +627,18 @@ pub fn mark_paid(db: &Connection, session: &str, p: &Paid) -> Result<std::result
     if p.amount != total || p.currency != "usd" {
         return Ok(Err(format!("order {id} amount mismatch: expected {total} usd, got {} {}", p.amount, p.currency)));
     }
-    let tx = db.unchecked_transaction()?;
-    tx.execute(
+    let changed = tx.execute(
         "UPDATE orders SET status='paid',email=?,ship_to=?,payment_intent=?,paid_at=?,retry_count=0,retry_after=0
          WHERE id=? AND status='pending'",
         params![p.email, p.ship_to, p.payment_intent, now(), id],
     )?;
-    // Only consume quantities on this receipt. The cart may have grown
-    // while the shopper was on the hosted payment page.
-    tx.execute(
-        "DELETE FROM cart_items WHERE cart=(SELECT cart FROM orders WHERE id=?1)
-         AND quantity <= (SELECT quantity FROM order_items WHERE order_id=?1 AND variant=cart_items.variant)",
-        [id],
-    )?;
-    tx.execute(
-        "UPDATE cart_items AS c SET quantity=c.quantity-i.quantity FROM order_items AS i
-         WHERE i.order_id=?1 AND i.variant=c.variant AND c.cart=(SELECT cart FROM orders WHERE id=?1)",
-        [id],
-    )?;
+    fail_if!(changed != 1, "payment state changed");
+    if !key.is_empty() {
+        let owner = cart_store(&tx, &key)?;
+        fail_if!(owner.is_some_and(|id| id != store), "receipt cart store mismatch");
+        let receipt = receipt_rows(&tx, id)?;
+        apply_cart(&tx, worker, &key, cart::PAID, &receipt)?;
+    }
     tx.commit()?;
     Ok(Ok(true))
 }
@@ -760,6 +799,28 @@ mod tests {
     }
 
     #[test]
+    fn cart_writes_are_atomic_and_store_scoped() {
+        let mut db = pending(0);
+        db.execute_batch(
+            "INSERT INTO variants(product,position,name,price,stock) VALUES(1,2,'second',100,5);
+             CREATE TRIGGER fail_second BEFORE UPDATE ON cart_items WHEN OLD.variant=2
+             BEGIN SELECT RAISE(ABORT,'full disk simulation'); END;",
+        )
+        .unwrap();
+        assert!(!edit_cart(&mut db, None, "a", 2, cart::ADD, &[(1, 1)]).unwrap());
+        assert_eq!(cart_store(&db, "a").unwrap(), None);
+        for id in [1, 2] {
+            assert!(edit_cart(&mut db, None, "a", 1, cart::ADD, &[(id, 2)]).unwrap());
+        }
+        assert!(edit_cart(&mut db, None, "a", 2, cart::EDIT, &[(1, 0)]).is_err());
+        assert!(edit_cart(&mut db, None, "a", 1, cart::EDIT, &[(1, 0), (2, 3)]).is_err());
+        assert_eq!(cart_rows(&db, "a").unwrap(), [(1, 2), (2, 2)]);
+        db.execute_batch("DROP TRIGGER fail_second").unwrap();
+        assert!(edit_cart(&mut db, None, "a", 1, cart::EDIT, &[(1, 0), (2, 3), (3, 4)]).unwrap());
+        assert_eq!(cart_rows(&db, "a").unwrap(), [(2, 3)]);
+    }
+
+    #[test]
     fn payment_consumes_only_ordered_quantities_in_the_original_cart_once() {
         let db = pending(1);
         db.execute_batch(
@@ -771,8 +832,8 @@ mod tests {
         )
         .unwrap();
         let paid = Paid { amount: 100, currency: "usd", email: "", ship_to: "", payment_intent: "pi_one" };
-        assert!(mark_paid(&db, "cs_one", &paid).unwrap().unwrap());
-        assert!(!mark_paid(&db, "cs_one", &paid).unwrap().unwrap());
+        assert!(mark_paid(&db, None, "cs_one", &paid).unwrap().unwrap());
+        assert!(!mark_paid(&db, None, "cs_one", &paid).unwrap().unwrap());
         let rows = db
             .prepare("SELECT cart,variant,quantity FROM cart_items ORDER BY cart,variant")
             .unwrap()

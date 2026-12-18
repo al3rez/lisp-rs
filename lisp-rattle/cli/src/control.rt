@@ -25,7 +25,88 @@ pub fn send(path: &Path, source: &str) -> io::Result<()> {
         Ok(())
     } else {
         Err(io::Error::other(
-            if reply.is_empty() { "no reply, check status before retrying" } else { reply.trim_end() }.to_owned(),
+            if reply.is_empty() {
+                "no reply, check status before retrying"
+            } else {
+                reply.trim_end()
+            }
+            .to_owned(),
         ))
     }
+}
+
+// Only the single owner may call this, after locking and entering its directory.
+// A crashed owner can leave its reserved socket behind. Preserve all other files.
+pub fn listen(mut run: impl FnMut(&str) -> crate::Fallible<String>) -> crate::Fallible<()> {
+    use std::fs;
+    use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
+    use std::os::unix::net::UnixListener;
+
+    let socket = "owner.sock";
+    let uid = fs::metadata(".")?.uid();
+    match fs::symlink_metadata(socket) {
+        Ok(m) if m.file_type().is_socket() && m.uid() == uid && m.nlink() == 1 => {
+            fs::remove_file(socket)?
+        }
+        Ok(_) => return Err("unexpected entry at owner.sock".into()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
+    }
+    let listener = UnixListener::bind(socket)?;
+    fs::set_permissions(socket, fs::Permissions::from_mode(0o600))?;
+    for peer in listener.incoming() {
+        let mut peer = peer?;
+        match receive(&mut peer) {
+            Ok(command) => {
+                let reply = match run(&command) {
+                    Ok(answer) => format!("ok {answer}\n"),
+                    Err(e) => format!("err {e}\n"),
+                };
+                // Losing the reply does not imply losing the transaction.
+                let _ = transmit(&mut peer, reply.as_bytes());
+            }
+            Err(_) => {
+                let _ = transmit(&mut peer, b"err invalid or incomplete command\n");
+            }
+        }
+    }
+    Ok(())
+}
+
+fn remaining(start: std::time::Instant) -> io::Result<Duration> {
+    Duration::from_secs(3)
+        .checked_sub(start.elapsed())
+        .filter(|d| !d.is_zero())
+        .ok_or_else(|| io::Error::other("owner IO timeout"))
+}
+
+fn receive(peer: &mut UnixStream) -> io::Result<String> {
+    use std::io::Read;
+    let start = std::time::Instant::now();
+    let mut bytes = Vec::new();
+    let mut chunk = [0u8; 8192];
+    loop {
+        peer.set_read_timeout(Some(remaining(start)?))?;
+        let n = peer.read(&mut chunk)?;
+        if n == 0 {
+            return String::from_utf8(bytes).map_err(|_| io::Error::other("invalid UTF-8"));
+        }
+        if bytes.len() + n > crate::SOURCE_LIMIT {
+            return Err(io::Error::other("command too large"));
+        }
+        bytes.extend_from_slice(&chunk[..n]);
+    }
+}
+
+fn transmit(peer: &mut UnixStream, mut reply: &[u8]) -> io::Result<()> {
+    let start = std::time::Instant::now();
+    while !reply.is_empty() {
+        peer.set_write_timeout(Some(remaining(start)?))?;
+        let n = peer.write(reply)?;
+        if n == 0 {
+            return Err(io::Error::other("short reply"));
+        }
+        reply = &reply[n..];
+    }
+    Ok(())
 }

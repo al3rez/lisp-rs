@@ -281,6 +281,17 @@ def pressure(base):
             assert request(p, ctl("SNAPSHOT low")) == error
             assert request(p, ctl("PROBE")) == error
             assert contents(p) == {"p1": product}
+            # Leave exactly enough space to sync the new source bank.
+            # The commit record must still fail without switching versions.
+            page = os.statvfs(base).f_frsize
+            bytes_needed = sum(len(code.encode()) + 5 for code in (feature, shop))
+            with filler.open("r+b") as pad:
+                pad.truncate(filler.stat().st_size - ((bytes_needed + page - 1) // page) * page)
+            old = (root / "state").read_bytes()
+            assert request(p, ["reload", feature]) == error
+            assert (root / "releases-0").stat().st_size == bytes_needed
+            assert (root / "state").read_bytes() == old
+            assert request(p, ctl("STATUS")) == ["ready", 1]
             filler.unlink()
             check(p, 1, 305)
         with session(root) as p:

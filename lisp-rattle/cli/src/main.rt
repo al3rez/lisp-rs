@@ -29,7 +29,7 @@ fn run() -> Fallible<()> {
         );
     }
     let args: Vec<String> = env::args().skip(1).collect();
-    let usage = "Usage: lisp-rattle [FILE|-] | serve FILE SOCKET | send SOCKET | app FILE [DIR] | app - DIR | restore SNAPSHOT SHA256 DIR | metrics SOCKET | renderer | checkout | classic DIR | catalog MERCHANT | render THEME VIEW | orders FILE | offer FILE CENTS UNITS";
+    let usage = "Usage: lisp-rattle [FILE|-] | serve FILE SOCKET | send SOCKET | app FILE [DIR] | app - DIR | app-server FILE|- DIR | restore SNAPSHOT SHA256 DIR | metrics SOCKET | renderer | checkout | classic DIR | catalog MERCHANT | render THEME VIEW | orders FILE | offer FILE CENTS UNITS";
     match args.as_slice() {
         [] => repl(&mut Image::new())?,
         [flag] if flag == "--help" || flag == "-h" => println!("{usage}"),
@@ -38,6 +38,7 @@ fn run() -> Fallible<()> {
         [file] => println!("{}", Image::new().eval(file, &source(file)?)?),
         [cmd, file] if cmd == "app" && file != "-" => session::serve(file, None)?,
         [cmd, file, dir] if cmd == "app" => session::serve(file, Some(dir))?,
+        [cmd, file, dir] if cmd == "app-server" => session::listen(file, dir)?,
         [cmd, snapshot, digest, dir] if cmd == "restore" => {
             let file = env::current_dir()?.join(snapshot);
             durable::Disk::open(dir, true)?.restore(&file, digest)?

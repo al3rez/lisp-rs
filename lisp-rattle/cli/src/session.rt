@@ -78,16 +78,21 @@ impl Session {
         }
     }
 
-    fn run(&mut self, line: &str) -> Fallible<String> {
+    fn run(&mut self, line: &str, shared: bool) -> Fallible<String> {
         if let Some(disk) = &self.disk {
             disk.guard()?;
+        }
+        // Mutations need a complete JSON array. EOF can truncate a raw release.
+        if shared && matches!(line.trim_end(), "LISP/1 PROBE" | "LISP/1 STATUS") {
+            return self.control(line);
         }
         let command = Value::from_json(line)?;
         let args = command.as_list().ok_or("expected a command array")?;
         if let [op, payload] = args {
             let text = payload.as_str().ok_or("expected text")?;
             return match op.as_str() {
-                Some("reload") => self.publish(self.version, text),
+                Some("reload") if !shared => self.publish(self.version, text),
+                Some("reload") => Err("use a versioned LISP/1 PUBLISH".into()),
                 Some("control") => self.control(text),
                 _ => Err("expected reload or control".into()),
             };
@@ -119,6 +124,31 @@ impl Session {
 }
 
 pub fn serve(seed: &str, directory: Option<&str>) -> Fallible<()> {
+    let mut session = open(seed, directory)?;
+    commands(|line| session.run(line, false))
+}
+
+pub fn listen(seed: &str, directory: &str) -> Fallible<()> {
+    let mut session = open(seed, Some(directory))?;
+    let mut completed = 0u64;
+    let mut rejected = 0u64;
+    crate::control::listen(|line| {
+        if line.trim_end() == "LISP/1 METRICS" {
+            return Ok(format!(
+                "lisp_release_version {}\nlisp_owner_commands_total {completed}\nlisp_owner_errors_total {rejected}",
+                session.version
+            ));
+        }
+        let result = session.run(line, true);
+        completed = completed.saturating_add(1);
+        if result.is_err() {
+            rejected = rejected.saturating_add(1);
+        }
+        result
+    })
+}
+
+fn open(seed: &str, directory: Option<&str>) -> Fallible<Session> {
     let initial = std::env::current_dir()?;
     let mut disk = directory
         .map(|dir| Disk::open(dir, seed != "-"))
@@ -150,14 +180,13 @@ pub fn serve(seed: &str, directory: Option<&str>) -> Fallible<()> {
         history,
         image,
     } = loaded;
-    let mut session = Session {
+    Ok(Session {
         source,
         version,
         history,
         image,
         disk,
-    };
-    commands(|line| session.run(line))
+    })
 }
 
 fn commands(run: impl FnMut(&str) -> Fallible<String>) -> Fallible<()> {

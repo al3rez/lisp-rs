@@ -62,6 +62,8 @@ pub(super) struct Renderer {
     expected: Json,
     worker: Option<Worker>,
     rendered: u64,
+    classic_views: u64,
+    classic_changes: u64,
     restarts: u64,
     digest: String,
 }
@@ -99,12 +101,23 @@ impl Renderer {
             Value::object(bindings),
             Value::string(css),
             Value::string(design),
+            Value::string(classic::ITEMS),
         ])
         .to_json()?;
         fail_if!(!path.is_file(), "expected a regular renderer executable");
         let digest = checksum(&path)?;
         fail_if!(*PIN.get_or_init(|| digest.clone()) != digest, "renderer executable changed, restart the host");
-        let mut renderer = Self { digest, path, release, expected, worker: None, rendered: 0, restarts: 0 };
+        let mut renderer = Self {
+            digest,
+            path,
+            release,
+            expected,
+            worker: None,
+            rendered: 0,
+            classic_views: 0,
+            classic_changes: 0,
+            restarts: 0,
+        };
         renderer.start()?;
         Ok(renderer)
     }
@@ -127,11 +140,11 @@ impl Renderer {
     }
 
     fn call(&mut self, payload: &str) -> Result<String> {
-        // A render has no writes. Recover a broken connection once with
-        // the same release. Never replay an application or payment command.
+        // Worker calls compute pure results. Only the host commits changes
+        // once, after a valid response, even when the connection is retried.
         if let Some(worker) = self.worker.as_mut() {
             if let Ok(response) = worker.exchange(payload) {
-                return Ok(serde_json::from_str(&response)?);
+                return Ok(response);
             }
             self.worker = None;
         }
@@ -141,24 +154,52 @@ impl Renderer {
         let mut worker = self.worker.take().ok_or("renderer did not start")?;
         let response = worker.exchange(payload)?;
         self.worker = Some(worker);
-        Ok(serde_json::from_str(&response)?)
+        Ok(response)
     }
 
     pub fn probe(&mut self) -> Result<()> {
-        fail_if!(self.call(r#"["probe",[]]"#)? != "ready", "renderer not ready");
+        fail_if!(self.call(r#"["probe",[]]"#)?.trim() != r#""ready""#, "renderer not ready");
         Ok(())
     }
 
     pub fn render(&mut self, name: &str, args: &[Value]) -> Result<String> {
         let request = Value::list(vec![Value::string(name), Value::list(args.to_vec())]).to_json()?;
-        let html = self.call(&request)?;
+        let html: String = serde_json::from_str(&self.call(&request)?)?;
         fail_if!(html.len() > 2 * 1024 * 1024, "rendered page too large");
         self.rendered = self.rendered.saturating_add(1);
         Ok(html)
     }
 
+    pub fn classic(
+        &mut self,
+        change: bool,
+        parts: &[&str],
+        fields: &[(String, String)],
+        state: &Value,
+    ) -> Result<classic::Outcome> {
+        let name = if change { "classic/change" } else { "classic/view" };
+        let request = format!(
+            r#"["{name}",[{},{},{}]]"#,
+            serde_json::to_string(parts)?,
+            serde_json::to_string(fields)?,
+            state.to_json()?
+        );
+        let reply = Value::from_json(&self.call(&request)?)?;
+        let result = classic::decode(&reply, change, state)?;
+        match &result {
+            classic::Outcome::Page(_) => {
+                self.rendered = self.rendered.saturating_add(1);
+                self.classic_views = self.classic_views.saturating_add(1);
+            }
+            classic::Outcome::Update(..) => self.classic_changes = self.classic_changes.saturating_add(1),
+            classic::Outcome::Problem(_) => {}
+        }
+        Ok(result)
+    }
+
     pub fn status(&self) -> Json {
         json!({"mode":"process","pid":self.worker.as_ref().map(|w| w.child.id()),
+               "classic_views":self.classic_views,"classic_changes":self.classic_changes,
                "renders":self.rendered,"restarts":self.restarts,"sha256":self.digest})
     }
 }

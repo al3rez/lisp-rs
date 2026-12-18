@@ -1,14 +1,16 @@
 //! One immutable release per worker. The host switches workers only after
 //! compilation, the release check and metadata comparison all succeed.
 use crate::{Fallible, Image, Value, session};
+use lisp_rattle::classic::Catalog;
 use lisp_rattle::theme::{Draft, Theme};
 
-fn load(input: &Value) -> Fallible<(Theme, String)> {
-    let [version, source, classic, bindings, css, design] =
+fn load(input: &Value) -> Fallible<((Theme, Catalog), String)> {
+    let [version, source, classic, bindings, css, design, items] =
         input.as_list().ok_or("expected release")?
     else {
         return Err("invalid release".into());
     };
+    let catalog = Catalog::load(items.as_str().ok_or("expected catalog")?)?;
     let mut image = Image::new();
     for (name, value) in bindings.as_object().ok_or("expected asset bindings")? {
         if !(name.starts_with("classic/") || name.starts_with("assets/")) {
@@ -38,16 +40,47 @@ fn load(input: &Value) -> Fallible<(Theme, String)> {
         names(&theme.themes),
         names(&theme.accents),
         names(&theme.arts),
+        Value::string("classic/1"),
     ])
     .to_json()?;
-    Ok((theme, ready))
+    Ok(((theme, catalog), ready))
+}
+
+// The host supplies the current visitor on every call. The worker owns no
+// session state, so a broken socket can be retried before the single commit.
+fn classic(theme: &mut Theme, catalog: &Catalog, change: bool, args: &[Value]) -> Fallible<String> {
+    let [segments, fields, state] = args else {
+        return Err("expected path, fields and visitor".into());
+    };
+    let mut path = Vec::new();
+    for part in segments.as_list().ok_or("expected path")? {
+        path.push(part.as_str().ok_or("expected path segment")?);
+    }
+    let params = session::pairs(fields)?;
+    let error = if change {
+        match catalog.change(&path, &params, state) {
+            Ok((dest, next)) => {
+                return Ok(Value::list(vec![Value::int(303), Value::string(&dest), next]).to_json()?);
+            }
+            Err(error) => error,
+        }
+    } else {
+        match catalog.view(&path, &params, state) {
+            Ok(args) => {
+                let html = theme.render("classic/render", &args)?;
+                return Ok(Value::list(vec![Value::int(200), Value::string(&html)]).to_json()?);
+            }
+            Err(error) => error,
+        }
+    };
+    Ok(Value::list(vec![Value::int(i64::from(error.0)), Value::string(error.1)]).to_json()?)
 }
 
 pub fn serve() -> Fallible<()> {
-    let mut live: Option<Theme> = None;
+    let mut live: Option<(Theme, Catalog)> = None;
     session::lines(4 * 1024 * 1024, |line| {
         let request = Value::from_json(line)?;
-        let Some(theme) = live.as_mut() else {
+        let Some((theme, catalog)) = live.as_mut() else {
             let (theme, ready) = load(&request)?;
             live = Some(theme);
             return Ok(ready);
@@ -59,7 +92,10 @@ pub fn serve() -> Fallible<()> {
         let args = args.as_list().ok_or("expected arguments")?;
         match (name, args.len()) {
             ("probe", 0) => Ok("\"ready\"".into()),
-            ("classic/render", 2) | ("user/render", 3) => {
+            ("classic/view", 3) | ("classic/change", 3) => {
+                classic(theme, catalog, name == "classic/change", args)
+            }
+            ("user/render", 3) => {
                 Ok(Value::string(&theme.render(name, args)?).to_json()?)
             }
             _ => Err("unknown renderer request".into()),

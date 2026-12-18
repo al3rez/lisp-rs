@@ -15,7 +15,7 @@ macro_rules! asset {
     };
 }
 pub(super) const SOURCE: &str = include_str!(asset!("store.lisp"));
-const ITEMS: &str = include_str!(asset!("catalog.json"));
+pub(super) const ITEMS: &str = include_str!(asset!("catalog.json"));
 thread_local! {
     static GUEST: Value = Value::from_json(EMPTY).expect("empty visitor session");
     static CATALOG: Catalog = Catalog::load(ITEMS).expect("bundled classic catalog");
@@ -52,6 +52,54 @@ pub(super) static PHOTOS: include_dir::Dir =
 
 fn problem((code, message): (u16, &str)) -> Resp {
     if code == 404 { Resp::not_found() } else { Resp::text(code, message) }
+}
+
+pub(super) enum Outcome {
+    Page(String),
+    Update(String, Value),
+    Problem(Resp),
+}
+
+fn revision(state: &Value) -> Result<i64> {
+    Ok(state
+        .as_object()
+        .and_then(|s| s.get("rev"))
+        .and_then(Value::as_int)
+        .filter(|n| *n >= 0)
+        .ok_or("missing visitor revision")?)
+}
+
+// A worker cannot choose an external redirect, replace a session with an
+// error frame, or rewind a visitor's revision. Empty checkout is a no-op.
+pub(super) fn decode(reply: &Value, change: bool, state: &Value) -> Result<Outcome> {
+    let [code, body, rest @ ..] = reply.as_list().ok_or("expected classic response")? else {
+        return Err("short classic response".into());
+    };
+    let text = body.as_str().ok_or("expected classic text")?;
+    match (change, code.as_int(), rest) {
+        (false, Some(200), []) if text.len() <= 2 * 1024 * 1024 => Ok(Outcome::Page(text.into())),
+        (_, Some(status @ (400 | 404 | 409 | 500)), []) => Ok(Outcome::Problem(problem((status as u16, text)))),
+        (true, Some(303), [next]) => {
+            let local = text == "/classic"
+                || text
+                    .strip_prefix("/classic/")
+                    .is_some_and(|path| path.split('/').all(|part| super::slug_ok(part, 60)));
+            fail_if!(!local, "invalid classic redirect");
+            let data = next.as_object().ok_or("missing classic session")?;
+            let valid = ["cart", "bids", "ratings", "wish"]
+                .iter()
+                .all(|key| data.get(*key).and_then(Value::as_object).is_some())
+                && data.get("signed").and_then(Value::as_bool).is_some()
+                && data.get("orders").and_then(Value::as_list).is_some_and(|orders| orders.len() <= 10);
+            let unchanged = text == "/classic/cart" && next == state;
+            fail_if!(
+                !valid || (!unchanged && revision(state)?.checked_add(1) != Some(revision(next)?)),
+                "invalid classic update"
+            );
+            Ok(Outcome::Update(text.into(), next.clone()))
+        }
+        _ => Err("unexpected classic response".into()),
+    }
 }
 
 pub(super) async fn route(req: Req, ctx: &Arc<Ctx>) -> Resp {
@@ -92,16 +140,31 @@ fn serve(core: &mut Core, ctx: &Ctx, req: &Req, token: Option<String>) -> Result
         };
         return core.catalog_page(key, |c| {
             let state = session()?;
+            if let Some(worker) = c.release.renderer.as_mut() {
+                return match worker.classic(false, &parts, &req.query, &state)? {
+                    Outcome::Page(html) => Ok(Resp::html(200, html)),
+                    Outcome::Problem(resp) => Ok(resp),
+                    _ => Err("unexpected classic update".into()),
+                };
+            }
             match CATALOG.with(|catalog| catalog.view(&parts, &req.query, &state)) {
-                Ok(args) => Ok(Resp::html(200, c.render_lisp("classic/render", &args)?)),
+                Ok(args) => Ok(Resp::html(200, c.release.program.render("classic/render", &args)?)),
                 Err(error) => Ok(problem(error)),
             }
         });
     }
     let state = session()?;
-    let (dest, next) = match CATALOG.with(|catalog| catalog.change(&parts, &req.form, &state)) {
-        Ok(update) => update,
-        Err(error) => return Ok(problem(error)),
+    let (dest, next) = if let Some(worker) = core.release.renderer.as_mut() {
+        match worker.classic(true, &parts, &req.form, &state)? {
+            Outcome::Update(dest, next) => (dest, next),
+            Outcome::Problem(resp) => return Ok(resp),
+            _ => return Err("unexpected classic page".into()),
+        }
+    } else {
+        match CATALOG.with(|catalog| catalog.change(&parts, &req.form, &state)) {
+            Ok(update) => update,
+            Err(error) => return Ok(problem(error)),
+        }
     };
     let key = match token {
         Some(key) if stored.is_some() => key,
@@ -128,4 +191,21 @@ fn catalog_has_one_embedded_jpeg_per_item() {
         assert!(bytes.starts_with(&[0xff, 0xd8, 0xff]), "invalid JPEG {file}");
     }
     assert_eq!(photos.len(), PHOTOS.files().count());
+}
+
+#[test]
+fn reject_malformed_updates_before_persistence() {
+    let guest = Value::from_json(EMPTY).unwrap();
+    let (_, next) = CATALOG.with(|c| c.change(&["enter"], &[], &guest)).unwrap();
+    let update = |target: &str, state: &Value| Value::list(vec![Value::int(303), Value::string(target), state.clone()]);
+    let valid = update("/classic/account", &next);
+    assert!(matches!(decode(&valid, true, &guest), Ok(Outcome::Update(..))));
+    assert!(decode(&valid, false, &guest).is_err());
+    assert!(decode(&valid, true, &next).is_err());
+    for target in ["//host", "/classic/../admin", "/classic/cart\r\n", "/classic//account"] {
+        assert!(decode(&update(target, &next), true, &guest).is_err());
+    }
+    for text in [r#"["error"]"#, r#"[200,"html"]"#, r#"[303,"/classic",{"rev":1}]"#, r#"[409,"conflict",{}]"#] {
+        assert!(decode(&Value::from_json(text).unwrap(), true, &guest).is_err());
+    }
 }

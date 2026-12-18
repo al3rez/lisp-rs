@@ -20,14 +20,14 @@ def control(*args):
     return json.loads(subprocess.check_output([host, args[0], directory, *args[1:]], timeout=12))
 
 
-def request(path, cookie="", body=None):
+def request(path, cookie="", body=None, status=None):
     conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
     try:
         conn.request("POST" if body else "GET", path, body=body, headers={
             "Origin": origin, "Content-Type": "application/x-www-form-urlencoded", "Cookie": cookie,
         })
         reply = conn.getresponse()
-        assert reply.status == (303 if body else 200), reply.status
+        assert reply.status == (status or (303 if body else 200)), reply.status
         return reply.read(), reply.getheader("Set-Cookie", "").split(";")[0]
     finally:
         conn.close()
@@ -55,7 +55,10 @@ with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
         assert cookie
         cart, _ = request("/classic/cart", cookie)
         assert b"Hearts in Atlantis" in cart
-        assert control("status")["renderer"]["renders"] > 0
+        first = control("status")["renderer"]
+        assert first["classic_views"] == first["classic_changes"] == 1
+        assert request("/classic/cart", cookie)[0] == cart
+        assert control("status")["renderer"]["classic_views"] == 1
         checkout = request("/classic/checkout", cookie)[0]
         os.kill(initial["pid"], signal.SIGKILL)
         # Checkout always reaches the renderer, even with a warm cart cache.
@@ -84,7 +87,16 @@ with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
         assert request("/classic/cart", cookie)[0] == cart
         assert control("rollback", "2", "1") == 3
         assert request("/classic/cart", cookie)[0] == cart
-        print("Isolated renderer restart, rejection, publication and rollback preserved the cart")
+        current = control("status")["renderer"]
+        os.kill(current["pid"], signal.SIGKILL)
+        request("/classic/place", cookie, "revision=1")
+        request("/classic/place", cookie, "revision=1", 409)
+        assert b"Hearts in Atlantis" in request("/classic/order/1002", cookie)[0]
+        assert b"is empty" in request("/classic/cart", cookie)[0]
+        recovered = control("status")["renderer"]
+        assert recovered["restarts"] == recovered["classic_changes"] == 1
+        assert recovered["classic_views"] == 3
+        print("Worker restart, release rejection, rollback, cart persistence and single checkout passed")
     finally:
         app.terminate()
         app.wait(timeout=12)

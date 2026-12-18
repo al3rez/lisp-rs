@@ -84,6 +84,9 @@ def exercise(work, args):
         renderer = status["renderer"]
         if args.renderer:
             assert renderer["mode"] == "process" and renderer["renders"] > 0
+            assert renderer["classic_views"] > 0
+            if event == "checkpoint":
+                assert renderer["classic_changes"] == 2
             pids.append(renderer["pid"])
         else:
             assert renderer["mode"] == "embedded"
@@ -127,6 +130,11 @@ def exercise(work, args):
                     worker_kills += 1
                 assert control("publish", str(version), theme) == version + 1
                 version += 1
+                _, other, _ = request("/classic/add", post="id=hearts")
+                assert other and other != visitor
+                assert request("/classic/place", other, "revision=1")[2] == "/classic/order/1002"
+                request("/classic/place", other, "revision=1", 409)
+                assert b"Hearts in Atlantis" in request("/classic/order/1002", other)[0]
                 buy()
                 verify("checkpoint")
             assert b"Cup" in request("/s/kiln/p/cup")[0]

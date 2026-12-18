@@ -117,12 +117,21 @@ containment but no privilege isolation. It receives theme code, assets and
 page data over a private socket pair, including the data needed to display
 orders. It receives no inherited environment or database credentials.
 
-Each release starts a fresh worker. The host checks the stylesheet and
-theme options against its own compilation before switching. Only pure
-page renders and probes can be retried after a disconnect. A failed worker
-restart fails the request. The host retains exclusive responsibility for
-persistence, authentication, checkout and payment processing. Inspect
-`status` for the process ID, executable SHA-256, render count and restarts.
+Each release loads its catalog once. The host requires a matching
+`classic/1` capability, stylesheet and theme options before switching.
+Deploy the host and worker as a pair. Earlier workers fail the handshake.
+
+For Classic, the worker takes path segments, ordered fields and one visitor's
+current state. It computes the page or a proposed update, including bids,
+wishlists and mock orders. The host checks the response shape, local redirect
+and revision before committing once. A disconnect can retry a pure computation
+with the original inputs. A failed restart fails the request. The host owns
+cookies, expiry, persistence, authentication and merchant payment processing.
+
+`status` reports the process ID, executable SHA-256, renders and restarts.
+`classic_views` counts successful uncached pages and `classic_changes` counts
+accepted change responses, including no-op redirects. They reset when a
+release is installed and do not count durable orders.
 Match the hash with the binary produced by the native gate. A process ID
 alone cannot distinguish the portable preview from a native build.
 

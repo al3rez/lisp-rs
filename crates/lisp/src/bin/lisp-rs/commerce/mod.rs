@@ -112,7 +112,8 @@ fn build(source: &str, version: i64) -> Result<Release> {
     let stylesheet = external.as_ref().map(|_| draft.css.clone());
     let program = draft.finish(&theme.url, &design_css.url)?;
     let renderer = if let Some((path, bindings)) = external {
-        let expected = json!([version, stylesheet, program.design, program.themes, program.accents, program.arts]);
+        let expected =
+            json!([version, stylesheet, program.design, program.themes, program.accents, program.arts, "classic/1"]);
         Some(renderer::Renderer::configure(
             path.into(),
             &bindings,

@@ -184,6 +184,21 @@ pub fn classic(dir: &str) -> Fallible<()> {
     })
 }
 
+// Preserve order and duplicate keys exactly as received by the HTTP host.
+pub fn pairs(rows: &Value) -> Fallible<Vec<(String, String)>> {
+    let mut fields = Vec::new();
+    for row in rows.as_list().ok_or("expected field pairs")? {
+        let [key, value] = row.as_list().ok_or("expected a pair")? else {
+            return Err("expected two fields".into());
+        };
+        fields.push((
+            key.as_str().ok_or("expected key")?.to_string(),
+            value.as_str().ok_or("expected text")?.to_string(),
+        ));
+    }
+    Ok(fields)
+}
+
 // Standalone mock processor. A start message supplies the same ordered form
 // fields as the host (including repeated country names). No network or keys.
 pub fn checkout() -> Fallible<()> {
@@ -198,18 +213,10 @@ pub fn checkout() -> Fallible<()> {
             .first()
             .and_then(Value::as_str)
             .ok_or("expected a command")?;
-        let mut fields = Vec::new();
-        if let [_, rows] = args {
-            for row in rows.as_list().ok_or("expected field pairs")? {
-                let [key, value] = row.as_list().ok_or("expected a pair")? else {
-                    return Err("expected two fields".into());
-                };
-                fields.push((
-                    key.as_str().ok_or("expected key")?.to_string(),
-                    value.as_str().ok_or("expected text")?.to_string(),
-                ));
-            }
-        }
+        let fields = match args {
+            [_, rows] => pairs(rows)?,
+            _ => Vec::new(),
+        };
         let mut event = Value::nil();
         if command == "start" && args.len() == 2 {
             sequence = sequence.checked_add(1).ok_or("session counter overflow")?;

@@ -158,13 +158,28 @@ print("Hosted mock checkout, decline, payment replay, deadline and event checks 
 theme = Path("examples/bazaar/theme.lisp").read_text()
 setup = [9, theme, "(ns classic) (defn render (view data) (str view header))",
          {"classic/header": " keeps its release"}, "theme.css", "/admin/design.css"]
+setup.append(Path("examples/bazaar/classic/catalog.json").read_text())
 render = ["user/render", ["home", store, {"products": [item]}]]
-requests = [setup, ["probe", []], render, ["classic/render", ["demo", {}]],
-            ["user/check", []], setup, render]
+guest = dict(rev=0, signed=False, cart={}, wish={}, orders=[], ratings={}, bids={})
+view = ["classic/view", [["search"], [["q", "heart"]], guest]]
+add = ["classic/change", [["add"], [["id", "hearts"], ["id", "poster"]], guest]]
+basket = dict(guest, cart={"hearts": 1}, rev=1)
+place = ["classic/change", [["place"], [["revision", "1"]], basket]]
+requests = [setup[:-1], setup[:-1] + ["bad catalog"], setup, ["probe", []], render, view,
+            ["user/check", []], setup, render, add, add, place, place,
+            ["classic/change", [["place"], [["revision", "0"]], basket]],
+            ["classic/change", [["add"], [["id"]], guest]],
+            ["classic/view", [["missing"], [], guest]], view]
 result = subprocess.run([binary, "renderer"], input="".join(json.dumps(c) + "\n" for c in requests),
                         capture_output=True, text=True, timeout=30, check=True)
 rows = [json.loads(line) for line in result.stdout.splitlines()]
-assert rows[0][0] == 9 and len(rows[0][1]) > 100 and rows[1] == "ready", result.stderr
-assert rows[2] == home.rstrip("\n") and rows[3] == "demo keeps its release", result.stderr
-assert rows[4:6] == [["error"], ["error"]] and rows[6] == rows[2]
-print("Renderer handshake, restricted entry points, output parity and immutable release passed")
+assert len(rows) == len(requests) and rows[:2] == [["error"]] * 2, result.stderr
+assert rows[2][0] == 9 and len(rows[2][1]) > 100 and rows[2][-1] == "classic/1" and rows[3] == "ready"
+assert rows[4] == home.rstrip("\n") and rows[5] == [200, "search keeps its release"], result.stderr
+assert rows[6:8] == [["error"], ["error"]] and rows[8] == rows[4]
+assert rows[9] == rows[10] == [303, "/classic/cart", basket]
+assert rows[11] == rows[12] and rows[11][:2] == [303, "/classic/order/1002"]
+paid = rows[11][2]
+assert paid["rev"] == 2 and paid["cart"] == {} and len(paid["orders"]) == 1
+assert rows[13][0] == 409 and rows[14] == ["error"] and rows[15][0] == 404 and rows[16] == rows[5]
+print("Renderer handshake, restricted entry points, output parity and replayable Classic transitions passed")

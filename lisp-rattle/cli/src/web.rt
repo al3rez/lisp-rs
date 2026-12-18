@@ -1,0 +1,140 @@
+//! Bounded FastCGI workers and a separate administrative listener.
+//! The image, storage lock and commit decisions stay on this thread.
+use crate::{
+    Fallible,
+    fastcgi::{self, error},
+    metrics::Metrics,
+    owner, session,
+};
+use lisp_rattle::app::{Http, Response};
+use std::{
+    io::{self, Write},
+    sync::{
+        Arc,
+        atomic::Ordering::Relaxed,
+        mpsc::{SyncSender, sync_channel},
+    },
+    thread,
+    time::{Duration, Instant},
+};
+
+enum Job {
+    Web(Http, Instant, SyncSender<Response>),
+    Control(String, Instant, SyncSender<Result<String, String>>),
+    Stopped,
+}
+
+fn submit(queue: &SyncSender<Job>, request: Http) -> Response {
+    let (reply, result) = sync_channel(1);
+    if queue
+        .try_send(Job::Web(request, Instant::now(), reply))
+        .is_err()
+    {
+        return error(503, "busy");
+    }
+    result.recv().unwrap_or_else(|_| error(503, "unavailable"))
+}
+
+pub fn serve(seed: &str, dir: &str) -> Fallible<()> {
+    let mut session = session::open(seed, Some(dir))?;
+    let key = session.storage()?.web_key(true)?;
+    let control = owner::bind("owner.sock")?;
+    let socket = owner::bind("web.sock")?;
+    let metrics = Arc::new(Metrics::new(session.version as u64));
+    // Each of the four responders has at most one outstanding request.
+    // Always reserve one queue slot for the private owner client.
+    let (queue, jobs) = sync_channel::<Job>(5);
+    for _ in 0..4 {
+        let sender = queue.clone();
+        let listener = socket.try_clone()?;
+        let key = key.clone();
+        let stats = metrics.clone();
+        thread::Builder::new().spawn(move || {
+            for peer in listener.incoming() {
+                let Ok(peer) = peer else { break };
+                let start = Instant::now();
+                match fastcgi::handle(peer, &key, |request| submit(&sender, request)) {
+                    Ok(status) => stats.response(status, start.elapsed()),
+                    Err(e) => {
+                        if matches!(
+                            e.kind(),
+                            io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+                        ) {
+                            stats.timeouts.inc();
+                        }
+                        stats.transport_errors.inc();
+                    }
+                }
+            }
+            let _ = sender.send(Job::Stopped);
+        })?;
+    }
+    thread::Builder::new().spawn(move || {
+        let _ = owner::listen(control, |line| {
+            let (reply, result) = sync_channel(1);
+            queue
+                .send(Job::Control(line.into(), Instant::now(), reply))
+                .map_err(|_| "owner stopped")?;
+            Ok(result.recv().map_err(|_| "outcome unknown")??)
+        });
+        let _ = queue.send(Job::Stopped);
+    })?;
+    println!("ready");
+    io::stdout().flush()?;
+    let wait = Duration::from_secs(3);
+    while let Ok(job) = jobs.recv() {
+        match job {
+            Job::Web(request, queued, reply) => {
+                let response = if queued.elapsed() > wait {
+                    metrics.queue_full.inc();
+                    error(503, "busy")
+                } else {
+                    let handle = || -> Fallible<Response> {
+                        let disk = session.storage()?;
+                        disk.guard()?;
+                        if request.method != "GET" && disk.web_key(false)? != key {
+                            return Err("web key changed".into());
+                        }
+                        session.request(request, Ok)
+                    };
+                    handle().unwrap_or_else(|e| {
+                        if e.is::<io::Error>() {
+                            metrics.db_errors.inc();
+                        }
+                        error(500, "handler failed")
+                    })
+                };
+                let _ = reply.send(response);
+            }
+            Job::Control(line, queued, reply) => {
+                let result = if queued.elapsed() > wait {
+                    Err("busy".to_owned())
+                } else if line.trim_end() == "LISP/1 METRICS" {
+                    Ok(metrics.render(0).trim_end().to_owned())
+                } else {
+                    let version = session.version;
+                    let start = Instant::now();
+                    let result = session.run(&line, true).and_then(|answer| {
+                        if line.trim_end() == "LISP/1 PROBE"
+                            && session.storage()?.web_key(false)? != key
+                        {
+                            return Err("web key changed".into());
+                        }
+                        Ok(answer)
+                    });
+                    if version != session.version {
+                        metrics.version.store(session.version as u64, Relaxed);
+                        metrics.published.inc();
+                        metrics.publication_time.observe(start.elapsed());
+                    } else if result.is_err() && line.trim_end() == "LISP/1 PROBE" {
+                        metrics.probes_failed.inc();
+                    }
+                    result.map_err(|e| e.to_string())
+                };
+                let _ = reply.send(result);
+            }
+            Job::Stopped => break,
+        }
+    }
+    Err("web listener stopped".into())
+}

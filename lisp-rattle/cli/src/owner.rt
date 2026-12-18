@@ -1,29 +1,34 @@
 //! Local transport for the standalone durable application.
 use std::{
     io::{self, Write},
-    os::unix::net::UnixStream,
+    os::unix::net::{UnixListener, UnixStream},
     time::Duration,
 };
 
 // Only the single owner may call this, after locking and entering its directory.
 // A crashed owner can leave its reserved socket behind. Preserve all other files.
-pub fn listen(mut run: impl FnMut(&str) -> crate::Fallible<String>) -> crate::Fallible<()> {
+pub fn bind(socket: &str) -> crate::Fallible<UnixListener> {
     use std::fs;
     use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
-    use std::os::unix::net::UnixListener;
 
-    let socket = "owner.sock";
     let uid = fs::metadata(".")?.uid();
     match fs::symlink_metadata(socket) {
         Ok(m) if m.file_type().is_socket() && m.uid() == uid && m.nlink() == 1 => {
             fs::remove_file(socket)?
         }
-        Ok(_) => return Err("unexpected entry at owner.sock".into()),
+        Ok(_) => return Err("unexpected entry at reserved socket path".into()),
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
         Err(e) => return Err(e.into()),
     }
     let listener = UnixListener::bind(socket)?;
     fs::set_permissions(socket, fs::Permissions::from_mode(0o600))?;
+    Ok(listener)
+}
+
+pub fn listen(
+    listener: UnixListener,
+    mut run: impl FnMut(&str) -> crate::Fallible<String>,
+) -> crate::Fallible<()> {
     for peer in listener.incoming() {
         let mut peer = peer?;
         match receive(&mut peer) {
@@ -43,7 +48,7 @@ pub fn listen(mut run: impl FnMut(&str) -> crate::Fallible<String>) -> crate::Fa
     Ok(())
 }
 
-fn remaining(start: std::time::Instant) -> io::Result<Duration> {
+pub fn remaining(start: std::time::Instant) -> io::Result<Duration> {
     Duration::from_secs(3)
         .checked_sub(start.elapsed())
         .filter(|d| !d.is_zero())
@@ -68,7 +73,7 @@ fn receive(peer: &mut UnixStream) -> io::Result<String> {
     }
 }
 
-fn transmit(peer: &mut UnixStream, mut reply: &[u8]) -> io::Result<()> {
+pub fn transmit(peer: &mut UnixStream, mut reply: &[u8]) -> io::Result<()> {
     let start = std::time::Instant::now();
     while !reply.is_empty() {
         peer.set_write_timeout(Some(remaining(start)?))?;

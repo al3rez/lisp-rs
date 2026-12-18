@@ -8,9 +8,9 @@ use lisp_rattle::{Image, Interrupt, Value, app, release};
 use std::collections::VecDeque;
 use std::io::{self, BufRead, Read, Write};
 
-struct Session {
+pub struct Session {
     source: String,
-    version: i64,
+    pub version: i64,
     history: VecDeque<(i64, String)>,
     image: Image,
     disk: Option<Disk>,
@@ -78,7 +78,7 @@ impl Session {
         }
     }
 
-    fn run(&mut self, line: &str, shared: bool) -> Fallible<String> {
+    pub fn run(&mut self, line: &str, shared: bool) -> Fallible<String> {
         if let Some(disk) = &self.disk {
             disk.guard()?;
         }
@@ -105,14 +105,32 @@ impl Session {
             path: path.as_str().ok_or("expected path")?.into(),
             body: body.to_json()?,
         };
+        self.request(request, |response| {
+            Ok(Value::list(vec![
+                Value::int(i64::from(response.status)),
+                Value::string(response.mime),
+                Value::string(&response.body),
+            ])
+            .to_json()?)
+        })
+    }
+
+    pub fn storage(&self) -> Fallible<&Disk> {
+        self.disk
+            .as_ref()
+            .ok_or_else(|| "missing image directory".into())
+    }
+
+    // Encode the response before committing. Failed encoding must leave the
+    // original image intact for every transport.
+    pub fn request<T>(
+        &mut self,
+        request: app::Http,
+        encode: impl FnOnce(app::Response) -> Fallible<T>,
+    ) -> Fallible<T> {
         let (response, update) =
             app::evaluate(&mut self.image, &self.source, self.version, request)?;
-        let output = Value::list(vec![
-            Value::int(i64::from(response.status)),
-            Value::string(response.mime),
-            Value::string(&response.body),
-        ])
-        .to_json()?;
+        let output = encode(response)?;
         if let Some((image, data)) = update {
             if let Some(disk) = &mut self.disk {
                 disk.save(&data)?;
@@ -132,7 +150,7 @@ pub fn listen(seed: &str, directory: &str) -> Fallible<()> {
     let mut session = open(seed, Some(directory))?;
     let mut completed = 0u64;
     let mut rejected = 0u64;
-    crate::owner::listen(|line| {
+    crate::owner::listen(crate::owner::bind("owner.sock")?, |line| {
         if line.trim_end() == "LISP/1 METRICS" {
             return Ok(format!(
                 "lisp_release_version {}\nlisp_owner_commands_total {completed}\nlisp_owner_errors_total {rejected}",
@@ -148,7 +166,7 @@ pub fn listen(seed: &str, directory: &str) -> Fallible<()> {
     })
 }
 
-fn open(seed: &str, directory: Option<&str>) -> Fallible<Session> {
+pub fn open(seed: &str, directory: Option<&str>) -> Fallible<Session> {
     let initial = std::env::current_dir()?;
     let mut disk = directory
         .map(|dir| Disk::open(dir, seed != "-"))

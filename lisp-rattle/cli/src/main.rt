@@ -4,11 +4,13 @@ mod console;
 mod control;
 mod digest;
 mod durable;
+mod fastcgi;
 mod live;
 mod metrics;
 mod owner;
 mod renderer;
 mod session;
+mod web;
 
 use console::{Fallible, SOURCE_LIMIT, repl, source};
 use lisp_rattle::{Image, Value};
@@ -30,7 +32,7 @@ fn run() -> Fallible<()> {
         );
     }
     let args: Vec<String> = env::args().skip(1).collect();
-    let usage = "Usage: lisp-rattle [FILE|-] | serve FILE SOCKET | send SOCKET | app FILE [DIR] | app - DIR | app-server FILE|- DIR | restore SNAPSHOT SHA256 DIR | metrics SOCKET | renderer | checkout | classic DIR | catalog MERCHANT | render THEME VIEW | orders FILE | offer FILE CENTS UNITS";
+    let usage = "Usage: lisp-rattle [FILE|-] | serve FILE SOCKET | send SOCKET | app FILE [DIR] | app - DIR | app-server FILE|- DIR | web FILE|- DIR | restore SNAPSHOT SHA256 DIR | metrics SOCKET | renderer | checkout | classic DIR | catalog MERCHANT | render THEME VIEW | orders FILE | offer FILE CENTS UNITS";
     match args.as_slice() {
         [] => repl(&mut Image::new())?,
         [flag] if flag == "--help" || flag == "-h" => println!("{usage}"),
@@ -40,6 +42,7 @@ fn run() -> Fallible<()> {
         [cmd, file] if cmd == "app" && file != "-" => session::serve(file, None)?,
         [cmd, file, dir] if cmd == "app" => session::serve(file, Some(dir))?,
         [cmd, file, dir] if cmd == "app-server" => session::listen(file, dir)?,
+        [cmd, file, dir] if cmd == "web" => web::serve(file, dir)?,
         [cmd, snapshot, digest, dir] if cmd == "restore" => {
             let file = env::current_dir()?.join(snapshot);
             durable::Disk::open(dir, true)?.restore(&file, digest)?

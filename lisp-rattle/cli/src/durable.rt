@@ -5,7 +5,7 @@ use crate::{Fallible, SOURCE_LIMIT, console, digest::sha256};
 use lisp_rattle::{Image, Interrupt, Value, app};
 use std::collections::VecDeque;
 use std::fs::{self, File, Metadata, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
@@ -189,6 +189,33 @@ impl Disk {
         };
         disk.guard()?;
         Ok(disk)
+    }
+
+    // Keep credentials outside snapshots. A restored copy starts with a
+    // new token. Only the image owner reads this file, never the Lisp program.
+    pub fn web_key(&self, initialize: bool) -> Fallible<String> {
+        const KEY: &str = "write.token";
+        self.guard()?;
+        if initialize
+            && matches!(fs::symlink_metadata(KEY), Err(e) if e.kind()==std::io::ErrorKind::NotFound)
+        {
+            let mut random = [0u8; 32];
+            File::open("/dev/urandom")?.read_exact(&mut random)?;
+            let mut text = String::with_capacity(64);
+            for byte in random {
+                text.push_str(&format!("{byte:02x}"));
+            }
+            self.stage(&text)?;
+            let result = fs::hard_link(STAGE, KEY);
+            fs::remove_file(STAGE)?;
+            result?;
+            self.lock.sync_all()?;
+        }
+        let key = self.read(KEY, 64)?.0;
+        if key.len() != 64 || !key.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err("invalid web write token".into());
+        }
+        Ok(sha256(&key))
     }
 
     pub fn guard(&self) -> Fallible<()> {

@@ -1,0 +1,222 @@
+//! FastCGI responder over a private Unix socket. One request per connection.
+//! Caddy terminates HTTP and TLS. No management records or multiplexing.
+use crate::{digest::sha256, owner};
+use lisp_rattle::app::{Http, Response};
+use std::{
+    io::{self, Read},
+    os::unix::net::UnixStream,
+    time::Instant,
+};
+
+const BEGIN: u8 = 1;
+const END: u8 = 3;
+const PARAMS: u8 = 4;
+const STDIN: u8 = 5;
+const STDOUT: u8 = 6;
+const MAX_BODY: usize = 128 * 1024;
+const MAX_PARAMS: usize = 64 * 1024;
+
+pub fn error(status: u16, message: &str) -> Response {
+    Response {
+        status,
+        mime: "text/plain; charset=utf-8",
+        editor: false,
+        body: message.into(),
+    }
+}
+
+struct Input<'a> {
+    peer: &'a mut UnixStream,
+    start: Instant,
+    id: [u8; 2],
+}
+
+impl Input<'_> {
+    fn read(&mut self, mut bytes: &mut [u8]) -> io::Result<()> {
+        while !bytes.is_empty() {
+            self.peer
+                .set_read_timeout(Some(owner::remaining(self.start)?))?;
+            let n = self.peer.read(bytes)?;
+            if n == 0 {
+                return Err(io::Error::other("short FastCGI record"));
+            }
+            bytes = &mut bytes[n..];
+        }
+        Ok(())
+    }
+
+    fn stream(&mut self, kind: u8, limit: usize) -> io::Result<Vec<u8>> {
+        let mut data = Vec::new();
+        for _ in 0..256 {
+            let mut header = [0u8; 8];
+            self.read(&mut header)?;
+            let [version, ty, hi, lo, a, b, padding, _] = header;
+            let size = u16::from_be_bytes([a, b]) as usize;
+            if version != 1 || ty != kind || [hi, lo] != self.id || size + data.len() > limit {
+                return Err(io::Error::other("unexpected FastCGI record"));
+            }
+            let offset = data.len();
+            data.resize(offset + size, 0);
+            self.read(&mut data[offset..])?;
+            self.read(&mut [0u8; 255][..padding as usize])?;
+            if size == 0 {
+                return Ok(data);
+            }
+        }
+        Err(io::Error::other("too many FastCGI records"))
+    }
+}
+
+// Lengths in the parameter stream are either one byte or 31 bits, big-endian.
+// Headers and values may straddle record boundaries.
+fn length(bytes: &mut &[u8]) -> Option<usize> {
+    let (&first, rest) = bytes.split_first()?;
+    if first < 128 {
+        *bytes = rest;
+        return Some(first as usize);
+    }
+    let [a, b, c, tail @ ..] = rest else {
+        return None;
+    };
+    *bytes = tail;
+    Some(u32::from_be_bytes([first & 127, *a, *b, *c]) as usize)
+}
+
+#[derive(Default)]
+struct Params<'a> {
+    method: Option<&'a str>,
+    uri: Option<&'a str>,
+    authorization: Option<&'a str>,
+    mime: Option<&'a str>,
+    size: Option<&'a str>,
+}
+
+fn params(mut bytes: &[u8]) -> Option<Params<'_>> {
+    let mut fields = Params::default();
+    while !bytes.is_empty() {
+        let n = length(&mut bytes)?;
+        let m = length(&mut bytes)?;
+        let name = bytes.get(..n)?;
+        let value = bytes.get(n..n + m)?;
+        bytes = &bytes[n + m..];
+        let dest = match name {
+            b"REQUEST_METHOD" => &mut fields.method,
+            b"REQUEST_URI" => &mut fields.uri,
+            b"HTTP_AUTHORIZATION" => &mut fields.authorization,
+            b"CONTENT_TYPE" => &mut fields.mime,
+            b"CONTENT_LENGTH" => &mut fields.size,
+            _ => continue,
+        };
+        if dest.replace(std::str::from_utf8(value).ok()?).is_some() {
+            return None;
+        }
+    }
+    Some(fields)
+}
+
+fn admit(fields: Params<'_>, body: Vec<u8>, key: &str) -> Result<Http, Response> {
+    let bad = || error(400, "invalid request");
+    let method = fields.method.ok_or_else(bad)?;
+    let path = fields.uri.ok_or_else(bad)?;
+    if !path.starts_with('/') || path.bytes().any(|c| c <= 32 || c == 127) {
+        return Err(bad());
+    }
+    if path.len() > 4096 {
+        return Err(error(414, "path too long"));
+    }
+    let size = fields.size.unwrap_or("");
+    if !(size.is_empty() && body.is_empty()) && size.parse::<usize>().ok() != Some(body.len()) {
+        return Err(bad());
+    }
+    match method {
+        "GET" if !body.is_empty() => return Err(error(400, "unexpected body")),
+        "GET" => {}
+        "POST" | "PUT" | "DELETE" => {
+            let auth = fields.authorization.and_then(|s| s.strip_prefix("Bearer "));
+            if !auth.is_some_and(|token| token.len() == 64 && sha256(token) == key) {
+                return Err(error(401, "unauthorized"));
+            }
+            let mime = fields
+                .mime
+                .unwrap_or("")
+                .split(';')
+                .next()
+                .unwrap_or("")
+                .trim();
+            if !mime.eq_ignore_ascii_case("application/json") {
+                return Err(error(415, "expected application/json"));
+            }
+        }
+        _ => return Err(error(405, "method not allowed")),
+    }
+    Ok(Http {
+        method: method.into(),
+        path: path.into(),
+        body: String::from_utf8(body).map_err(|_| bad())?,
+    })
+}
+
+fn record(out: &mut Vec<u8>, kind: u8, id: [u8; 2], bytes: &[u8]) {
+    let [hi, lo] = (bytes.len() as u16).to_be_bytes();
+    out.extend_from_slice(&[1, kind, id[0], id[1], hi, lo, 0, 0]);
+    out.extend_from_slice(bytes);
+}
+
+fn send(peer: &mut UnixStream, id: [u8; 2], reply: Response) -> io::Result<()> {
+    let policy = if reply.editor {
+        "default-src 'none'; script-src 'self'; connect-src 'self'; style-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
+    } else {
+        "default-src 'none'; style-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
+    };
+    let headers = format!(
+        "Status: {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\nContent-Security-Policy: {policy}\r\n\r\n",
+        reply.status,
+        reply.mime,
+        reply.body.len()
+    );
+    let mut out = Vec::with_capacity(headers.len() + reply.body.len() + 512);
+    record(&mut out, STDOUT, id, headers.as_bytes());
+    for bytes in reply.body.as_bytes().chunks(65535) {
+        record(&mut out, STDOUT, id, bytes);
+    }
+    record(&mut out, STDOUT, id, &[]);
+    record(&mut out, END, id, &[0; 8]);
+    owner::transmit(peer, &out)
+}
+
+pub fn handle(
+    mut peer: UnixStream,
+    key: &str,
+    submit: impl FnOnce(Http) -> Response,
+) -> io::Result<u16> {
+    let mut input = Input {
+        peer: &mut peer,
+        start: Instant::now(),
+        id: [0, 0],
+    };
+    let mut first = [0u8; 16];
+    input.read(&mut first)?;
+    let [1, BEGIN, hi, lo, 0, 8, pad, _, 0, 1, 0, _, _, _, _, _] = first else {
+        return Err(io::Error::other(
+            "expected a single FastCGI responder request",
+        ));
+    };
+    let id = [hi, lo];
+    if id == [0, 0] {
+        return Err(io::Error::other("invalid FastCGI ID"));
+    }
+    input.id = id;
+    input.read(&mut [0u8; 255][..pad as usize])?;
+    let fields = input.stream(PARAMS, MAX_PARAMS)?;
+    let body = input.stream(STDIN, MAX_BODY)?;
+    let request = params(&fields)
+        .ok_or_else(|| error(400, "invalid parameters"))
+        .and_then(|f| admit(f, body, key));
+    let reply = match request {
+        Ok(request) => submit(request),
+        Err(reply) => reply,
+    };
+    let status = reply.status;
+    send(&mut peer, id, reply)?;
+    Ok(status)
+}

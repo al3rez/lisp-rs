@@ -5,6 +5,8 @@ import json
 import os
 from pathlib import Path
 import select
+import socket
+from concurrent.futures import ThreadPoolExecutor
 import shutil
 import subprocess
 import sys
@@ -260,6 +262,112 @@ def kill_writers(tmp):
                 check(p, v, price, v % 2 == 0)
 
 
+def client(endpoint, command, ok=True):
+    data = command if isinstance(command, str) else json.dumps(command)
+    result = subprocess.run([binary, "send", endpoint], input=data, text=True,
+                            capture_output=True, timeout=12)
+    if ok:
+        assert result.returncode == 0, result
+        return json.loads(result.stdout)
+    assert result.returncode == 1 and result.stderr, result
+
+
+@contextmanager
+def owner(root, source):
+    endpoint = root / "owner.sock"
+    with subprocess.Popen([binary, "app-server", source, root], stderr=subprocess.PIPE) as p:
+        try:
+            end = time.monotonic() + 15
+            while True:
+                if p.poll() is not None:
+                    raise AssertionError(p.stderr.read())
+                assert time.monotonic() < end, "owner failed to become ready"
+                with socket.socket(socket.AF_UNIX) as stream:
+                    try:
+                        stream.connect(str(endpoint))
+                        break
+                    except (ConnectionRefusedError, FileNotFoundError):
+                        time.sleep(0.01)
+            assert endpoint.stat().st_mode & 0o777 == 0o600
+            yield endpoint
+        finally:
+            p.kill()
+            p.wait(timeout=10)
+
+
+def clients(tmp):
+    # An interrupted success reply must never look like an acknowledgment.
+    fake = tmp / "partial.sock"
+    with socket.socket(socket.AF_UNIX) as listener:
+        listener.bind(str(fake))
+        listener.listen()
+        listener.settimeout(10)
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            future = pool.submit(subprocess.run, [binary, "send", fake], text=True, input="LISP/1 STATUS",
+                                 capture_output=True, timeout=12)
+            with listener.accept()[0] as peer:
+                peer.settimeout(5)
+                while peer.recv(1024):
+                    pass
+                peer.sendall(b'ok ["ready",')
+            result = future.result()
+            assert result.returncode == 1 and not result.stdout and "outcome unknown" in result.stderr
+    root = directory(tmp / "owner")
+    with owner(root, seed) as endpoint:
+        assert client(endpoint, "LISP/1 PROBE") == ["ready", 1]
+        reject("app-server", "-", root)
+        reject("app", "-", root)
+        client(endpoint, ["reload", feature], ok=False)
+        client(endpoint, "LISP/1 PUBLISH 1\n" + feature, ok=False)
+        client(endpoint, json.dumps(ctl("PUBLISH 1\n" + feature))[:-1], ok=False)
+        assert client(endpoint, put(305))[0] == 200
+
+        def add(index):
+            item = dict(product, sku=str(index))
+            result = client(endpoint, ["PUT", "/products", item])
+            assert result[0] == 200 and json.loads(result[2]) == item
+
+        def publish(_):
+            return subprocess.run([binary, "send", endpoint], text=True, timeout=12,
+                                  input=json.dumps(ctl("PUBLISH 1\n" + feature)), capture_output=True)
+
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            list(pool.map(add, range(20)))
+            races = list(pool.map(publish, range(6)))
+        assert sum(r.returncode == 0 for r in races) == 1
+        assert sum("stale release" in r.stderr for r in races) == 5
+        assert client(endpoint, "LISP/1 STATUS") == ["ready", 2]
+        assert "<mark>" in client(endpoint, ["GET", "/", None])[2]
+        metrics = subprocess.check_output([binary, "metrics", endpoint], text=True, timeout=10)
+        assert "lisp_release_version 2\n" in metrics
+        assert len(json.loads(client(endpoint, ["GET", "/products", None])[2])) == 21
+        snapshot = client(endpoint, ctl("SNAPSHOT clients"))
+        assert snapshot == ["snapshot", "snapshot-clients.image", digest(root / "snapshot-clients.image")]
+        # A client can disappear after delivery but before the reply.
+        with socket.socket(socket.AF_UNIX) as lost:
+            lost.connect(str(endpoint))
+            lost.sendall(json.dumps(put(407)).encode())
+            lost.shutdown(socket.SHUT_WR)
+        assert json.loads(client(endpoint, ["GET", "/products", None])[2])["p1"]["cents"] == 407
+    with owner(root, "-") as endpoint:
+        assert client(endpoint, "LISP/1 PROBE") == ["ready", 2]
+        assert client(endpoint, ctl("ROLLBACK 2 1")) == ["reloaded", 3]
+        assert "<mark>" not in client(endpoint, ["GET", "/", None])[2]
+        assert len(json.loads(client(endpoint, ["GET", "/products", None])[2])) == 21
+        assert json.loads(client(endpoint, ["GET", "/products", None])[2])["p1"]["cents"] == 407
+        with socket.socket(socket.AF_UNIX) as stalled:
+            stalled.settimeout(8)
+            stalled.connect(str(endpoint))
+            stalled.sendall(json.dumps(put(601)).encode())
+            assert b"err " in stalled.recv(1024)
+        assert json.loads(client(endpoint, ["GET", "/products", None])[2])["p1"]["cents"] == 407
+    endpoint.unlink()
+    endpoint.write_text("unrelated")
+    reject("app-server", "-", root)
+    assert endpoint.read_text() == "unrelated"
+    print("Concurrent owner edits, publication race, socket restart and rollback passed")
+
+
 def pressure(base):
     # Opt in only on a dedicated, disposable small tmpfs.
     assert shutil.disk_usage(base).total <= 8 * 1024 * 1024 and not list(base.iterdir())
@@ -309,6 +417,7 @@ with tempfile.TemporaryDirectory() as scratch:
     corruption(tmp, root, snap)
     history(tmp)
     kill_writers(tmp)
+    clients(tmp)
 print("Durable image locking, restart, rollback, snapshot integrity and SIGKILL recovery passed")
 if len(sys.argv) == 4 and sys.argv[2] == "--pressure":
     pressure(Path(sys.argv[3]))

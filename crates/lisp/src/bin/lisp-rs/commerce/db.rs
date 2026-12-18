@@ -168,13 +168,27 @@ pub fn upgrade(db: &mut Connection) -> Result<()> {
     // Additive companion table. Historical receipts and stock reservations
     // remain immutable. A zero here survives removal and later re-addition.
     if (1..=SCHEMA).contains(&version) {
-        db.execute_batch(
+        let tx = db.transaction()?;
+        tx.execute_batch(
             "CREATE TABLE IF NOT EXISTS cart_deductions(
             order_id INTEGER NOT NULL REFERENCES orders(id) ON DELETE CASCADE,
             variant INTEGER NOT NULL REFERENCES variants(id) ON DELETE CASCADE,
             units INTEGER NOT NULL CHECK(units BETWEEN 0 AND 99),
             PRIMARY KEY(order_id,variant))",
         )?;
+        // Legacy pending checkouts lack an edit history. Bound remaining units
+        // by the current cart, preserving any smaller recorded deduction.
+        tx.execute_batch(
+            "INSERT INTO cart_deductions(order_id,variant,units)
+            SELECT o.id,i.variant,COALESCE(c.quantity,0)
+            FROM orders o JOIN order_items i ON i.order_id=o.id
+            LEFT JOIN cart_items c ON c.cart=o.cart AND c.variant=i.variant
+            WHERE o.status='pending' AND o.cart!='' AND i.variant IS NOT NULL
+                AND COALESCE(c.quantity,0)<i.quantity
+            ON CONFLICT(order_id,variant) DO UPDATE SET units=excluded.units
+                WHERE excluded.units<cart_deductions.units",
+        )?;
+        tx.commit()?;
     }
     Ok(())
 }
@@ -887,6 +901,30 @@ mod tests {
         assert_eq!(cart_rows(&db, "a").unwrap(), [(1, 1)]);
         assert_eq!(receipt_rows(&db, 1).unwrap(), [(1, 2)]);
         assert_eq!(db.query_row("SELECT stock FROM variants WHERE id=1", [], |r| r.get::<_, i64>(0)).unwrap(), 2);
+    }
+
+    #[test]
+    fn upgrade_bounds_deductions_for_legacy_pending_orders() {
+        let mut db = pending(1);
+        db.execute_batch(
+            "DROP TABLE cart_deductions;
+            INSERT INTO variants(product,position,name,price,stock) VALUES(1,2,'other',100,5);
+            INSERT INTO carts VALUES('a',1,0);
+            INSERT INTO cart_items VALUES('a',2,1);
+            UPDATE orders SET cart='a',session='cs_one' WHERE id=1;
+            INSERT INTO order_items VALUES(1,1,'v',25,2,2),(1,2,'other',25,2,2);",
+        )
+        .unwrap();
+        upgrade(&mut db).unwrap();
+        assert_eq!(receipt_rows(&db, 1).unwrap(), [(2, 1)]);
+        for id in [1, 2] {
+            edit_cart(&mut db, None, "a", 1, cart::ADD, &[(id, 1)]).unwrap();
+        }
+        upgrade(&mut db).unwrap();
+        assert_eq!(receipt_rows(&db, 1).unwrap(), [(2, 1)]);
+        let paid = Paid { amount: 100, currency: "usd", email: "", ship_to: "", payment_intent: "pi_one" };
+        assert!(mark_paid(&db, None, "cs_one", &paid).unwrap().unwrap());
+        assert_eq!(cart_rows(&db, "a").unwrap(), [(1, 1), (2, 1)]);
     }
 
     #[test]

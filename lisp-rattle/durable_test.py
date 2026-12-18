@@ -347,11 +347,14 @@ def clients(tmp):
         assert len(json.loads(client(endpoint, ["GET", "/products", None])[2])) == 21
         snapshot = client(endpoint, ctl("SNAPSHOT clients"))
         assert snapshot == ["snapshot", "snapshot-clients.image", digest(root / "snapshot-clients.image")]
-        # A client can disappear after delivery but before the reply.
+        # A client can disappear before receiving a complete reply. Observe
+        # its first byte to distinguish this from closing before acceptance.
         with socket.socket(socket.AF_UNIX) as lost:
             lost.connect(str(endpoint))
             lost.sendall(json.dumps(put(407)).encode())
             lost.shutdown(socket.SHUT_WR)
+            lost.settimeout(8)
+            assert lost.recv(1) == b"o"
         assert json.loads(client(endpoint, ["GET", "/products", None])[2])["p1"]["cents"] == 407
     with owner(root, "-") as endpoint:
         assert client(endpoint, "LISP/1 PROBE") == ["ready", 2]

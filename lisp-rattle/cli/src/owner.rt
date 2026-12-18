@@ -25,12 +25,27 @@ pub fn bind(socket: &str) -> crate::Fallible<UnixListener> {
     Ok(listener)
 }
 
+// Retry short-lived accept errors without spinning on a broken listener.
+pub fn accept(listener: &UnixListener) -> io::Result<UnixStream> {
+    let mut backoff = 5;
+    loop {
+        match listener.accept() {
+            Ok((peer, _)) => return Ok(peer),
+            Err(e) if backoff > 320 => return Err(e),
+            Err(_) => {
+                std::thread::sleep(Duration::from_millis(backoff));
+                backoff *= 2;
+            }
+        }
+    }
+}
+
 pub fn listen(
     listener: UnixListener,
     mut run: impl FnMut(&str) -> crate::Fallible<String>,
 ) -> crate::Fallible<()> {
-    for peer in listener.incoming() {
-        let mut peer = peer?;
+    loop {
+        let mut peer = accept(&listener)?;
         match receive(&mut peer) {
             Ok(command) => {
                 let reply = match run(&command) {
@@ -45,7 +60,6 @@ pub fn listen(
             }
         }
     }
-    Ok(())
 }
 
 pub fn remaining(start: std::time::Instant) -> io::Result<Duration> {

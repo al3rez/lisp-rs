@@ -40,14 +40,47 @@ impl Session {
         Ok(format!("[\"reloaded\",{version}]"))
     }
 
-    fn control(&mut self, message: &str) -> Fallible<String> {
+    fn control(&mut self, message: &str, site: Option<&crate::web::Site>) -> Fallible<String> {
         use release::Command::*;
-        match release::parse(message)? {
+        let command = release::parse(message)?;
+        let probe = matches!(command, Probe);
+        let publication = matches!(command, Publish(..) | Rollback(..));
+        let start = std::time::Instant::now();
+        let result = self.execute(command, site);
+        if let Some(site) = site {
+            let metrics = &site.metrics;
+            if publication {
+                metrics.publication_time.observe(start.elapsed());
+                if result.is_ok() {
+                    metrics.published.inc();
+                    metrics
+                        .version
+                        .store(self.version as u64, std::sync::atomic::Ordering::Relaxed);
+                } else {
+                    metrics.rejected.inc();
+                }
+            } else if probe && result.is_err() {
+                metrics.probes_failed.inc();
+            }
+        }
+        result
+    }
+
+    fn execute(
+        &mut self,
+        command: release::Command<'_>,
+        site: Option<&crate::web::Site>,
+    ) -> Fallible<String> {
+        use release::Command::*;
+        match command {
             Status => Ok(format!("[\"ready\",{}]", self.version)),
             Probe => {
                 if let Some(disk) = &self.disk {
                     let state = self.image.lookup(app::STATE).ok_or("missing state")?;
                     disk.verify(&state.to_json()?)?;
+                    if let Some(site) = site {
+                        site.check(disk)?;
+                    }
                     if self.image.call_restricted("user/check", &[], &[])? != Value::boolean(true) {
                         return Err("application check failed".into());
                     }
@@ -78,13 +111,18 @@ impl Session {
         }
     }
 
-    pub fn run(&mut self, line: &str, shared: bool) -> Fallible<String> {
+    pub fn run(
+        &mut self,
+        line: &str,
+        shared: bool,
+        site: Option<&crate::web::Site>,
+    ) -> Fallible<String> {
         if let Some(disk) = &self.disk {
             disk.guard()?;
         }
         // Mutations need a complete JSON array. EOF can truncate a raw release.
         if shared && matches!(line.trim_end(), "LISP/1 PROBE" | "LISP/1 STATUS") {
-            return self.control(line);
+            return self.control(line, site);
         }
         let command = Value::from_json(line)?;
         let args = command.as_list().ok_or("expected a command array")?;
@@ -93,7 +131,7 @@ impl Session {
             return match op.as_str() {
                 Some("reload") if !shared => self.publish(self.version, text),
                 Some("reload") => Err("use a versioned LISP/1 PUBLISH".into()),
-                Some("control") => self.control(text),
+                Some("control") => self.control(text, site),
                 _ => Err("expected reload or control".into()),
             };
         }
@@ -143,7 +181,7 @@ impl Session {
 
 pub fn serve(seed: &str, directory: Option<&str>) -> Fallible<()> {
     let mut session = open(seed, directory)?;
-    commands(|line| session.run(line, false))
+    commands(|line| session.run(line, false, None))
 }
 
 pub fn listen(seed: &str, directory: &str) -> Fallible<()> {
@@ -157,7 +195,7 @@ pub fn listen(seed: &str, directory: &str) -> Fallible<()> {
                 session.version
             ));
         }
-        let result = session.run(line, true);
+        let result = session.run(line, true, None);
         completed = completed.saturating_add(1);
         if result.is_err() {
             rejected = rejected.saturating_add(1);

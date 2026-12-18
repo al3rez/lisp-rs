@@ -9,14 +9,44 @@ use crate::{
 use lisp_rattle::app::{Http, Response};
 use std::{
     io::{self, Write},
+    os::unix::fs::{FileTypeExt, MetadataExt},
     sync::{
         Arc,
-        atomic::Ordering::Relaxed,
+        atomic::{AtomicUsize, Ordering::Relaxed},
         mpsc::{SyncSender, sync_channel},
     },
     thread,
     time::{Duration, Instant},
 };
+
+fn identity(path: &str) -> Fallible<(u64, u64)> {
+    let m = std::fs::symlink_metadata(path)?;
+    if !m.file_type().is_socket()
+        || m.uid() != std::fs::metadata(".")?.uid()
+        || m.mode() & 0o777 != 0o600
+        || m.nlink() != 1
+    {
+        return Err("expected a private socket".into());
+    }
+    Ok((m.dev(), m.ino()))
+}
+
+pub struct Site {
+    key: String,
+    sockets: [(u64, u64); 2],
+    pub metrics: Arc<Metrics>,
+}
+
+impl Site {
+    pub fn check(&self, disk: &crate::durable::Disk) -> Fallible<()> {
+        if disk.web_key(false)? != self.key
+            || self.sockets != [identity("web.sock")?, identity("owner.sock")?]
+        {
+            return Err("web credentials or endpoint changed".into());
+        }
+        Ok(())
+    }
+}
 
 enum Job {
     Web(Http, Instant, SyncSender<Response>),
@@ -24,12 +54,14 @@ enum Job {
     Stopped,
 }
 
-fn submit(queue: &SyncSender<Job>, request: Http) -> Response {
+fn submit(queue: &SyncSender<Job>, depth: &AtomicUsize, request: Http) -> Response {
     let (reply, result) = sync_channel(1);
+    depth.fetch_add(1, Relaxed);
     if queue
         .try_send(Job::Web(request, Instant::now(), reply))
         .is_err()
     {
+        depth.fetch_sub(1, Relaxed);
         return error(503, "busy");
     }
     result.recv().unwrap_or_else(|_| error(503, "unavailable"))
@@ -41,6 +73,12 @@ pub fn serve(seed: &str, dir: &str) -> Fallible<()> {
     let control = owner::bind("owner.sock")?;
     let socket = owner::bind("web.sock")?;
     let metrics = Arc::new(Metrics::new(session.version as u64));
+    let depth = Arc::new(AtomicUsize::new(0));
+    let site = Site {
+        key: key.clone(),
+        sockets: [identity("web.sock")?, identity("owner.sock")?],
+        metrics: metrics.clone(),
+    };
     // Each of the four responders has at most one outstanding request.
     // Always reserve one queue slot for the private owner client.
     let (queue, jobs) = sync_channel::<Job>(5);
@@ -49,11 +87,11 @@ pub fn serve(seed: &str, dir: &str) -> Fallible<()> {
         let listener = socket.try_clone()?;
         let key = key.clone();
         let stats = metrics.clone();
+        let pending = depth.clone();
         thread::Builder::new().spawn(move || {
-            for peer in listener.incoming() {
-                let Ok(peer) = peer else { break };
+            while let Ok(peer) = owner::accept(&listener) {
                 let start = Instant::now();
-                match fastcgi::handle(peer, &key, |request| submit(&sender, request)) {
+                match fastcgi::handle(peer, &key, |request| submit(&sender, &pending, request)) {
                     Ok(status) => stats.response(status, start.elapsed()),
                     Err(e) => {
                         if matches!(
@@ -66,6 +104,7 @@ pub fn serve(seed: &str, dir: &str) -> Fallible<()> {
                     }
                 }
             }
+            stats.accept_errors.inc();
             let _ = sender.send(Job::Stopped);
         })?;
     }
@@ -85,6 +124,7 @@ pub fn serve(seed: &str, dir: &str) -> Fallible<()> {
     while let Ok(job) = jobs.recv() {
         match job {
             Job::Web(request, queued, reply) => {
+                depth.fetch_sub(1, Relaxed);
                 let response = if queued.elapsed() > wait {
                     metrics.queue_full.inc();
                     error(503, "busy")
@@ -92,8 +132,8 @@ pub fn serve(seed: &str, dir: &str) -> Fallible<()> {
                     let validate = || -> Fallible<()> {
                         let disk = session.storage()?;
                         disk.guard()?;
-                        if request.method != "GET" && disk.web_key(false)? != key {
-                            return Err("web key changed".into());
+                        if request.method != "GET" {
+                            site.check(disk)?;
                         }
                         Ok(())
                     };
@@ -112,26 +152,11 @@ pub fn serve(seed: &str, dir: &str) -> Fallible<()> {
                 let result = if queued.elapsed() > wait {
                     Err("busy".to_owned())
                 } else if line.trim_end() == "LISP/1 METRICS" {
-                    Ok(metrics.render(0).trim_end().to_owned())
+                    Ok(metrics.render(depth.load(Relaxed)).trim_end().to_owned())
                 } else {
-                    let version = session.version;
-                    let start = Instant::now();
-                    let result = session.run(&line, true).and_then(|answer| {
-                        if line.trim_end() == "LISP/1 PROBE"
-                            && session.storage()?.web_key(false)? != key
-                        {
-                            return Err("web key changed".into());
-                        }
-                        Ok(answer)
-                    });
-                    if version != session.version {
-                        metrics.version.store(session.version as u64, Relaxed);
-                        metrics.published.inc();
-                        metrics.publication_time.observe(start.elapsed());
-                    } else if result.is_err() && line.trim_end() == "LISP/1 PROBE" {
-                        metrics.probes_failed.inc();
-                    }
-                    result.map_err(|e| e.to_string())
+                    session
+                        .run(&line, true, Some(&site))
+                        .map_err(|e| e.to_string())
                 };
                 let _ = reply.send(result);
             }

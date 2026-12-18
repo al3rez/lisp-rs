@@ -68,12 +68,8 @@
       (str "<b>Our Price:</b> <em>" (text item "amount") "</em>")))
 
 (defn cover (item)
-  (str "<a href='" (item-path item) "' class='cover cover-" (text item "id") "' aria-label='"
-       (text item "title") "'>"
-       (if (map/get item "photo")
-           (str "<img alt='' src='/classic/" (text item "id") ".jpg'>")
-           (str "<span>" (text item "maker") "</span>" (text item "title")))
-       "</a>"))
+  (str "<a href='" (item-path item) "' class=cover aria-label='" (text item "title")
+       "'><img src='/classic/" (text item "id") ".jpg' alt='" (text item "title") "'></a>"))
 
 (defn result (item)
   (str "<article class=result>" (cover item)
@@ -131,7 +127,7 @@
          "<button>Save private rating</button></form></main></div>")))
 
 (defn line (row edit)
-  (str "<tr><td>" (link row) "<br>" (text row "format") "</td><td>"
+  (str "<tr><td>" (cover row) (link row) "<br>" (text row "format") "</td><td>"
        (if edit
          (str "<form method=post action=/classic/quantity><input type=hidden name=id value='" (text row "id")
               "'><input type=number aria-label=Quantity name=quantity min=0 max=99 required value=" (map/get row "quantity") "><button>Update</button></form>"
@@ -184,6 +180,6 @@
 
 (defn render (view data)
   (str "<!doctype html><html lang=en class='" (if (= view "item") (if (= (map/get data "active") "Books") "product" "store") "store") "'><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'>"
-       "<title>" (if (= view "item") (text (map/get data "item") "title") (if (= view "home") "Welcome" view)) " | Bazaar · April 2000 replica</title><link rel=stylesheet href=/classic/style.css?v=2><body>"
+       "<title>" (if (= view "item") (text (map/get data "item") "title") (if (= view "home") "Welcome" view)) " | Bazaar · April 2000 replica</title><link rel=stylesheet href=/classic/style.css?v=3><body>"
        (layout view data)
        "<footer><a href=/classic>Welcome</a> | <a href=/classic/cart>Shopping Cart</a> | <a href=/classic/wish>Wish List</a> | <a href=/classic/help>Help</a> | <a href=/>Bazaar</a><br>Historical replica · Simulated shopping only · Unaffiliated with Amazon</footer></body></html>"))

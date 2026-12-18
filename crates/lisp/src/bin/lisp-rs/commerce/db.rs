@@ -4,7 +4,7 @@
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde_json::{Value as Json, json};
 
-pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
+pub use super::storage::DbResult as Result;
 
 pub const SCHEMA: i64 = 2;
 pub const MAX_PRODUCTS: i64 = 200;
@@ -142,15 +142,7 @@ pub fn upgrade(db: &mut Connection) -> Result<()> {
 }
 
 pub fn check(db: &Connection) -> Result<()> {
-    let schema: i64 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
-    if schema != SCHEMA {
-        return Err(format!("unsupported database version {schema}").into());
-    }
-    let integrity: String = db.query_row("PRAGMA quick_check", [], |r| r.get(0))?;
-    if integrity != "ok" || db.prepare("PRAGMA foreign_key_check")?.exists([])? {
-        return Err("database integrity check failed".into());
-    }
-    Ok(())
+    super::storage::check(db, SCHEMA)
 }
 
 pub fn live_release(db: &Connection) -> Result<(i64, String)> {
@@ -159,25 +151,6 @@ pub fn live_release(db: &Connection) -> Result<(i64, String)> {
         [],
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?)
-}
-
-pub fn publish(db: &mut Connection, expected: i64, source: &str) -> Result<i64> {
-    let version = expected + 1;
-    let tx = db.transaction()?;
-    tx.execute(
-        "INSERT INTO releases VALUES(?,?,?)",
-        params![version, source, now()],
-    )?;
-    if tx.execute(
-        "UPDATE live SET version=? WHERE id=1 AND version=?",
-        params![version, expected],
-    )? != 1
-    {
-        return Err("stale release".into());
-    }
-    tx.execute("DELETE FROM releases WHERE version <= ?", [version - 32])?;
-    tx.commit()?;
-    Ok(version)
 }
 
 // ---------------------------------------------------------------- accounts
@@ -275,28 +248,26 @@ pub fn store_by_id(db: &Connection, id: i64) -> Result<Json> {
     store_where(db, "id=?", id)?.ok_or_else(|| "missing store".into())
 }
 
+// Map only explicitly named columns. Keep SQLite's type checks and avoid
+// positional indexes drifting when the order of a SELECT changes.
+macro_rules! fields_json {
+    ($row:ident, $($key:ident: $ty:ty),+ $(,)?) => {
+        json!({ $( (stringify!($key)): $row.get::<_, $ty>(stringify!($key))? ),+ })
+    };
+}
+
 fn store_where(db: &Connection, clause: &str, key: impl rusqlite::ToSql) -> Result<Option<Json>> {
+    let sql = format!(
+        "SELECT id,slug,name,headline,theme,accent,shipping,free_over,published
+                       FROM stores WHERE {clause}"
+    );
     Ok(db
-        .query_row(
-            &format!(
-                "SELECT id,slug,name,headline,theme,accent,shipping,free_over,published
-                 FROM stores WHERE {clause}"
-            ),
-            [key],
-            |r| {
-                Ok(json!({
-                    "id": r.get::<_, i64>(0)?,
-                    "slug": r.get::<_, String>(1)?,
-                    "name": r.get::<_, String>(2)?,
-                    "headline": r.get::<_, String>(3)?,
-                    "theme": r.get::<_, String>(4)?,
-                    "accent": r.get::<_, String>(5)?,
-                    "shipping": r.get::<_, i64>(6)?,
-                    "free_over": r.get::<_, i64>(7)?,
-                    "published": r.get::<_, bool>(8)?,
-                }))
-            },
-        )
+        .query_row(&sql, [key], |r| {
+            Ok(fields_json!(r,
+                id:i64, slug:String, name:String, headline:String, theme:String,
+                accent:String, shipping:i64, free_over:i64, published:bool,
+            ))
+        })
         .optional()?)
 }
 
@@ -328,84 +299,57 @@ pub fn save_settings(db: &Connection, store: i64, s: &Settings) -> Result<()> {
     Ok(())
 }
 
-fn variants(db: &Connection, product: i64) -> Result<Vec<Json>> {
-    let mut q = db.prepare(
-        "SELECT id,name,price,stock FROM variants WHERE product=? ORDER BY position, id",
+fn product_row(db: &Connection, r: &rusqlite::Row) -> rusqlite::Result<Json> {
+    let id: i64 = r.get("id")?;
+    let mut options = db.prepare_cached(
+        "SELECT id,name,price,stock FROM variants WHERE product=? ORDER BY position,id",
     )?;
-    let rows = q.query_map([product], |r| {
-        let stock: Option<i64> = r.get(3)?;
-        Ok(json!({
-            "id": r.get::<_, i64>(0)?,
-            "name": r.get::<_, String>(1)?,
-            "price": r.get::<_, i64>(2)?,
-            "stock": stock,
-            "available": stock.is_none_or(|s| s > 0),
-        }))
-    })?;
-    Ok(rows.collect::<rusqlite::Result<_>>()?)
+    let mut variants = Vec::new();
+    let mut minimum = None;
+    let mut available = false;
+    let mut rows = options.query([id])?;
+    while let Some(v) = rows.next()? {
+        let price = v.get::<_, i64>("price")?;
+        let stock = v.get::<_, Option<i64>>("stock")?;
+        let in_stock = stock.is_none_or(|n| n > 0);
+        available |= in_stock;
+        minimum = Some(price.min(minimum.unwrap_or(price)));
+        variants.push(json!({
+            "id":v.get::<_,i64>("id")?, "name":v.get::<_,String>("name")?,
+            "price":price, "stock":stock, "available":in_stock,
+        }));
+    }
+    let mut product = fields_json!(r,
+        id:i64, handle:String, title:String, description:String, art:String, status:String,
+    );
+    product["price_from"] = minimum.unwrap_or(0).into();
+    product["available"] = available.into();
+    product["variants"] = Json::Array(variants);
+    Ok(product)
 }
 
-fn product_row(db: &Connection, r: &rusqlite::Row) -> rusqlite::Result<(i64, Json)> {
-    let id: i64 = r.get(0)?;
-    Ok((
-        id,
-        json!({
-            "id": id,
-            "handle": r.get::<_, String>(1)?,
-            "title": r.get::<_, String>(2)?,
-            "description": r.get::<_, String>(3)?,
-            "art": r.get::<_, String>(4)?,
-            "status": r.get::<_, String>(5)?,
-        }),
-    ))
-    .map(|(id, mut p)| {
-        let vs = variants(db, id).unwrap_or_default();
-        let from = vs
-            .iter()
-            .filter_map(|v| v["price"].as_i64())
-            .min()
-            .unwrap_or(0);
-        let available = vs.iter().any(|v| v["available"] == true);
-        p["variants"] = Json::Array(vs);
-        p["price_from"] = from.into();
-        p["available"] = available.into();
-        (id, p)
-    })
-}
+const PRODUCTS: &str = "SELECT id,handle,title,description,art,status FROM products WHERE store=?";
 
 /// All products for the admin, or only active ones for the storefront.
 pub fn products(db: &Connection, store: i64, active_only: bool) -> Result<Vec<Json>> {
-    let mut q = db.prepare(
-        "SELECT id,handle,title,description,art,status FROM products
-         WHERE store=? AND (?=0 OR status='active') ORDER BY created DESC, id DESC",
-    )?;
-    let rows = q.query_map(params![store, active_only], |r| product_row(db, r))?;
-    Ok(rows
-        .map(|r| r.map(|(_, p)| p))
-        .collect::<rusqlite::Result<_>>()?)
+    let sql = format!("{PRODUCTS} AND (?=0 OR status='active') ORDER BY created DESC,id DESC");
+    let mut q = db.prepare_cached(&sql)?;
+    let rows = q.query_map((store, active_only), |r| product_row(db, r))?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
 pub fn product(db: &Connection, store: i64, id: i64) -> Result<Option<Json>> {
+    let sql = format!("{PRODUCTS} AND id=?");
     Ok(db
-        .query_row(
-            "SELECT id,handle,title,description,art,status FROM products WHERE store=? AND id=?",
-            params![store, id],
-            |r| product_row(db, r),
-        )
-        .optional()?
-        .map(|(_, p)| p))
+        .query_row(&sql, (store, id), |r| product_row(db, r))
+        .optional()?)
 }
 
 pub fn product_by_handle(db: &Connection, store: i64, handle: &str) -> Result<Option<Json>> {
+    let sql = format!("{PRODUCTS} AND handle=? AND status='active'");
     Ok(db
-        .query_row(
-            "SELECT id,handle,title,description,art,status FROM products
-             WHERE store=? AND handle=? AND status='active'",
-            params![store, handle],
-            |r| product_row(db, r),
-        )
-        .optional()?
-        .map(|(_, p)| p))
+        .query_row(&sql, (store, handle), |r| product_row(db, r))
+        .optional()?)
 }
 
 pub struct ProductInput {
@@ -828,26 +772,14 @@ fn order_json(db: &Connection, r: &rusqlite::Row) -> rusqlite::Result<Json> {
                       "quantity": quantity, "line": price * quantity}))
         })?
         .collect::<rusqlite::Result<_>>()?;
-    Ok(json!({
-        "id": id,
-        "number": r.get::<_, i64>(1)?,
-        "token": r.get::<_, String>(2)?,
-        "status": r.get::<_, String>(3)?,
-        "fulfillment": r.get::<_, String>(4)?,
-        "tracking": r.get::<_, String>(5)?,
-        "subtotal": r.get::<_, i64>(6)?,
-        "shipping": r.get::<_, i64>(7)?,
-        "total": r.get::<_, i64>(8)?,
-        "email": r.get::<_, String>(9)?,
-        "ship_to": r.get::<_, String>(10)?,
-        "session": r.get::<_, Option<String>>(11)?,
-        "payment_intent": r.get::<_, Option<String>>(12)?,
-        "created": r.get::<_, i64>(13)?,
-        "expires": r.get::<_, i64>(14)?,
-        "store": r.get::<_, i64>(15)?,
-        "savings":r.get::<_, i64>(16)?,
-        "items": items,
-    }))
+    let mut order = fields_json!(r,
+        id:i64, number:i64, token:String, status:String, fulfillment:String,
+        tracking:String, subtotal:i64, shipping:i64, total:i64, email:String,
+        ship_to:String, session:Option<String>, payment_intent:Option<String>,
+        created:i64, expires:i64, store:i64, savings:i64,
+    );
+    order["items"] = Json::Array(items);
+    Ok(order)
 }
 
 const ORDER_COLUMNS: &str = "id,number,token,status,fulfillment,tracking,subtotal,shipping,total,

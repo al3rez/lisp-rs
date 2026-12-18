@@ -30,6 +30,22 @@ pub(crate) enum Kind {
     Native(Native),
 }
 
+// Keep each public constructor and its matching projection on one row.
+// Borrowed payloads dereference their Rc, scalars are copied.
+macro_rules! value_type {
+    ($kind:ident, $make:ident($input:ty), $get:ident -> $output:ty, $project:expr) => {
+        pub fn $make(value: $input) -> Self {
+            Self::new(Kind::$kind(value.into()))
+        }
+        pub fn $get(&self) -> Option<$output> {
+            match &self.kind {
+                Kind::$kind(value) => Some($project(value)),
+                _ => None,
+            }
+        }
+    };
+}
+
 impl Value {
     pub(crate) fn new(kind: Kind) -> Self {
         // Count repeated references too. A small shared tree can take
@@ -81,69 +97,16 @@ impl Value {
     pub fn nil() -> Self {
         Self::new(Kind::Nil)
     }
-    pub fn int(n: i64) -> Self {
-        Self::new(Kind::Int(n))
-    }
-    pub fn boolean(b: bool) -> Self {
-        Self::new(Kind::Bool(b))
-    }
-    pub fn string(s: &str) -> Self {
-        Self::new(Kind::Str(s.into()))
-    }
-    pub fn symbol(s: &str) -> Self {
-        Self::new(Kind::Symbol(s.into()))
-    }
-    pub fn list(xs: Vec<Self>) -> Self {
-        Self::new(Kind::List(xs.into()))
-    }
-    pub fn object(map: BTreeMap<String, Self>) -> Self {
-        Self::new(Kind::Object(Rc::new(map)))
-    }
-    pub fn as_object(&self) -> Option<&BTreeMap<String, Self>> {
-        if let Kind::Object(map) = &self.kind {
-            Some(map)
-        } else {
-            None
-        }
-    }
-    pub fn as_bool(&self) -> Option<bool> {
-        if let Kind::Bool(b) = self.kind {
-            Some(b)
-        } else {
-            None
-        }
-    }
     pub fn is_nil(&self) -> bool {
         matches!(self.kind, Kind::Nil)
     }
-    pub fn as_int(&self) -> Option<i64> {
-        if let Kind::Int(n) = self.kind {
-            Some(n)
-        } else {
-            None
-        }
-    }
-    pub fn as_str(&self) -> Option<&str> {
-        if let Kind::Str(s) = &self.kind {
-            Some(s)
-        } else {
-            None
-        }
-    }
-    pub fn as_symbol(&self) -> Option<&str> {
-        if let Kind::Symbol(s) = &self.kind {
-            Some(s)
-        } else {
-            None
-        }
-    }
-    pub fn as_list(&self) -> Option<&[Value]> {
-        if let Kind::List(xs) = &self.kind {
-            Some(xs)
-        } else {
-            None
-        }
-    }
+    value_type!(Int, int(i64), as_int -> i64, |v: &i64| *v);
+    value_type!(Bool, boolean(bool), as_bool -> bool, |v: &bool| *v);
+    value_type!(Str, string(&str), as_str -> &str, Rc::as_ref);
+    value_type!(Symbol, symbol(&str), as_symbol -> &str, Rc::as_ref);
+    value_type!(List, list(Vec<Self>), as_list -> &[Value], Rc::as_ref);
+    value_type!(Object, object(BTreeMap<String, Self>), as_object -> &BTreeMap<String, Self>, Rc::as_ref);
+
     pub(crate) fn truthy(&self) -> bool {
         !matches!(self.kind, Kind::Nil | Kind::Bool(false))
     }

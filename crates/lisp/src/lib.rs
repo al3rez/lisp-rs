@@ -9,6 +9,7 @@ mod value;
 mod vm;
 
 use bytecode::Closure;
+pub use data::escape_html;
 pub use reader::read;
 use source::Result;
 pub use source::{Error, Span};
@@ -104,8 +105,7 @@ impl Image {
 
     /// Install a host function by qualified name, e.g. "host/clock".
     pub fn register(&mut self, name: &str, f: Native) {
-        let index = self.intern(name);
-        self.slots[index].value = Some(Value::new(Kind::Native(f)));
+        self.bind(name, Value::new(Kind::Native(f)));
     }
 
     /// Evaluate one batch. Errors leave the image's bindings unchanged.
@@ -208,9 +208,8 @@ impl Image {
         self.transaction(|tx| {
             let target = tx
                 .image
-                .indices
-                .get(name)
-                .and_then(|&i| tx.image.slots[i].value.clone())
+                .lookup(name)
+                .cloned()
                 .ok_or_else(|| at.error(format!("unbound global {name}")))?;
             target.validate(&at)?;
             for arg in args {

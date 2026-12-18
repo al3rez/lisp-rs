@@ -16,7 +16,7 @@ documents the [1999 store](https://www.versionmuseum.com/images/websites/amazon-
 and the [Hearts in Atlantis page](https://www.versionmuseum.com/images/websites/amazon-website/amazon-website%5E2000%5Eproduct-page.png).
 
 The two PNGs preserve the homepage and book references. CSS selects individual
-graphics such as the period tab artwork, campaign, logo, icons and jacket.
+graphics such as the period tab artwork, campaign, logo and icons.
 Links, search, columns, copy, listings, forms and totals are HTML. The demo
 disclosure, content below the reference, other product artwork, mobile layouts,
 search, cart and checkout are reconstructions. Catalog entries are sample data.
@@ -54,13 +54,17 @@ confirmation, server-side totals, receipt isolation and merchant order counts.
 
 ## Catalog photos
 
+Each product has a [documented reference image](IMAGES.md) in `photos/<id>.jpg`.
+The catalog, search, product, wish list, cart, checkout and receipt use those
+same files, embedded at compile time. The Rust tests check catalog coverage.
+The Chrome test also decodes every product photo on the listing and detail pages.
+A new image requires a rebuild. No third-party image requests run in the shop.
+
 Run `python3 scripts/classic-photos.py` from the repository root to stage
 330-pixel thumbnails under `target/classic/photos/`. The importer calls
 [Wikimedia Commons imageinfo](https://www.mediawiki.org/wiki/API:Imageinfo)
 with reviewed file titles and verifies the CC0 label and JPEG format.
-Compare with the product before copying a photo into this directory and
-registering its SKU in `classic.rs`. The server embeds the selected images.
-Shopper browsers make no calls to the photo provider.
+Compare with the product before copying a photo into `photos/` and recording its source.
 
 - [Canon S10](https://commons.wikimedia.org/wiki/File:Canon_S10.jpg) by 1e-Skip, CC0.
 - [Sony Discman](https://commons.wikimedia.org/wiki/File:Jaren_80_%E2%80%93_2009-046-272_(9624488774).jpg) by Studio Alijn, CC0. The catalog describes a representative portable player.

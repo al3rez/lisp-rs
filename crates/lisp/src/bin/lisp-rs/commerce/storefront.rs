@@ -54,8 +54,9 @@ pub(super) async fn storefront(r: Req, slug: String, rest: Vec<String>, ctx: &Ar
         (true, ["checkout"]) => {
             return checkout(slug, cookie, field(&r.form, "total").parse().ok(), ctx).await;
         }
-        (false, ["order", token]) => return order_page(slug, token.to_string(), ctx).await,
-        (false, ["cancelled", token]) => return cancelled(slug, token.to_string(), ctx).await,
+        (false, [action @ ("order" | "cancelled"), token]) => {
+            return order_page(slug, token.to_string(), *action == "cancelled", ctx).await;
+        }
         _ => {}
     }
     if let (true, ["save", handle]) = (post, rest_ref.as_slice()) {
@@ -415,23 +416,29 @@ async fn sync(ctx: &Arc<Ctx>, session: String, expire_open: bool) -> Result<()> 
     Ok(())
 }
 
-async fn order_page(slug: String, token: String, ctx: &Arc<Ctx>) -> Resp {
-    if !(token.len() == 64 && token.bytes().all(|b| b.is_ascii_hexdigit())) {
-        return Resp::not_found();
+async fn order_page(slug: String, token: String, cancel: bool, ctx: &Arc<Ctx>) -> Resp {
+    let valid = token.len() == 64 && token.bytes().all(|b| b.is_ascii_hexdigit());
+    if valid {
+        let key = token.clone();
+        let session = ctx
+            .owner
+            .run(move |c| -> Result<Option<String>> {
+                Ok(db::order_by_token(&c.db, &key)?
+                    .filter(|o| o["status"] == "pending")
+                    .and_then(|o| o["session"].as_str().map(String::from)))
+            })
+            .await;
+        if let Some(Ok(Some(session))) = session
+            && let Err(e) = sync(ctx, session, cancel).await
+        {
+            eprintln!("event=sync_failed error={e}");
+        }
     }
-    let t = token.clone();
-    let session = ctx
-        .owner
-        .run(move |c| -> Result<Option<String>> {
-            Ok(db::order_by_token(&c.db, &t)?
-                .filter(|o| o["status"] == "pending")
-                .and_then(|o| o["session"].as_str().map(String::from)))
-        })
-        .await;
-    if let Some(Ok(Some(session))) = session
-        && let Err(e) = sync(ctx, session, false).await
-    {
-        eprintln!("event=sync_failed error={e}");
+    if cancel {
+        return Resp::redirect(format!("/s/{slug}/cart?m=cancelled"));
+    }
+    if !valid {
+        return Resp::not_found();
     }
     ctx.with("order", move |c| {
         let Some(store) = db::store_by_slug(&c.db, &slug)? else {
@@ -449,25 +456,6 @@ async fn order_page(slug: String, token: String, ctx: &Arc<Ctx>) -> Resp {
         }
     })
     .await
-}
-
-async fn cancelled(slug: String, token: String, ctx: &Arc<Ctx>) -> Resp {
-    if token.len() == 64 && token.bytes().all(|b| b.is_ascii_hexdigit()) {
-        let session = ctx
-            .owner
-            .run(move |c| -> Result<Option<String>> {
-                Ok(db::order_by_token(&c.db, &token)?
-                    .filter(|o| o["status"] == "pending")
-                    .and_then(|o| o["session"].as_str().map(String::from)))
-            })
-            .await;
-        if let Some(Ok(Some(session))) = session
-            && let Err(e) = sync(ctx, session, true).await
-        {
-            eprintln!("event=sync_failed error={e}");
-        }
-    }
-    Resp::redirect(format!("/s/{slug}/cart?m=cancelled"))
 }
 
 pub(super) async fn webhook(r: Req, ctx: &Arc<Ctx>) -> Resp {

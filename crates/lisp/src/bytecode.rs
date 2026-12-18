@@ -25,6 +25,7 @@ pub enum Op {
     Return,
 }
 
+#[derive(Default)]
 pub struct Code {
     // Longest owning path through nested prototypes and constant values. A
     // transformer can embed a closure from a previous compilation as a literal.
@@ -40,4 +41,14 @@ pub struct Code {
 pub struct Closure {
     pub code: Rc<Code>,
     pub captures: Vec<Value>,
+}
+
+impl Closure {
+    pub fn closed(code: Rc<Code>) -> Rc<Self> {
+        debug_assert!(code.captures.is_empty());
+        Rc::new(Self {
+            code,
+            captures: Vec::new(),
+        })
+    }
 }

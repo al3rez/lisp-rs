@@ -7,7 +7,7 @@ use lisp_rs::{Image, Interrupt, Value};
 use rusqlite::{Connection, params};
 use std::{
     fs::{self, File, OpenOptions},
-    io::{self, Read, Write},
+    io::{self, Write},
     os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
 };
@@ -41,15 +41,28 @@ pub fn private_dir(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
+pub fn lock_instance(dir: &Path) -> Result<(PathBuf, File)> {
+    if !dir.try_exists()? {
+        fs::DirBuilder::new().mode(0o700).create(dir)?;
+    }
+    private_dir(dir)?;
+    let dir = fs::canonicalize(dir)?;
+    let lock = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .mode(0o600)
+        .open(dir.join("owner.lock"))?;
+    lock.try_lock()
+        .map_err(|_| "application directory already locked")?;
+    Ok((dir, lock))
+}
+
 fn token(dir: &Path) -> Result<String> {
     let path = dir.join("write.token");
     if !path.try_exists()? {
-        let mut bytes = [0u8; 32];
-        File::open("/dev/urandom")?.read_exact(&mut bytes)?;
         let mut file = tempfile::NamedTempFile::new_in(dir)?;
-        for b in bytes {
-            write!(file, "{b:02x}")?;
-        }
+        file.write_all(super::random_token()?.as_bytes())?;
         file.as_file().sync_all()?;
         file.persist_noclobber(&path)?;
         File::open(dir)?.sync_all()?;
@@ -97,19 +110,7 @@ impl App {
         if seed == "-" && !dir.join("image.sqlite3").try_exists()? {
             return Err("missing database, restore the instance from a verified backup".into());
         }
-        if !dir.try_exists()? {
-            fs::DirBuilder::new().mode(0o700).create(dir)?;
-        }
-        private_dir(dir)?;
-        let dir = fs::canonicalize(dir)?;
-        let lock = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .mode(0o600)
-            .open(dir.join("owner.lock"))?;
-        lock.try_lock()
-            .map_err(|_| "application directory already locked")?;
+        let (dir, lock) = lock_instance(dir)?;
         let (
             db,
             super::storage::Loaded {
@@ -241,14 +242,8 @@ impl App {
     }
 
     fn snapshot(&self, name: &str) -> Result<String> {
-        if name.is_empty()
-            || name.len() > 64
-            || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
-        {
-            return Err("invalid snapshot name".into());
-        }
-        let path = self.dir.join(format!("snapshot-{name}.sqlite3"));
-        super::storage::snapshot(&self.db, &path)?;
+        let path = super::storage::snapshot_path(&self.dir, name)?;
+        super::storage::snapshot(&self.db, &path, super::storage::validate)?;
         Ok(path.display().to_string())
     }
 
@@ -262,20 +257,8 @@ impl App {
             .ok_or("release counter exhausted")?;
         let candidate = build(code, version, self.image.lookup(STATE), self.interrupt())?;
         self.check_storage()?;
-        let tx = self.db.transaction()?;
-        tx.execute(
-            "INSERT INTO releases(version,source) VALUES(?,?)",
-            params![version, code],
-        )?;
-        if tx.execute(
-            "UPDATE live SET version=? WHERE id=1 AND version=?",
-            params![version, expected],
-        )? != 1
-        {
-            return Err("externally changed database".into());
-        }
-        tx.execute("DELETE FROM releases WHERE version <= ?", [version - 32])?;
-        tx.commit()?;
+        super::storage::publish(&mut self.db, expected, version, code, None)
+            .map_err(super::storage::local)?;
         self.image = candidate;
         self.version = version;
         self.source = code.to_owned();

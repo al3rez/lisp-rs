@@ -3,20 +3,7 @@
 use serde_json::Value as Json;
 use std::fmt::Write;
 
-pub fn e(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for c in s.chars() {
-        match c {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\'' => out.push_str("&#39;"),
-            _ => out.push(c),
-        }
-    }
-    out
-}
+pub use lisp_rs::escape_html as e;
 
 fn s<'a>(v: &'a Json, key: &str) -> &'a str {
     v[key].as_str().unwrap_or("")
@@ -544,14 +531,12 @@ pub fn order_detail(nav: &Nav, flash: Option<&str>, o: &Json) -> String {
     )
 }
 
-pub struct SettingsForm<'a> {
-    pub themes: &'a [String],
-    pub accents: &'a [String],
-    pub error: Option<&'a str>,
-    pub flash: Option<&'a str>,
-}
-
-pub fn settings(nav: &Nav, f: &SettingsForm) -> String {
+pub fn settings(
+    nav: &Nav,
+    release: &super::Release,
+    error: Option<&str>,
+    flash: Option<&str>,
+) -> String {
     let store = nav.store;
     let choice = |name: &str, list: &[String], current: &str| {
         let mut out = String::new();
@@ -568,7 +553,7 @@ pub fn settings(nav: &Nav, f: &SettingsForm) -> String {
     admin(
         nav,
         "Settings",
-        f.flash,
+        flash,
         &format!(
             "{}<form method=post action=/admin/settings class=stack>\
              <input type=hidden name=csrf value={}>\
@@ -581,12 +566,12 @@ pub fn settings(nav: &Nav, f: &SettingsForm) -> String {
              <input name=free_over inputmode=decimal value=\"{}\"></label>\
              <label class=check><input type=checkbox name=published value=1{}> Store is open to customers</label>\
              <button class=primary>Save settings</button></form>",
-            error_box(f.error),
+            error_box(error),
             e(nav.csrf),
             e(s(store, "name")),
             e(s(store, "headline")),
-            choice("theme", f.themes, s(store, "theme")),
-            choice("accent", f.accents, s(store, "accent")),
+            choice("theme", &release.themes, s(store, "theme")),
+            choice("accent", &release.accents, s(store, "accent")),
             dollars(n(store, "shipping")),
             dollars(n(store, "free_over")),
             if store["published"] == true {

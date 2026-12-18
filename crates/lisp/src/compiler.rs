@@ -19,6 +19,7 @@ pub(crate) fn submit(tx: &mut Transaction, form: Value) -> Result<Value> {
     compiler.top(form, &at)
 }
 
+#[derive(Default)]
 struct Scope {
     code: Code,
     bindings: HashMap<Rc<str>, Place>,
@@ -29,19 +30,10 @@ struct Scope {
 
 impl Scope {
     fn new(name: &str) -> Self {
-        Self {
-            code: Code {
-                name: name.into(),
-                depth: 1,
-                arity: 0,
-                rest: false,
-                locals: 0,
-                captures: vec![],
-                ops: vec![],
-            },
-            bindings: HashMap::new(),
-            locals: vec![],
-        }
+        let mut scope = Self::default();
+        scope.code.name = name.into();
+        scope.code.depth = 1;
+        scope
     }
     fn local(&mut self, name: &str) -> usize {
         let i = self.code.locals;
@@ -203,10 +195,7 @@ impl Compiler<'_, '_> {
                 self.tx.writable(i, key.span().unwrap_or(at))?;
                 if op == "defmacro" {
                     let code = self.lambda(&label, rest, at)?;
-                    self.tx.edit(i).transformer = Some(Rc::new(Closure {
-                        code,
-                        captures: vec![],
-                    }));
+                    self.tx.edit(i).transformer = Some(Closure::closed(code));
                     return Ok(Value::symbol(&label));
                 }
                 expr = single(rest, at)?;
@@ -222,15 +211,7 @@ impl Compiler<'_, '_> {
         self.scopes.push(Scope::new(&label));
         self.expr(expr, true, at)?;
         let code = self.finish(at)?;
-        let value = vm::run(
-            self.tx,
-            Rc::new(Closure {
-                code,
-                captures: vec![],
-            }),
-            vec![],
-            at,
-        )?;
+        let value = vm::run(self.tx, Closure::closed(code), vec![], at)?;
         if let Some(i) = def {
             self.tx.edit(i).value = Some(value.clone());
         }

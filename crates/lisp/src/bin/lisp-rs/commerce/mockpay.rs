@@ -3,7 +3,15 @@
 //! "test checkout" page, and signed webhooks, so the real client, webhook
 //! verification, reconciliation and refund paths all run unchanged. No money
 //! moves and no card number is stored. Enable with `"payments": "mock"`.
-use super::{Req, Resp, db::Result, field, pages::e, pages::money, random_token};
+use super::{
+    Req, Resp,
+    db::{Result, now},
+    field,
+    pages::e,
+    pages::money,
+    random_token,
+    stripe::sign,
+};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value as Json, json};
 use std::{
@@ -30,10 +38,6 @@ fn secret(dir: &Path, name: &str, prefix: &str) -> Result<String> {
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
     }
     Ok(fs::read_to_string(path)?.trim().to_owned())
-}
-
-fn now() -> i64 {
-    super::db::now()
 }
 
 impl Mock {
@@ -397,18 +401,6 @@ fn error(status: u16, message: &str) -> Resp {
     Resp::json(
         status,
         json!({"error": {"message": message, "type": "invalid_request_error"}}),
-    )
-}
-
-pub fn sign(secret: &str, body: &[u8], t: i64) -> String {
-    use hmac::{Hmac, KeyInit, Mac};
-    let mut mac = Hmac::<sha2::Sha256>::new_from_slice(secret.as_bytes()).expect("any key length");
-    mac.update(t.to_string().as_bytes());
-    mac.update(b".");
-    mac.update(body);
-    format!(
-        "t={t},v1={}",
-        super::hex_encode(&mac.finalize().into_bytes())
     )
 }
 

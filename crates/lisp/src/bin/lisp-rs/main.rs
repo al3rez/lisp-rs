@@ -47,6 +47,22 @@ fn main() -> ExitCode {
     }
 }
 
+#[cfg(unix)]
+pub fn hex_encode(bytes: &[u8]) -> String {
+    use std::fmt::Write;
+    bytes.iter().fold(String::new(), |mut s, b| {
+        let _ = write!(s, "{b:02x}");
+        s
+    })
+}
+
+#[cfg(unix)]
+fn random_token() -> io::Result<String> {
+    let mut bytes = [0u8; 32];
+    fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
+    Ok(hex_encode(&bytes))
+}
+
 fn read_source(path: &str) -> io::Result<String> {
     let mut text = String::new();
     if path == "-" {

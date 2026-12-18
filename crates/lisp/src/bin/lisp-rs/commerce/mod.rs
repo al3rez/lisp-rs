@@ -33,9 +33,8 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
     convert::Infallible,
-    fs::{self, File, OpenOptions},
-    io::{self, Read},
-    os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
+    fs, io,
+    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     sync::{Arc, mpsc},
     time::Duration,
@@ -69,19 +68,7 @@ pub fn fields<'a>(form: &'a [(String, String)], key: &str) -> Vec<&'a str> {
         .collect()
 }
 
-pub fn hex_encode(bytes: &[u8]) -> String {
-    use std::fmt::Write;
-    bytes.iter().fold(String::new(), |mut s, b| {
-        let _ = write!(s, "{b:02x}");
-        s
-    })
-}
-
-fn random_token() -> io::Result<String> {
-    let mut bytes = [0u8; 32];
-    File::open("/dev/urandom")?.read_exact(&mut bytes)?;
-    Ok(hex_encode(&bytes))
-}
+use super::{hex_encode, random_token, storage};
 
 fn sha256(text: &str) -> String {
     hex_encode(&Sha256::digest(text.as_bytes()))
@@ -125,10 +112,6 @@ fn clean(text: &str, max: usize, multiline: bool) -> Option<String> {
         return None;
     }
     Some(t.replace("\r\n", "\n"))
-}
-
-fn private_dir(path: &Path) -> io::Result<()> {
-    super::app::private_dir(path)
 }
 
 // ------------------------------------------------------------------ release
@@ -216,20 +199,11 @@ impl Core {
             fs::set_permissions(&file, fs::Permissions::from_mode(0o600))?;
             db::create(&mut db, &source)?;
         }
-        let mut db = Connection::open_with_flags(
-            &file,
-            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-        )?;
-        db.busy_timeout(Duration::from_millis(500))?;
-        db.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA foreign_keys=ON;")?;
+        let mut db = storage::existing(&file, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
         db::upgrade(&mut db)?;
         db::check(&db)?;
         classic::init(&db)?;
-        let mode: String = db.query_row("PRAGMA journal_mode=WAL", [], |r| r.get(0))?;
-        if mode != "wal" {
-            return Err("SQLite WAL unavailable".into());
-        }
-        db.execute_batch("PRAGMA synchronous=FULL;")?;
+        storage::enable_wal(&db)?;
         let (version, source) = db::live_release(&db)?;
         let release = build(&source, version)?;
         Ok(Self {
@@ -287,14 +261,17 @@ impl Core {
     }
 
     fn render_page(&mut self, view: &str, store: &Json, data: &Json) -> Result<String> {
+        self.render_lisp(
+            "user/render",
+            &[Value::string(view), to_value(store)?, to_value(data)?],
+        )
+    }
+
+    fn render_lisp(&mut self, name: &str, args: &[Value]) -> Result<String> {
         let html = self
             .release
             .image
-            .call_restricted(
-                "user/render",
-                &[Value::string(view), to_value(store)?, to_value(data)?],
-                &[],
-            )
+            .call_restricted(name, args, &[])
             .map_err(|e| e.to_string())?;
         let html = html.as_str().ok_or("render must return a string")?;
         if html.len() > MAX_PAGE {
@@ -332,7 +309,8 @@ impl Core {
                 format!("stale release, current version is {}", self.release.version).into(),
             );
         }
-        let candidate = build(source, expected + 1)?;
+        let version = expected.checked_add(1).ok_or("release counter exhausted")?;
+        let candidate = build(source, version)?;
         if candidate
             .image
             .lookup("user/design-api")
@@ -363,7 +341,7 @@ impl Core {
                 );
             }
         }
-        let version = db::publish(&mut self.db, expected, source)?;
+        storage::publish(&mut self.db, expected, version, source, Some(db::now()))?;
         self.release = candidate;
         self.source = source.to_owned();
         eprintln!("event=publish version={version}");
@@ -412,37 +390,16 @@ impl Core {
 
     /// Consistent online copy, verified before it is installed next to the database.
     fn snapshot(&self, name: &str) -> Result<String> {
-        if name.is_empty()
-            || name.len() > 64
-            || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
-        {
-            return Err("invalid snapshot name".into());
-        }
-        let output = self.dir.join(format!("snapshot-{name}.sqlite3"));
-        if output.try_exists()? {
-            return Err("snapshot already exists".into());
-        }
-        let staging = tempfile::Builder::new()
-            .prefix(".snapshot-")
-            .permissions(fs::Permissions::from_mode(0o700))
-            .tempdir_in(&self.dir)?;
-        let file = staging.path().join("copy.sqlite3");
-        self.db.execute(
-            "VACUUM INTO ?",
-            [file.to_str().ok_or("non UTF-8 directory")?],
-        )?;
-        {
-            let copy = Connection::open_with_flags(&file, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-            db::check(&copy)?;
-            let (version, source) = db::live_release(&copy)?;
-            build(&source, version)?;
-        }
-        fs::set_permissions(&file, fs::Permissions::from_mode(0o600))?;
-        File::open(&file)?.sync_all()?;
-        fs::hard_link(&file, &output)?;
-        File::open(&self.dir)?.sync_all()?;
-        let digest = Sha256::digest(fs::read(&output)?);
-        Ok(json!({"path": output, "sha256": hex_encode(&digest)}).to_string())
+        let output = storage::snapshot_path(&self.dir, name)?;
+        let (_, digest) = storage::snapshot(&self.db, &output, |file| {
+            let copy = storage::existing(file, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+            db::check(&copy).map_err(storage::local)?;
+            let (version, source) = db::live_release(&copy).map_err(storage::local)?;
+            build(&source, version).map_err(storage::local)?;
+            Ok(version)
+        })
+        .map_err(|e| e.to_string())?;
+        Ok(json!({"path": output, "sha256": digest}).to_string())
     }
 
     fn throttled(&mut self, email: &str) -> bool {
@@ -587,9 +544,9 @@ impl Resp {
             ..Self::html(status, value.to_string())
         }
     }
-    fn webp(bytes: &'static [u8]) -> Self {
+    fn image(mime: &'static str, bytes: &'static [u8]) -> Self {
         Self {
-            mime: "image/webp",
+            mime,
             body: Bytes::from_static(bytes),
             cache: true,
             ..Self::html(200, String::new())
@@ -803,12 +760,14 @@ async fn route(r: Req, ctx: &Arc<Ctx>) -> Resp {
         (_, ["classic", ..]) => classic::route(r, ctx).await,
         (false, ["healthz"]) => Resp::text(200, "ok"),
         (false, ["favicon.ico"]) => Resp::text(204, ""),
-        (false, ["assets", "fieldwork.webp"]) => Resp::webp(include_bytes!(
-            "../../../../../../examples/bazaar/assets/fieldwork.webp"
-        )),
-        (false, ["assets", "wares.webp"]) => Resp::webp(include_bytes!(
-            "../../../../../../examples/bazaar/assets/wares.webp"
-        )),
+        (false, ["assets", "fieldwork.webp"]) => Resp::image(
+            "image/webp",
+            include_bytes!("../../../../../../examples/bazaar/assets/fieldwork.webp"),
+        ),
+        (false, ["assets", "wares.webp"]) => Resp::image(
+            "image/webp",
+            include_bytes!("../../../../../../examples/bazaar/assets/wares.webp"),
+        ),
         (false, ["assets", "admin.css"]) => Resp::css(ADMIN_CSS.into()),
         (false, ["signup"]) => Resp::html(200, pages::signup(None, &[])),
         (true, ["signup"]) => accounts::signup(r, ctx).await,
@@ -858,19 +817,7 @@ pub fn serve(
     dir: &Path,
     port: u16,
 ) -> std::result::Result<(), Box<dyn std::error::Error>> {
-    if !dir.try_exists()? {
-        fs::DirBuilder::new().mode(0o700).create(dir)?;
-    }
-    private_dir(dir)?;
-    let dir = fs::canonicalize(dir)?;
-    let lock = OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .mode(0o600)
-        .open(dir.join("owner.lock"))?;
-    lock.try_lock()
-        .map_err(|_| "instance directory already locked")?;
+    let (dir, lock) = super::app::lock_instance(dir)?;
     let settings: Json =
         serde_json::from_str(&fs::read_to_string(dir.join("bazaar.json")).map_err(
             |_| "missing bazaar.json, for example {\"public_url\": \"http://127.0.0.1:8080\"}",

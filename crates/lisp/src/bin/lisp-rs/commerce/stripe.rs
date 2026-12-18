@@ -123,7 +123,7 @@ impl Stripe {
 }
 
 pub fn verify(secret: &str, header: &str, body: &[u8], now: i64) -> bool {
-    use hmac::{Hmac, KeyInit, Mac};
+    use hmac::Mac;
     let mut timestamp = None;
     let mut signatures = Vec::new();
     for part in header.split(',') {
@@ -136,33 +136,32 @@ pub fn verify(secret: &str, header: &str, body: &[u8], now: i64) -> bool {
     let Some(t) = timestamp else {
         return false;
     };
-    if (now - t).abs() > 300 {
+    if now.abs_diff(t) > 300 {
         return false;
     }
-    signatures.iter().any(|sig| {
-        let Ok(mut mac) = Hmac::<sha2::Sha256>::new_from_slice(secret.as_bytes()) else {
-            return false;
-        };
-        mac.update(t.to_string().as_bytes());
-        mac.update(b".");
-        mac.update(body);
-        mac.verify_slice(sig).is_ok()
-    })
+    let expected = signature(secret, body, t);
+    signatures
+        .iter()
+        .any(|sig| expected.clone().verify_slice(sig).is_ok())
 }
 
-#[cfg(test)]
-pub fn sign(secret: &str, body: &[u8], t: i64) -> String {
+fn signature(secret: &str, body: &[u8], t: i64) -> hmac::Hmac<sha2::Sha256> {
     use hmac::{Hmac, KeyInit, Mac};
-    let mut mac = Hmac::<sha2::Sha256>::new_from_slice(secret.as_bytes()).expect("any key");
+    let mut mac = Hmac::new_from_slice(secret.as_bytes()).expect("HMAC accepts any key length");
     mac.update(t.to_string().as_bytes());
     mac.update(b".");
     mac.update(body);
-    let digest = mac.finalize().into_bytes();
+    mac
+}
+
+pub fn sign(secret: &str, body: &[u8], t: i64) -> String {
+    use hmac::Mac;
+    let digest = signature(secret, body, t).finalize().into_bytes();
     format!("t={t},v1={}", super::hex_encode(&digest))
 }
 
 fn hex(s: &str) -> Option<Vec<u8>> {
-    if s.len() != 64 {
+    if s.len() != 64 || !s.is_ascii() {
         return None;
     }
     (0..s.len())
@@ -215,6 +214,9 @@ mod tests {
         assert!(!verify("whsec_a", &header, b"{\"id\":1}", 1400));
         assert!(!verify("whsec_a", "t=1000", b"{\"id\":1}", 1000));
         assert!(!verify("whsec_a", "garbage", b"", 0));
+        assert!(!verify("whsec_a", &header, b"", i64::MIN));
+        let malformed = format!("t=1000,v1=aé{}", "0".repeat(61));
+        assert!(!verify("whsec_a", &malformed, b"", 1000));
     }
 
     #[test]

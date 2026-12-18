@@ -154,7 +154,14 @@ fn make_object(xs: &[Value]) -> Output {
     Ok(Value::object(map))
 }
 
-fn escape_into(out: &mut String, input: &str) -> Result<(), String> {
+/// Escape HTML text or a quoted attribute supplied by a host application.
+pub fn escape_html(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    escape_into(&mut out, input, usize::MAX).expect("unbounded host output");
+    out
+}
+
+fn escape_into(out: &mut String, input: &str, limit: usize) -> Result<(), String> {
     for c in input.chars() {
         match c {
             '&' => out.push_str("&amp;"),
@@ -164,7 +171,7 @@ fn escape_into(out: &mut String, input: &str) -> Result<(), String> {
             '\'' => out.push_str("&#39;"),
             _ => out.push(c),
         }
-        if out.len() > MAX_WEIGHT {
+        if out.len() > limit {
             return Err("HTML output too large".into());
         }
     }
@@ -178,7 +185,7 @@ fn render_node(out: &mut String, node: &Value, depth: usize) -> Result<(), Strin
     }
     match &node.kind {
         Kind::Nil => (),
-        Kind::Str(text) => escape_into(out, text)?,
+        Kind::Str(text) => escape_into(out, text, MAX_WEIGHT)?,
         Kind::Int(n) => out.push_str(&n.to_string()),
         Kind::List(nodes) => {
             let Some((tag, children)) = nodes.split_first() else {
@@ -269,7 +276,7 @@ pub const BUILTINS: &[(&str, Native)] = &[
     }),
     ("html/escape", |xs| {
         let mut out = String::new();
-        escape_into(&mut out, text(&args::<1>(xs)?[0])?)?;
+        escape_into(&mut out, text(&args::<1>(xs)?[0])?, MAX_WEIGHT)?;
         Ok(Value::string(&out))
     }),
     ("html/render", |xs| {

@@ -107,6 +107,20 @@ fn product_input(
     })
 }
 
+fn settings_input(form: &[(String, String)], release: &super::Release) -> Option<db::Settings> {
+    let selected =
+        |key, options: &[String]| options.iter().find(|s| *s == field(form, key)).cloned();
+    Some(db::Settings {
+        name: clean(field(form, "name"), 60, false).filter(|n| !n.is_empty())?,
+        headline: clean(field(form, "headline"), 120, false)?,
+        theme: selected("theme", &release.themes)?,
+        accent: selected("accent", &release.accents)?,
+        shipping: pages::parse_dollars(field(form, "shipping")).filter(|v| *v <= 100_000)?,
+        free_over: pages::parse_dollars(field(form, "free_over")).filter(|v| *v <= 10_000_000)?,
+        published: field(form, "published") == "1",
+    })
+}
+
 pub(super) async fn admin(r: Req, rest: Vec<String>, ctx: &Arc<Ctx>) -> Resp {
     let token = ctx.get_cookie(&r, "bz_session");
     let post = r.method == "POST";
@@ -124,7 +138,10 @@ pub(super) async fn admin(r: Req, rest: Vec<String>, ctx: &Arc<Ctx>) -> Resp {
             return Ok(Resp::redirect("/login"));
         };
         if post && !same(field(&r.form, "csrf"), &session.csrf) {
-            return Ok(Resp::text(403, "This form expired. Go back, refresh and try again."));
+            return Ok(Resp::text(
+                403,
+                "This form expired. Go back, refresh and try again.",
+            ));
         }
         let nav = Nav {
             store: &store,
@@ -136,91 +153,65 @@ pub(super) async fn admin(r: Req, rest: Vec<String>, ctx: &Arc<Ctx>) -> Resp {
         let rest: Vec<&str> = rest.iter().map(String::as_str).collect();
         Ok(match (post, rest.as_slice()) {
             (false, [] | [""]) => {
-                let summary = db::summary(&c.db, id)?;
-                let orders = db::orders(&c.db, id, 8)?;
-                Resp::html(
-                    200,
-                    pages::dashboard(
-                        &nav,
-                        m,
-                        &pages::Home {
-                            summary: &summary,
-                            orders: &orders,
-                            release: c.release.version,
-                            payments,
-                        },
-                    ),
-                )
+                let home = pages::Home {
+                    summary: &db::summary(&c.db, id)?,
+                    orders: &db::orders(&c.db, id, 8)?,
+                    release: c.release.version,
+                    payments,
+                };
+                Resp::html(200, pages::dashboard(&nav, m, &home))
             }
-            (_, ["design"]) => design::page(c,&nav,&r)?,
-            (false,["design.css"])=>Resp::css(format!("{}\n{}",c.stylesheet()?,include_str!("design.css"))),
-            (false, ["products"]) => {
-                Resp::html(200, pages::product_list(&nav, m, &db::products(&c.db, id, false)?))
-            }
-            (false, ["products", "new"]) => Resp::html(
+            (_, ["design"]) => design::page(c, &nav, &r)?,
+            (false, ["design.css"]) => Resp::css(format!(
+                "{}\n{}",
+                c.stylesheet()?,
+                include_str!("design.css")
+            )),
+            (false, ["products"]) => Resp::html(
                 200,
-                pages::product_form(
-                    &nav,
-                    &pages::ProductForm {
-                        id: None,
-                        product: None,
-                        form: None,
-                        arts: &c.release.arts,
-                        error: None,
-                    },
-                ),
+                pages::product_list(&nav, m, &db::products(&c.db, id, false)?),
             ),
-            (false, ["products", pid]) => match db::product(&c.db, id, pid.parse().unwrap_or(0))? {
-                Some(p) => Resp::html(
-                    200,
-                    pages::product_form(
-                        &nav,
-                        &pages::ProductForm {
-                            id: p["id"].as_i64(),
-                            product: Some(&p),
-                            form: None,
-                            arts: &c.release.arts,
-                            error: m,
-                        },
-                    ),
-                ),
-                None => Resp::not_found(),
-            },
-            (true, ["products", target]) => {
-                let existing = if *target == "new" {
+            (_, ["products", target]) => {
+                let product = if *target == "new" {
                     None
                 } else {
-                    match target.parse::<i64>().ok().and_then(|p| db::product(&c.db, id, p).ok().flatten()) {
-                        Some(p) => p["id"].as_i64(),
-                        None => return Ok(Resp::not_found()),
+                    let Some(product) = db::product(&c.db, id, target.parse().unwrap_or(0))? else {
+                        return Ok(Resp::not_found());
+                    };
+                    Some(product)
+                };
+                let existing = product.as_ref().and_then(|p| p["id"].as_i64());
+                let mut form = pages::ProductForm {
+                    id: existing,
+                    product: product.as_ref(),
+                    arts: &c.release.arts,
+                    form: None,
+                    error: existing.and(m),
+                };
+                if post {
+                    let outcome = match product_input(&r.form, &c.release.arts) {
+                        Ok(input) => db::save_product(&mut c.db, id, existing, &input)?,
+                        Err(message) => Err(message),
+                    };
+                    match outcome {
+                        Ok(pid) if existing.is_some() => {
+                            Resp::redirect(format!("/admin/products/{pid}?m=saved"))
+                        }
+                        Ok(_) => Resp::redirect("/admin/products?m=created"),
+                        Err(error) => {
+                            form.product = None;
+                            form.form = Some(&r.form);
+                            form.error = Some(&error);
+                            Resp::html(422, pages::product_form(&nav, &form))
+                        }
                     }
-                };
-                let outcome = match product_input(&r.form, &c.release.arts) {
-                    Ok(input) => db::save_product(&mut c.db, id, existing, &input)?,
-                    Err(message) => Err(message),
-                };
-                match outcome {
-                    Ok(pid) => Resp::redirect(if existing.is_some() {
-                        format!("/admin/products/{pid}?m=saved")
-                    } else {
-                        "/admin/products?m=created".into()
-                    }),
-                    Err(error) => Resp::html(
-                        422,
-                        pages::product_form(
-                            &nav,
-                            &pages::ProductForm {
-                                id: existing,
-                                product: None,
-                                form: Some(&r.form),
-                                arts: &c.release.arts,
-                                error: Some(&error),
-                            },
-                        ),
-                    ),
+                } else {
+                    Resp::html(200, pages::product_form(&nav, &form))
                 }
             }
-            (false, ["orders"]) => Resp::html(200, pages::order_list(&nav, &db::orders(&c.db, id, 200)?)),
+            (false, ["orders"]) => {
+                Resp::html(200, pages::order_list(&nav, &db::orders(&c.db, id, 200)?))
+            }
             (false, ["orders", oid]) => match db::order(&c.db, id, oid.parse().unwrap_or(0))? {
                 Some(o) => Resp::html(200, pages::order_detail(&nav, m, &o)),
                 None => Resp::not_found(),
@@ -231,65 +222,17 @@ pub(super) async fn admin(r: Req, rest: Vec<String>, ctx: &Arc<Ctx>) -> Resp {
                 db::fulfil(&c.db, id, oid, &tracking)?;
                 Resp::redirect(format!("/admin/orders/{oid}?m=shipped"))
             }
-            (false, ["settings"]) => Resp::html(
-                200,
-                pages::settings(
-                    &nav,
-                    &pages::SettingsForm {
-                        themes: &c.release.themes,
-                        accents: &c.release.accents,
-                        error: None,
-                        flash: m,
-                    },
-                ),
-            ),
-            (true, ["settings"]) => {
-                let f = &r.form;
-                let shipping = pages::parse_dollars(field(f, "shipping")).filter(|v| *v <= 100_000);
-                let free_over = pages::parse_dollars(field(f, "free_over")).filter(|v| *v <= 10_000_000);
-                let settings = match (
-                    clean(field(f, "name"), 60, false).filter(|n| !n.is_empty()),
-                    clean(field(f, "headline"), 120, false),
-                    shipping,
-                    free_over,
-                ) {
-                    (Some(name), Some(headline), Some(shipping), Some(free_over))
-                        if c.release.themes.iter().any(|t| t == field(f, "theme"))
-                            && c.release.accents.iter().any(|a| a == field(f, "accent")) =>
-                    {
-                        Some(db::Settings {
-                            name,
-                            headline,
-                            theme: field(f, "theme").into(),
-                            accent: field(f, "accent").into(),
-                            shipping,
-                            free_over,
-                            published: field(f, "published") == "1",
-                        })
-                    }
-                    _ => None,
-                };
-                match settings {
-                    Some(s) => {
-                        db::save_settings(&c.db, id, &s)?;
-                        Resp::redirect("/admin/settings?m=saved")
-                    }
-                    None => Resp::html(
-                        422,
-                        pages::settings(
-                            &nav,
-                            &pages::SettingsForm {
-                                themes: &c.release.themes,
-                                accents: &c.release.accents,
-                                error: Some(
-                                    "Check the fields: a name is required, shipping is up to $1,000 \
-                                     and the free shipping threshold is up to $100,000.",
-                                ),
-                                flash: None,
-                            },
-                        ),
-                    ),
+            (_, ["settings"]) => {
+                if post && let Some(settings) = settings_input(&r.form, &c.release) {
+                    db::save_settings(&c.db, id, &settings)?;
+                    return Ok(Resp::redirect("/admin/settings?m=saved"));
                 }
+                let error = post.then_some(
+                    "Check the fields: a name is required, shipping is up to $1,000 \
+                    and the free shipping threshold is up to $100,000.",
+                );
+                let html = pages::settings(&nav, &c.release, error, m.filter(|_| !post));
+                Resp::html(if post { 422 } else { 200 }, html)
             }
             _ => Resp::not_found(),
         })

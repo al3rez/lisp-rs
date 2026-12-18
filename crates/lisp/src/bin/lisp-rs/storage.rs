@@ -38,22 +38,68 @@ fn install(staged: &Path, dest: &Path) -> io::Result<()> {
     File::open(parent(dest))?.sync_all()
 }
 
-fn existing(file: &Path, mode: OpenFlags) -> Result<Connection> {
+type DbError = Box<dyn std::error::Error + Send + Sync>;
+pub type DbResult<T> = std::result::Result<T, DbError>;
+
+// The single-threaded image also reports Lisp errors with Rc-backed spans.
+pub fn local(error: DbError) -> Box<dyn std::error::Error> {
+    error
+}
+
+pub fn existing(file: &Path, mode: OpenFlags) -> rusqlite::Result<Connection> {
     let db = Connection::open_with_flags(file, mode | OpenFlags::SQLITE_OPEN_NOFOLLOW)?;
     db.busy_timeout(Duration::from_millis(500))?;
     db.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA foreign_keys=ON;")?;
     Ok(db)
 }
 
-fn load(db: &Connection) -> Result<Loaded> {
+pub fn check(db: &Connection, expected: i64) -> DbResult<()> {
     let schema: i64 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
-    if schema != 1 {
+    if schema != expected {
         return Err(format!("unsupported database version {schema}").into());
     }
     let integrity: String = db.query_row("PRAGMA quick_check", [], |r| r.get(0))?;
     if integrity != "ok" || db.prepare("PRAGMA foreign_key_check")?.exists([])? {
         return Err("database integrity check failed".into());
     }
+    Ok(())
+}
+
+// Both services retain the same 32-version release history. Bazaar uses
+// Unix seconds while the application schema defaults to CURRENT_TIMESTAMP.
+pub fn publish(
+    db: &mut Connection,
+    expected: i64,
+    version: i64,
+    source: &str,
+    created: Option<i64>,
+) -> DbResult<()> {
+    let tx = db.transaction()?;
+    if let Some(now) = created {
+        tx.execute(
+            "INSERT INTO releases(version,source,created) VALUES(?,?,?)",
+            rusqlite::params![version, source, now],
+        )?;
+    } else {
+        tx.execute(
+            "INSERT INTO releases(version,source) VALUES(?,?)",
+            (version, source),
+        )?;
+    }
+    if tx.execute(
+        "UPDATE live SET version=? WHERE id=1 AND version=?",
+        [version, expected],
+    )? != 1
+    {
+        return Err("stale release: externally changed database".into());
+    }
+    tx.execute("DELETE FROM releases WHERE version <= ?", [version - 32])?;
+    tx.commit()?;
+    Ok(())
+}
+
+fn load(db: &Connection) -> Result<Loaded> {
+    check(db, 1).map_err(local)?;
     let (version, source, encoded): (i64, String, String) = db.query_row(
         "SELECT version,source,state FROM live JOIN releases USING(version) WHERE id=1",
         [],
@@ -120,12 +166,17 @@ pub fn open(dir: &Path, seed: &str) -> Result<(Connection, Loaded)> {
     let db = existing(&file, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
     let loaded = load(&db)?;
     fs::set_permissions(&file, fs::Permissions::from_mode(0o600))?;
+    enable_wal(&db).map_err(local)?;
+    Ok((db, loaded))
+}
+
+pub fn enable_wal(db: &Connection) -> DbResult<()> {
     let mode: String = db.query_row("PRAGMA journal_mode=WAL", [], |r| r.get(0))?;
     if mode != "wal" {
         return Err("SQLite WAL unavailable".into());
     }
     db.execute_batch("PRAGMA synchronous=FULL;")?;
-    Ok((db, loaded))
+    Ok(())
 }
 
 fn checksum(path: &Path) -> Result<String> {
@@ -139,22 +190,34 @@ fn checksum(path: &Path) -> Result<String> {
         }
         hash.update(&buffer[..n]);
     }
-    use std::fmt::Write;
-    let mut hex = String::with_capacity(64);
-    for b in hash.finalize() {
-        write!(hex, "{b:02x}")?;
-    }
-    Ok(hex)
+    Ok(super::hex_encode(&hash.finalize()))
 }
 
-fn validate(file: &Path) -> Result<i64> {
+pub fn snapshot_path(
+    dir: &Path,
+    name: &str,
+) -> std::result::Result<std::path::PathBuf, &'static str> {
+    if name.is_empty()
+        || name.len() > 64
+        || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    {
+        return Err("invalid snapshot name");
+    }
+    Ok(dir.join(format!("snapshot-{name}.sqlite3")))
+}
+
+pub fn validate(file: &Path) -> Result<i64> {
     let db = existing(file, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     Ok(load(&db)?.version)
 }
 
 /// VACUUM INTO captures a consistent view, including committed WAL pages.
 /// Validate the isolated copy without consulting the source WAL again.
-pub fn snapshot(db: &Connection, output: &Path) -> Result<(i64, String)> {
+pub fn snapshot(
+    db: &Connection,
+    output: &Path,
+    validate: impl FnOnce(&Path) -> Result<i64>,
+) -> Result<(i64, String)> {
     let dir = parent(output);
     private_dir(dir)?;
     if output.try_exists()? {
@@ -178,7 +241,7 @@ pub fn backup(dir: &Path, output: &Path) -> Result<()> {
         &dir.canonicalize()?.join("image.sqlite3"),
         OpenFlags::SQLITE_OPEN_READ_ONLY,
     )?;
-    let (version, sha256) = snapshot(&db, output)?;
+    let (version, sha256) = snapshot(&db, output, validate)?;
     println!("{}", serde_json::json!({"version":version,"sha256":sha256}));
     Ok(())
 }

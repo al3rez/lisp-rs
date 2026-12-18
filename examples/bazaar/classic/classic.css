@@ -95,15 +95,11 @@ td input,main select { font:13rem var(--sans); width:50rem }
 .result p { margin:8rem 0 }
 .result button { width:100% }
 em { color:#c00; font-style:normal; font-weight:bold }
-.cover { display:flex; flex-direction:column; align-items:center; justify-content:space-between; width:96rem; height:142rem; color:#fff1cb; background:#19384d; border:1rem solid #124c94; border-left:5rem ridge #52788e; padding:8rem 4rem; text-align:center; font:bold 13rem/14rem Georgia,serif; text-decoration:none; overflow:hidden; overflow-wrap:anywhere }
-.cover span { text-transform:uppercase; font:9rem/11rem var(--sans); color:white; border-bottom:1rem solid #ccc; padding-bottom:6rem }
-.cover:hover { outline:2rem solid #f90; color:white }
-.cover-hearts,.oldlogo { display:block; overflow:hidden; text-indent:-999em; border:0; background:url(/classic/books.png) -174rem -133rem/809rem 736rem no-repeat }
-.cover-hearts span { display:none }
-.cover-wide,.cover-standard,.cover-force,.cover-figures,.cover-score,.cover-novel,.cover-poster { background:#131313; color:#fc6; border-color:#754b12 }
-.cover-pika { background:#86430b }
-.cover-pika::after,.cover-wide::after,.cover-standard::after,.cover-force::after,.cover-figures::after { content:""; flex:none; background:url(/classic/art.png) no-repeat -210rem -160rem/504rem 362.5rem; width:82rem; height:58rem }
-.cover-pika::after { width:40rem; height:38rem; background-size:1008rem 725rem; background-position:-13rem -114rem }
+.cover { display:block; width:96rem; height:142rem }
+.cover:hover { outline:2rem solid #f90 }
+.cover img { display:block; width:100%; height:100%; object-fit:contain }
+td .cover { float:left; width:52rem; height:62rem; margin-right:10rem }
+.oldlogo { display:block; overflow:hidden; text-indent:-999em; background:url(/classic/books.png) no-repeat; background-size:809rem 736rem }
 .right { text-align:right; font:bold 13.33rem/16rem var(--sans) }
 /* 809 x 736 book page */
 .product { font-size:clamp(1px,.1236094vw,2px) }
@@ -136,7 +132,7 @@ em { color:#c00; font-style:normal; font-weight:bold }
 .detail a:hover { color:#c30 }
 .detail h1 { font:bold 17rem/21rem "Times New Roman",serif }
 .info { margin:1rem 0 0; font:13.33rem/16rem var(--sans) }
-.info .cover { margin:3rem 5rem 3rem; float:left; color:#fc6 }
+.info .cover { margin:3rem 5rem; float:left }
 .info .spec { clear:left }
 .info small { font-size:10rem; line-height:12rem }
 .info .stars { font-size:14rem; color:#db8400 }
@@ -159,9 +155,7 @@ em { color:#c00; font-style:normal; font-weight:bold }
  .tabs .top a[aria-current] { margin-top:1rem }
  .tabs .top a:nth-child(2)[aria-current] { font-size:8rem }
 }
-.cover:has(img) { background:white; border:none; padding:0; justify-content:center }
-.cover img { width:100%; height:100%; object-fit:contain }
-.info .cover:has(img) { width:165rem; height:142rem; margin-right:12rem }
+.store .info .cover { width:165rem; height:142rem; margin-right:12rem }
 .store .detail { margin-top:12rem }
 /* Small viewports retain the same links in reading order. */
 @media (max-width:808px) {
@@ -225,5 +219,5 @@ em { color:#c00; font-style:normal; font-weight:bold }
 
 .tabs a[aria-current],.booktabs a[aria-current] { background-color:var(--blue); color:#fc6 }
 @media (max-width:520px) {
- .info .cover:has(img) { width:118rem; height:112rem }
+ .store .info .cover { width:118rem; height:112rem }
 }

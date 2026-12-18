@@ -3,7 +3,6 @@ use super::{
     Core, Ctx, Image, Json, Req, Resp, Result, Value, db, field, pages::money, random_token,
     sha256, to_value,
 };
-use hyper::body::Bytes;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::json;
 use std::sync::{Arc, LazyLock};
@@ -69,18 +68,14 @@ fn department(tag: &str) -> &str {
     }
 }
 
-fn photo(id: &str) -> Option<&'static [u8]> {
-    match id {
-        "camera" => Some(include_bytes!(asset!("camera.jpg"))),
-        "disc" => Some(include_bytes!(asset!("disc.jpg"))),
-        _ => None,
-    }
-}
+// The catalog and its photos ship in the same binary. Only exact file names
+// in this directory resolve, without any access to the runtime filesystem.
+static PHOTOS: include_dir::Dir =
+    include_dir::include_dir!("$CARGO_MANIFEST_DIR/../../examples/bazaar/classic/photos");
 
 fn listing(item: &Json, session: &Json) -> Json {
     let id = item["id"].as_str().unwrap();
     let mut row = item.clone();
-    row["photo"] = photo(id).is_some().into();
     let bid = session["bids"][id].as_i64().unwrap_or(price(item));
     row["amount"] = money(price(item)).into();
     row["auction"] = tagged(item, "Auctions").into();
@@ -297,51 +292,27 @@ fn page(core: &mut Core, req: &Req, path: &[&str], session: &Json) -> Result<Res
         ["help"] => "help",
         _ => return Ok(Resp::not_found()),
     };
-    let html = core
-        .release
-        .image
-        .call_restricted(
-            "classic/render",
-            &[Value::string(view), to_value(&data)?],
-            &[],
-        )
-        .map_err(|e| e.to_string())?;
-    let html = html
-        .as_str()
-        .filter(|s| s.len() <= super::MAX_PAGE)
-        .ok_or("invalid classic render")?;
-    Ok(Resp::html(200, html.into()))
+    let args = [Value::string(view), to_value(&data)?];
+    Ok(Resp::html(200, core.render_lisp("classic/render", &args)?))
 }
 
 pub(super) async fn route(req: Req, ctx: &Arc<Ctx>) -> Resp {
     if req.method != "POST" {
-        if let Some(bytes) = req
-            .path
-            .strip_prefix("/classic/")
-            .and_then(|name| name.strip_suffix(".jpg"))
-            .and_then(photo)
-        {
-            return Resp {
-                mime: "image/jpeg",
-                body: Bytes::from_static(bytes),
-                cache: true,
-                ..Resp::html(200, String::new())
-            };
-        }
         match req.path.as_str() {
             "/classic/style.css" => return Resp::css(include_str!(asset!("classic.css")).into()),
-            "/classic/art.png" | "/classic/books.png" => {
-                let bytes: &[u8] = if req.path.ends_with("books.png") {
-                    include_bytes!(asset!("books.png"))
-                } else {
-                    include_bytes!(asset!("reference.png"))
-                };
-                return Resp {
-                    mime: "image/png",
-                    body: Bytes::from_static(bytes),
-                    cache: true,
-                    ..Resp::html(200, String::new())
-                };
+            "/classic/art.png" => {
+                return Resp::image("image/png", include_bytes!(asset!("reference.png")));
+            }
+            "/classic/books.png" => {
+                return Resp::image("image/png", include_bytes!(asset!("books.png")));
+            }
+            path if path.ends_with(".jpg") => {
+                return path
+                    .strip_prefix("/classic/")
+                    .and_then(|file| PHOTOS.get_file(file))
+                    .map_or_else(Resp::not_found, |image| {
+                        Resp::image("image/jpeg", image.contents())
+                    });
             }
             _ => {}
         }
@@ -391,4 +362,23 @@ fn serve(core: &mut Core, ctx: &Ctx, req: &Req, token: Option<String>) -> Result
     )?;
     tx.commit()?;
     Ok(response.cookie(ctx.set_cookie(COOKIE, &key, LIFETIME)))
+}
+
+#[test]
+fn catalog_has_one_embedded_jpeg_per_item() {
+    let mut photos = std::collections::HashSet::new();
+    for item in ITEMS.iter() {
+        let id = item["id"].as_str().unwrap();
+        let file = format!("{id}.jpg");
+        assert!(photos.insert(file.clone()), "duplicate product {id}");
+        let bytes = PHOTOS
+            .get_file(&file)
+            .unwrap_or_else(|| panic!("missing {file}"))
+            .contents();
+        assert!(
+            bytes.starts_with(&[0xff, 0xd8, 0xff]),
+            "invalid JPEG {file}"
+        );
+    }
+    assert_eq!(photos.len(), PHOTOS.files().count());
 }

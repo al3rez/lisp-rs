@@ -34,7 +34,7 @@ if not re.fullmatch("linux/amd64 sha256:[0-9a-f]{64}", image):
 # Bind only the worker. Its hash is checked inside the container before exec.
 launch = [*client, "run", "--rm", "--pull", "never", "--platform", "linux/amd64", "--interactive",
           "--label", "lisp-rattle.worker=" + args.sha256, "--read-only", "--network", "none",
-          "--memory", "256m", "--memory-swap", "256m", "--pids-limit", "32", "--cpus", "1",
+          "--memory", "512m", "--memory-swap", "512m", "--pids-limit", "32", "--cpus", "1",
           "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--user", "65534:65534",
           "--ulimit", "core=0", "--mount", f"type=bind,src={binary},dst=/worker,readonly",
           "--entrypoint", "/bin/sh", image.split()[1], "-ec",

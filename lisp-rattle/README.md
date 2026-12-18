@@ -142,7 +142,7 @@ python3 scripts/bazaar-endurance.py --renderer "$launcher"
 The launcher pins the local image ID, never pulls, and checks the mounted
 executable inside each container. It mounts only that executable read-only.
 The container has no network, a read-only root, no Linux capabilities, one
-CPU and 256 MiB of memory. The worker must be executable by UID 65534.
+CPU and 512 MiB of memory. The worker must be executable by UID 65534.
 The host and Docker engine remain trusted. Verify the container can start
 within the host's three-second handshake deadline. Docker availability
 becomes a store dependency. Test forced shutdown and confirm containers

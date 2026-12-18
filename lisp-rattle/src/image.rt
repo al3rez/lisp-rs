@@ -83,12 +83,10 @@ impl Image {
             };
         }
         image.bind("fs/files", Value::object(Default::default()));
-        // Parsed forms contain no bindings. Compile them against fresh slots
-        // so a foreign closure cannot borrow even a standard global.
-        thread_local! {
-            static PRELUDE: Vec<Value> = read("<prelude>", include_str!("prelude.lisp")).expect("valid prelude");
-        }
-        PRELUDE.with(|forms| image.compile(forms.iter().cloned(), false)).expect("valid prelude");
+        // The parsed prelude belongs to this image. No recursive Lisp
+        // values need to be destroyed during thread-local teardown.
+        let forms = read("<prelude>", include_str!("prelude.lisp")).expect("valid prelude");
+        image.compile(forms, false).expect("valid prelude");
         image.standard_end = image.slots.len();
         image.interrupt = interrupt;
         image

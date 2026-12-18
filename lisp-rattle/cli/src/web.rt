@@ -141,9 +141,13 @@ pub fn serve(seed: &str, dir: &str) -> Fallible<()> {
                         metrics.db_errors.inc();
                         error(503, "storage unavailable")
                     } else {
-                        session
-                            .request(request, Some(&site), Ok)
-                            .unwrap_or_else(|_| error(500, "handler failed"))
+                        match session.request(request, Some(&site), Ok) {
+                            Ok(response) => response,
+                            Err(_) if session.storage()?.uncertain() => {
+                                error(503, "commit unconfirmed, check state before retrying")
+                            }
+                            Err(_) => error(500, "handler failed"),
+                        }
                     }
                 };
                 let _ = reply.send(response);

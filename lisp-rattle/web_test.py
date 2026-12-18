@@ -4,7 +4,9 @@ from contextlib import contextmanager
 import hashlib
 import json
 from pathlib import Path
+import resource
 import select
+import signal
 import socket
 import struct
 import subprocess
@@ -18,9 +20,13 @@ feature = subprocess.check_output(pack + ["--feature"], text=True)
 
 
 @contextmanager
-def service(root, seed="-"):
+def service(root, seed="-", limit=None):
+    def small_files():
+        signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+        resource.setrlimit(resource.RLIMIT_FSIZE, (limit, limit))
     with subprocess.Popen([binary, "web", seed, root], stdout=subprocess.PIPE,
-                          stderr=subprocess.PIPE, text=True) as process:
+                          stderr=subprocess.PIPE, text=True,
+                          preexec_fn=small_files if limit else None) as process:
         try:
             assert select.select([process.stdout], [], [], 12)[0], "web startup timeout"
             assert process.stdout.readline() == "ready\n", process.stderr.read()
@@ -163,6 +169,20 @@ def exercise(tmp):
         snap = control(root, ["control", "LISP/1 SNAPSHOT ready"])
         blob = (root / snap[1]).read_bytes()
         assert key.encode() not in blob and hashlib.sha256(blob).hexdigest() == snap[2]
+        head = root / "state"
+        head.rename(root / "moved")
+        for cmd in (probe, "LISP/1 PROBE"):
+            control(root, cmd, False)
+        metrics = subprocess.check_output([binary, "metrics", root / "owner.sock"], text=True, timeout=12)
+        assert "lisp_probe_failures_total 4\n" in metrics
+        (root / "moved").rename(head)
+    # A five-byte test write would pass here. A same-size commit must fail.
+    with service(root, limit=32):
+        control(root, probe, False)
+        request(root, "POST", "/edit", edit(None, product), key, status=500)
+        assert json.loads(request(root, path="/products")) == {"m": product}
+    with service(root):
+        assert control(root, probe) == ["ready", 2]
         old = root / "old.sock"
         (root / "web.sock").rename(old)
         with socket.socket(socket.AF_UNIX) as other:

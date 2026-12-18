@@ -3,6 +3,7 @@ const byId = (id) => document.getElementById(id);
 let catalog = {};
 let selected = null;
 let busy = false;
+let unconfirmed = false;
 
 function notice(text) {
   byId("message").hidden = !text;
@@ -10,7 +11,7 @@ function notice(text) {
 }
 
 function edit(product) {
-  if (busy) return;
+  if (busy || unconfirmed) return;
   selected = product;
   byId("heading").textContent = product ? "Edit product" : "New product";
   byId("title").value = product?.title ?? "";
@@ -24,6 +25,7 @@ function edit(product) {
 }
 
 async function refresh() {
+  if (busy || byId("refresh").disabled) return;
   const loading = byId("loading");
   byId("refresh").disabled = true;
   try {
@@ -51,6 +53,12 @@ async function refresh() {
       row.append(text, price, button);
       return row;
     }));
+    if (unconfirmed) {
+      unconfirmed = false;
+      byId("save").disabled = byId("remove").disabled = false;
+      edit(null);
+      notice("Catalog refreshed. Check your change before trying again.");
+    }
   } catch {
     loading.hidden = false;
     loading.textContent = "Could not load the catalog. Refresh to retry.";
@@ -60,7 +68,7 @@ async function refresh() {
 }
 
 async function change(next) {
-  if (busy) return;
+  if (busy || unconfirmed || byId("refresh").disabled) return;
   const key = byId("key").value.trim();
   if (!key) {
     byId("key").reportValidity();
@@ -78,14 +86,19 @@ async function change(next) {
     });
     if (response.status === 401) notice("Check the store access key and try again.");
     else if (response.status === 409) notice("The catalog changed or the SKU is taken. Refresh and select the product again.");
+    else if (response.status >= 500) unconfirmed = true;
     else if (!response.ok) notice("Could not save. Check the fields and refresh the catalog.");
     else saved = true;
   } catch {
-    notice("Connection lost. Refresh to check whether your change was saved.");
+    unconfirmed = true;
   } finally {
     controls.forEach((node) => node.disabled = false);
     byId("cancel").disabled = false;
     busy = false;
+    if (unconfirmed) {
+      byId("save").disabled = byId("remove").disabled = true;
+      notice("Save unconfirmed. Refresh the catalog before trying again.");
+    }
   }
   if (saved) {
     edit(null);

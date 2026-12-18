@@ -218,6 +218,10 @@ impl Disk {
         Ok(sha256(&key))
     }
 
+    pub fn uncertain(&self) -> bool {
+        self.uncertain
+    }
+
     pub fn guard(&self) -> Fallible<()> {
         if self.uncertain {
             return Err("uncertain commit, reopen the image".into());
@@ -357,7 +361,8 @@ impl Disk {
         if head != record(v, &check, state) || sha256(&bank) != check {
             return Err("running image and storage disagree".into());
         }
-        self.stage("probe")?;
+        // A tiny probe can succeed even when the next same-size edit cannot.
+        self.stage(&head)?;
         fs::remove_file(STAGE)?;
         self.lock.sync_all()?;
         Ok(())

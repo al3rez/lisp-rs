@@ -72,6 +72,7 @@ impl Session {
         site: Option<&crate::web::Site>,
     ) -> Fallible<String> {
         use release::Command::*;
+        self.guard()?;
         match command {
             Status => Ok(format!("[\"ready\",{}]", self.version)),
             Probe => {
@@ -111,15 +112,19 @@ impl Session {
         }
     }
 
+    fn guard(&self) -> Fallible<()> {
+        if let Some(disk) = &self.disk {
+            disk.guard()?;
+        }
+        Ok(())
+    }
+
     pub fn run(
         &mut self,
         line: &str,
         shared: bool,
         site: Option<&crate::web::Site>,
     ) -> Fallible<String> {
-        if let Some(disk) = &self.disk {
-            disk.guard()?;
-        }
         // Mutations need a complete JSON array. EOF can truncate a raw release.
         if shared && matches!(line.trim_end(), "LISP/1 PROBE" | "LISP/1 STATUS") {
             return self.control(line, site);
@@ -129,7 +134,10 @@ impl Session {
         if let [op, payload] = args {
             let text = payload.as_str().ok_or("expected text")?;
             return match op.as_str() {
-                Some("reload") if !shared => self.publish(self.version, text),
+                Some("reload") if !shared => {
+                    self.guard()?;
+                    self.publish(self.version, text)
+                }
                 Some("reload") => Err("use a versioned LISP/1 PUBLISH".into()),
                 Some("control") => self.control(text, site),
                 _ => Err("expected reload or control".into()),
@@ -138,6 +146,7 @@ impl Session {
         let [method, path, body] = args else {
             return Err("expected [method, path, body] or [reload, source]".into());
         };
+        self.guard()?;
         let request = app::Http {
             method: method.as_str().ok_or("expected method")?.into(),
             path: path.as_str().ok_or("expected path")?.into(),

@@ -35,6 +35,7 @@ ready() {
         if [ "$i" -ge 40 ]; then cat service.log proxy.log tls.log result; exit 1; fi
         sleep .1
     done
+    echo 'LISP/1 PROBE' | /worker send image/owner.sock | grep -E '^\["ready",[0-9]+\]$'
 }
 expect() {
     code=$1

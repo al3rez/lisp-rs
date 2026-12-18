@@ -1,6 +1,8 @@
 #[cfg(unix)]
 mod app;
 #[cfg(unix)]
+mod commerce;
+#[cfg(unix)]
 mod metrics;
 #[cfg(unix)]
 mod server;
@@ -23,6 +25,7 @@ const USAGE: &str = "Usage: lisp-rs [FILE]
        lisp-rs send SOCKET          (read a batch from stdin)
        lisp-rs app FILE DIR [PORT]  (use - as FILE to reopen a database)
        lisp-rs tailnet FILE DIR PORT  (trusted Tailscale Serve proxy only)
+       lisp-rs bazaar THEME DIR PORT  (store builder; use - as THEME to reopen)
        lisp-rs publish DIR EXPECTED_VERSION FILE
        lisp-rs rollback DIR EXPECTED_VERSION TARGET_VERSION
        lisp-rs status DIR
@@ -96,6 +99,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 port,
                 policy.map_or(server::Access::Key(token), server::Access::Tailnet),
             )?;
+        }
+        #[cfg(unix)]
+        [cmd, theme, dir, port] if cmd == "bazaar" => {
+            commerce::serve(theme, Path::new(dir), port.parse()?)?
         }
         #[cfg(unix)]
         [cmd, dir, file] if cmd == "backup" => storage::backup(Path::new(dir), Path::new(file))?,

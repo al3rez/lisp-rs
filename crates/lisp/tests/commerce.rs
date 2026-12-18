@@ -1,0 +1,941 @@
+#![cfg(unix)]
+//! End-to-end store builder test against a local Stripe double. Exercises the
+//! merchant and shopper flows through real HTTP, the control socket and a
+//! restart. No network access or real Stripe account is used.
+use serde_json::{Value, json};
+use std::{
+    collections::HashMap,
+    fs,
+    io::{BufRead, BufReader, Read, Write},
+    net::{Shutdown, TcpListener, TcpStream},
+    os::unix::{fs::DirBuilderExt, fs::PermissionsExt, net::UnixStream},
+    path::{Path, PathBuf},
+    process::{Child, Command, Stdio},
+    sync::{Arc, Mutex},
+    thread,
+    time::{Duration, Instant},
+};
+
+const BIN: &str = env!("CARGO_BIN_EXE_lisp-rs");
+const THEME: &str = "../../examples/bazaar/theme.lisp";
+const WEBHOOK: &str = "whsec_test_secret";
+
+// ------------------------------------------------------------ Stripe double
+
+#[derive(Default)]
+struct Fake {
+    sessions: HashMap<String, Value>,
+    idempotent: HashMap<String, String>,
+    refunds: Vec<String>,
+    next: u32,
+    port: u16,
+}
+
+type Shared = Arc<Mutex<Fake>>;
+
+type Raw = (String, String, HashMap<String, String>, Vec<u8>);
+
+fn http_request(stream: &mut TcpStream) -> Option<Raw> {
+    let mut reader = BufReader::new(stream.try_clone().ok()?);
+    let mut line = String::new();
+    reader.read_line(&mut line).ok()?;
+    let mut parts = line.split_whitespace();
+    let (method, path) = (parts.next()?.to_owned(), parts.next()?.to_owned());
+    let mut headers = HashMap::new();
+    loop {
+        let mut h = String::new();
+        reader.read_line(&mut h).ok()?;
+        if h.trim().is_empty() {
+            break;
+        }
+        if let Some((k, v)) = h.split_once(':') {
+            headers.insert(k.trim().to_lowercase(), v.trim().to_owned());
+        }
+    }
+    let len: usize = headers
+        .get("content-length")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
+    let mut body = vec![0; len];
+    reader.read_exact(&mut body).ok()?;
+    Some((method, path, headers, body))
+}
+
+fn stripe_double() -> Shared {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let state: Shared = Arc::default();
+    state.lock().unwrap().port = listener.local_addr().unwrap().port();
+    let shared = state.clone();
+    thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            let shared = shared.clone();
+            thread::spawn(move || {
+                let Some((method, path, headers, body)) = http_request(&mut stream) else {
+                    return;
+                };
+                assert_eq!(
+                    headers.get("authorization").map(String::as_str),
+                    Some("Bearer sk_test_double")
+                );
+                let form: Vec<(String, String)> =
+                    form_urlencoded::parse(&body).into_owned().collect();
+                let (status, reply) = stripe_route(&shared, &method, &path, &headers, &form);
+                let text = reply.to_string();
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{text}",
+                    text.len()
+                );
+            });
+        }
+    });
+    state
+}
+
+fn stripe_route(
+    shared: &Shared,
+    method: &str,
+    path: &str,
+    headers: &HashMap<String, String>,
+    form: &[(String, String)],
+) -> (u16, Value) {
+    let mut s = shared.lock().unwrap();
+    let get = |k: &str| form.iter().find(|(a, _)| a == k).map(|(_, v)| v.clone());
+    match (method, path.split('/').collect::<Vec<_>>().as_slice()) {
+        ("POST", ["", "v1", "checkout", "sessions"]) => {
+            let key = headers
+                .get("idempotency-key")
+                .cloned()
+                .expect("idempotency key");
+            if let Some(id) = s.idempotent.get(&key) {
+                return (200, s.sessions[id].clone());
+            }
+            let mut total = get("shipping_options[0][shipping_rate_data][fixed_amount][amount]")
+                .unwrap()
+                .parse::<i64>()
+                .unwrap();
+            let mut i = 0;
+            while let Some(q) = get(&format!("line_items[{i}][quantity]")) {
+                let unit: i64 = get(&format!("line_items[{i}][price_data][unit_amount]"))
+                    .unwrap()
+                    .parse()
+                    .unwrap();
+                total += unit * q.parse::<i64>().unwrap();
+                i += 1;
+            }
+            s.next += 1;
+            let id = format!("cs_test_{}", s.next);
+            let session = json!({
+                "id": id, "status": "open", "payment_status": "unpaid",
+                "amount_total": total, "currency": "usd",
+                "url": format!("https://checkout.stripe.com/c/pay/{id}"),
+                "success_url": get("success_url"), "cancel_url": get("cancel_url"),
+            });
+            s.idempotent.insert(key, id.clone());
+            s.sessions.insert(id, session.clone());
+            (200, session)
+        }
+        ("GET", ["", "v1", "checkout", "sessions", id]) => match s.sessions.get(*id) {
+            Some(v) => (200, v.clone()),
+            None => (404, json!({"error": {"message": "No such session"}})),
+        },
+        ("POST", ["", "v1", "checkout", "sessions", id, "expire"]) => match s.sessions.get_mut(*id)
+        {
+            Some(v) if v["status"] == "open" => {
+                v["status"] = "expired".into();
+                (200, v.clone())
+            }
+            _ => (
+                400,
+                json!({"error": {"message": "Only open sessions can be expired"}}),
+            ),
+        },
+        ("POST", ["", "v1", "refunds"]) => {
+            let intent = get("payment_intent").unwrap();
+            s.refunds.push(intent.clone());
+            (
+                200,
+                json!({"id": "re_1", "status": "succeeded", "payment_intent": intent}),
+            )
+        }
+        _ => (404, json!({"error": {"message": "unknown route"}})),
+    }
+}
+
+fn pay(fake: &Shared, session: &str, amount: Option<i64>) {
+    let mut s = fake.lock().unwrap();
+    let v = s.sessions.get_mut(session).expect("session");
+    v["status"] = "complete".into();
+    v["payment_status"] = "paid".into();
+    v["payment_intent"] = format!("pi_test_{}", &session[8..]).into();
+    v["customer_details"] = json!({"email": "buyer@example.com"});
+    v["collected_information"] = json!({"shipping_details": {"name": "Ada Buyer",
+        "address": {"line1": "1 Main St", "city": "Springfield", "postal_code": "12345", "country": "US"}}});
+    if let Some(a) = amount {
+        v["amount_total"] = a.into();
+    }
+}
+
+// ------------------------------------------------------------ app process
+
+struct Instance {
+    child: Child,
+    base: String,
+}
+
+impl Drop for Instance {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn free_port() -> u16 {
+    TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+}
+
+fn start(dir: &Path, theme: &str, port: u16) -> Instance {
+    let mut child = Command::new(BIN)
+        .args(["bazaar", theme])
+        .arg(dir)
+        .arg(port.to_string())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut line = String::new();
+    BufReader::new(child.stdout.take().unwrap())
+        .read_line(&mut line)
+        .unwrap();
+    assert_eq!(line.trim(), format!("http://127.0.0.1:{port}"), "startup");
+    Instance {
+        child,
+        base: line.trim().into(),
+    }
+}
+
+fn setup(label: &str, fake: &Shared) -> (PathBuf, u16) {
+    let dir = PathBuf::from(format!("/tmp/bazaar-{}-{label}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+    let port = free_port();
+    let stripe = fake.lock().unwrap().port;
+    fs::write(
+        dir.join("bazaar.json"),
+        json!({"public_url": format!("http://127.0.0.1:{port}"),
+               "stripe_api": format!("http://127.0.0.1:{stripe}"),
+               "reconcile_seconds": 1, "pending_grace_seconds": 0})
+        .to_string(),
+    )
+    .unwrap();
+    for (name, value) in [
+        ("stripe.key", "sk_test_double"),
+        ("stripe-webhook.secret", WEBHOOK),
+    ] {
+        fs::write(dir.join(name), value).unwrap();
+        fs::set_permissions(dir.join(name), fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    (dir, port)
+}
+
+// ------------------------------------------------------------ browser-ish client
+
+#[derive(Debug)]
+struct Page {
+    status: u16,
+    headers: Vec<(String, String)>,
+    body: String,
+}
+
+impl Page {
+    fn location(&self) -> &str {
+        self.header("location").unwrap_or("")
+    }
+    fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(k, _)| k == name)
+            .map(|(_, v)| v.as_str())
+    }
+    fn csrf(&self) -> String {
+        let at = self.body.find("name=csrf value=").expect("csrf field") + 16;
+        self.body[at..at + 64].to_owned()
+    }
+}
+
+#[derive(Clone)]
+struct Browser {
+    base: String,
+    cookies: HashMap<String, String>,
+}
+
+impl Browser {
+    fn new(base: &str) -> Self {
+        Self {
+            base: base.into(),
+            cookies: HashMap::new(),
+        }
+    }
+    fn send(&mut self, method: &str, path: &str, body: &str, origin: Option<&str>) -> Page {
+        let addr = self.base.trim_start_matches("http://").to_owned();
+        let mut stream = TcpStream::connect(&addr).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        let cookie = self
+            .cookies
+            .iter()
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect::<Vec<_>>()
+            .join("; ");
+        let mut req = format!("{method} {path} HTTP/1.1\r\nhost: {addr}\r\nconnection: close\r\n");
+        if !cookie.is_empty() {
+            req += &format!("cookie: {cookie}\r\n");
+        }
+        if let Some(o) = origin {
+            req += &format!("origin: {o}\r\n");
+        }
+        if method == "POST" {
+            req += &format!(
+                "content-type: application/x-www-form-urlencoded\r\ncontent-length: {}\r\n",
+                body.len()
+            );
+        }
+        req += "\r\n";
+        req += body;
+        stream.write_all(req.as_bytes()).unwrap();
+        let mut raw = String::new();
+        stream.read_to_string(&mut raw).unwrap();
+        let (head, body) = raw.split_once("\r\n\r\n").unwrap();
+        let mut lines = head.lines();
+        let status = lines
+            .next()
+            .unwrap()
+            .split_whitespace()
+            .nth(1)
+            .unwrap()
+            .parse()
+            .unwrap();
+        let headers: Vec<(String, String)> = lines
+            .filter_map(|l| l.split_once(':'))
+            .map(|(k, v)| (k.trim().to_lowercase(), v.trim().to_owned()))
+            .collect();
+        for (k, v) in &headers {
+            if k == "set-cookie" {
+                let pair = v.split(';').next().unwrap();
+                let (name, value) = pair.split_once('=').unwrap();
+                if value.is_empty() {
+                    self.cookies.remove(name);
+                } else {
+                    self.cookies.insert(name.into(), value.into());
+                }
+            }
+        }
+        Page {
+            status,
+            headers,
+            body: body.into(),
+        }
+    }
+    fn get(&mut self, path: &str) -> Page {
+        self.send("GET", path, "", None)
+    }
+    fn post(&mut self, path: &str, form: &[(&str, &str)]) -> Page {
+        let body = form_urlencoded::Serializer::new(String::new())
+            .extend_pairs(form)
+            .finish();
+        let origin = self.base.clone();
+        self.send("POST", path, &body, Some(&origin))
+    }
+}
+
+fn control(dir: &Path, cmd: &str) -> String {
+    let mut socket = UnixStream::connect(dir.join("control.sock")).unwrap();
+    socket
+        .set_read_timeout(Some(Duration::from_secs(15)))
+        .unwrap();
+    socket.write_all(cmd.as_bytes()).unwrap();
+    socket.shutdown(Shutdown::Write).unwrap();
+    let mut out = String::new();
+    socket.read_to_string(&mut out).unwrap();
+    out
+}
+
+fn signed_webhook(base: &str, event: &Value, secret: &str) -> Page {
+    use hmac::{Hmac, KeyInit, Mac};
+    let body = event.to_string();
+    let t = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let mut mac = Hmac::<sha2::Sha256>::new_from_slice(secret.as_bytes()).unwrap();
+    mac.update(format!("{t}.{body}").as_bytes());
+    let sig: String = mac
+        .finalize()
+        .into_bytes()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let addr = base.trim_start_matches("http://");
+    let mut stream = TcpStream::connect(addr).unwrap();
+    write!(
+        stream,
+        "POST /webhooks/stripe HTTP/1.1\r\nhost: {addr}\r\nconnection: close\r\nstripe-signature: t={t},v1={sig}\r\n\
+         content-type: application/json\r\ncontent-length: {}\r\n\r\n{body}",
+        body.len()
+    )
+    .unwrap();
+    let mut raw = String::new();
+    stream.read_to_string(&mut raw).unwrap();
+    let status = raw.split_whitespace().nth(1).unwrap().parse().unwrap();
+    Page {
+        status,
+        headers: vec![],
+        body: raw,
+    }
+}
+
+fn wait_for(mut check: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !check() {
+        assert!(Instant::now() < deadline, "condition not reached");
+        thread::sleep(Duration::from_millis(100));
+    }
+}
+
+fn session_of(page: &Page) -> String {
+    let url = page.location();
+    assert!(url.starts_with("https://checkout.stripe.com/"), "{url}");
+    url.rsplit('/').next().unwrap().to_owned()
+}
+
+fn order_url(fake: &Shared, session: &str) -> String {
+    let s = fake.lock().unwrap();
+    let url = s.sessions[session]["success_url"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let path = url.split_once("127.0.0.1:").unwrap().1;
+    path[path.find('/').unwrap()..].replace("{CHECKOUT_SESSION_ID}", session)
+}
+
+// ------------------------------------------------------------ the test
+
+#[test]
+fn merchant_builds_a_store_and_customers_buy_from_it() {
+    let fake = stripe_double();
+    let (dir, port) = setup("main", &fake);
+    let app = start(&dir, THEME, port);
+    let base = app.base.clone();
+
+    // Sign-up, validation and origin checks.
+    let mut merchant = Browser::new(&base);
+    assert_eq!(merchant.get("/admin").location(), "/login");
+    let signup = [
+        ("name", "Kiln & Co"),
+        ("slug", "kiln"),
+        ("email", "Owner@Example.com"),
+        ("password", "correct horse battery"),
+    ];
+    let mut forged = merchant.clone();
+    assert_eq!(
+        forged
+            .send("POST", "/signup", "name=x", Some("https://evil.example"))
+            .status,
+        403
+    );
+    assert_eq!(forged.send("POST", "/signup", "name=x", None).status, 403);
+    let short = merchant.post(
+        "/signup",
+        &[
+            ("name", "A"),
+            ("slug", "abc"),
+            ("email", "a@b.co"),
+            ("password", "short"),
+        ],
+    );
+    assert_eq!(short.status, 422);
+    assert!(short.body.contains("at least 10 characters"));
+    let created = merchant.post("/signup", &signup);
+    assert_eq!((created.status, created.location()), (303, "/admin"));
+    let mut rival = Browser::new(&base);
+    let taken = rival.post(
+        "/signup",
+        &[
+            ("name", "Other"),
+            ("slug", "kiln"),
+            ("email", "other@example.com"),
+            ("password", "another long password"),
+        ],
+    );
+    assert_eq!(taken.status, 409);
+    assert!(taken.body.contains("address is taken"));
+
+    // CSRF: a valid session without the form token cannot change anything.
+    let home = merchant.get("/admin");
+    assert_eq!(home.status, 200);
+    let csrf = home.csrf();
+    assert_eq!(
+        merchant.post("/admin/settings", &[("csrf", "0")]).status,
+        403
+    );
+
+    // Products: validation, variants with stock, escaping.
+    let bad = merchant.post(
+        "/admin/products/new",
+        &[
+            ("csrf", &csrf),
+            ("title", "Mug"),
+            ("art", "wave"),
+            ("status", "active"),
+            ("vid", ""),
+            ("vname", ""),
+            ("vprice", "free"),
+            ("vstock", ""),
+        ],
+    );
+    assert_eq!(bad.status, 422);
+    assert!(bad.body.contains("Enter a price"));
+    let mug = merchant.post(
+        "/admin/products/new",
+        &[
+            ("csrf", &csrf),
+            ("title", "Speckled <Mug>"),
+            ("description", "Stoneware.\nDishwasher safe."),
+            ("art", "wave"),
+            ("status", "active"),
+            ("vid", ""),
+            ("vname", "Small"),
+            ("vprice", "18"),
+            ("vstock", "2"),
+            ("vid", ""),
+            ("vname", "Large"),
+            ("vprice", "24.50"),
+            ("vstock", ""),
+        ],
+    );
+    assert_eq!(
+        (mug.status, mug.location()),
+        (303, "/admin/products?m=created")
+    );
+    let draft = merchant.post(
+        "/admin/products/new",
+        &[
+            ("csrf", &csrf),
+            ("title", "Secret glaze"),
+            ("art", "sun"),
+            ("status", "draft"),
+            ("vid", ""),
+            ("vname", ""),
+            ("vprice", "5"),
+            ("vstock", ""),
+        ],
+    );
+    assert_eq!(draft.status, 303);
+    let list = merchant.get("/admin/products");
+    assert!(list.body.contains("Speckled &lt;Mug&gt;") && list.body.contains("2 in stock"));
+
+    // Shopper sees active products only, with escaped merchant text.
+    let mut shopper = Browser::new(&base);
+    let store = shopper.get("/s/kiln");
+    assert_eq!(store.status, 200);
+    assert!(store.body.contains("Kiln &amp; Co"));
+    assert!(store.body.contains("Speckled &lt;Mug&gt;") && !store.body.contains("<Mug>"));
+    assert!(!store.body.contains("Secret glaze"));
+    assert_eq!(shopper.get("/s/kiln/p/secret-glaze").status, 404);
+    assert_eq!(shopper.get("/s/nope").status, 404);
+    let css = shopper.get("/s/kiln/theme.css");
+    assert!(css.header("content-type").unwrap().starts_with("text/css"));
+    let product = shopper.get("/s/kiln/p/speckled-mug");
+    assert!(product.body.contains("From $18.00"));
+    let variant = |page: &Page, name: &str| -> String {
+        let at = page.body.find(&format!(">{name} — ")).unwrap();
+        let start = page.body[..at].rfind("value=").unwrap() + 6;
+        page.body[start..at]
+            .trim_end_matches(" disabled")
+            .to_owned()
+    };
+    let (small, large) = (variant(&product, "Small"), variant(&product, "Large"));
+
+    // Stock is enforced at checkout and reserved while a checkout is open.
+    shopper.post(
+        "/s/kiln/cart/add",
+        &[("variant", &small), ("quantity", "3")],
+    );
+    let added = shopper.post(
+        "/s/kiln/cart/add",
+        &[("variant", &large), ("quantity", "1")],
+    );
+    assert_eq!(added.location(), "/s/kiln/cart?m=added");
+    let cart = shopper.get("/s/kiln/cart");
+    assert!(cart.body.contains("$78.50") && cart.body.contains("Cart <span class=badge>4</span>"));
+    let short_stock = shopper.post("/s/kiln/checkout", &[]);
+    assert_eq!(short_stock.status, 409);
+    assert!(
+        short_stock
+            .body
+            .contains("Only 2 of Speckled &lt;Mug&gt; — Small left")
+    );
+    shopper.post(
+        "/s/kiln/cart",
+        &[
+            (&format!("q{small}"), "2"),
+            (&format!("q{large}"), "1"),
+            ("action", "update"),
+        ],
+    );
+    let cart = shopper.get("/s/kiln/cart");
+    // $36 + $24.50 = $60.50, over the default $50 free shipping threshold.
+    assert!(cart.body.contains("$60.50") && cart.body.contains("Free"));
+    let go = shopper.post("/s/kiln/checkout", &[]);
+    assert_eq!(go.status, 303);
+    let paid_session = session_of(&go);
+    assert_eq!(
+        fake.lock().unwrap().sessions[&paid_session]["amount_total"],
+        6050
+    );
+    let sold_out = Browser::new(&base).get("/s/kiln/p/speckled-mug");
+    assert!(sold_out.body.contains("Small — $18.00 (sold out)"));
+    let mut late = Browser::new(&base);
+    late.post(
+        "/s/kiln/cart/add",
+        &[("variant", &small), ("quantity", "1")],
+    );
+    assert!(
+        late.post("/s/kiln/checkout", &[])
+            .body
+            .contains("Only 0 of")
+    );
+
+    // Payment confirmed by reading the session back from Stripe.
+    let order_path = order_url(&fake, &paid_session);
+    let pending = shopper.get(&order_path);
+    assert!(pending.body.contains("Confirming your payment"));
+    pay(&fake, &paid_session, None);
+    let paid = shopper.get(&order_path);
+    assert!(paid.body.contains("Payment received"), "{}", paid.body);
+    assert!(paid.body.contains("Ada Buyer, 1 Main St"));
+    assert!(
+        shopper
+            .get("/s/kiln/cart")
+            .body
+            .contains("Your cart is empty")
+    );
+    assert_eq!(
+        Browser::new(&base)
+            .get(&order_path.replace("/s/kiln/", "/s/other/"))
+            .status,
+        404
+    );
+
+    // Cancelled checkout returns stock and keeps the cart.
+    let mut browser = Browser::new(&base);
+    browser.post(
+        "/s/kiln/cart/add",
+        &[("variant", &large), ("quantity", "2")],
+    );
+    let cancel_session = session_of(&browser.post("/s/kiln/checkout", &[]));
+    let cancel_url = fake.lock().unwrap().sessions[&cancel_session]["cancel_url"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let path = &cancel_url[cancel_url.find("/s/").unwrap()..];
+    assert_eq!(browser.get(path).location(), "/s/kiln/cart?m=cancelled");
+    assert_eq!(
+        fake.lock().unwrap().sessions[&cancel_session]["status"],
+        "expired"
+    );
+    let kept = browser.get("/s/kiln/cart?m=cancelled");
+    assert!(kept.body.contains("Checkout cancelled") && kept.body.contains("$49.00"));
+
+    // A payment whose redirect never arrives is found by the reconciler.
+    let mut quiet = Browser::new(&base);
+    quiet.post(
+        "/s/kiln/cart/add",
+        &[("variant", &large), ("quantity", "1")],
+    );
+    let quiet_session = session_of(&quiet.post("/s/kiln/checkout", &[]));
+    pay(&fake, &quiet_session, None);
+    wait_for(|| {
+        merchant
+            .get("/admin/orders")
+            .body
+            .matches("Paid · to ship")
+            .count()
+            == 2
+    });
+
+    // A session whose captured total disagrees is never marked paid.
+    let mut odd = Browser::new(&base);
+    odd.post(
+        "/s/kiln/cart/add",
+        &[("variant", &large), ("quantity", "1")],
+    );
+    let odd_session = session_of(&odd.post("/s/kiln/checkout", &[]));
+    pay(&fake, &odd_session, Some(1));
+    thread::sleep(Duration::from_millis(1500));
+    assert!(
+        odd.get(&order_url(&fake, &odd_session))
+            .body
+            .contains("Confirming your payment")
+    );
+
+    // Webhooks: signature required, events applied once.
+    let mut hook = Browser::new(&base);
+    hook.post(
+        "/s/kiln/cart/add",
+        &[("variant", &large), ("quantity", "1")],
+    );
+    let hook_session = session_of(&hook.post("/s/kiln/checkout", &[]));
+    pay(&fake, &hook_session, None);
+    let session = fake.lock().unwrap().sessions[&hook_session].clone();
+    let event =
+        json!({"id": "evt_1", "type": "checkout.session.completed", "data": {"object": session}});
+    assert_eq!(signed_webhook(&base, &event, "whsec_wrong").status, 400);
+    assert_eq!(signed_webhook(&base, &event, WEBHOOK).status, 200);
+    assert_eq!(signed_webhook(&base, &event, WEBHOOK).status, 200);
+    assert!(
+        hook.get(&order_url(&fake, &hook_session))
+            .body
+            .contains("Payment received")
+    );
+
+    // Fulfil and refund from the admin.
+    let orders = merchant.get("/admin/orders");
+    let first = {
+        let at = orders.body.find("href=/admin/orders/").unwrap() + 19;
+        orders.body[at..].split('>').next().unwrap().to_owned()
+    };
+    let detail = merchant.get(&format!("/admin/orders/{first}"));
+    assert!(detail.body.contains("buyer@example.com"));
+    let shipped = merchant.post(
+        &format!("/admin/orders/{first}/fulfil"),
+        &[("csrf", &csrf), ("tracking", "1Z999")],
+    );
+    assert_eq!(
+        shipped.location(),
+        format!("/admin/orders/{first}?m=shipped")
+    );
+    let refunded = merchant.post(&format!("/admin/orders/{first}/refund"), &[("csrf", &csrf)]);
+    assert_eq!(
+        refunded.location(),
+        format!("/admin/orders/{first}?m=refunded")
+    );
+    assert_eq!(fake.lock().unwrap().refunds.len(), 1);
+    let dashboard = merchant.get("/admin");
+    assert!(dashboard.body.contains("Stripe test mode"));
+
+    // Settings change the theme; another merchant cannot see this store's data.
+    let saved = merchant.post(
+        "/admin/settings",
+        &[
+            ("csrf", &csrf),
+            ("name", "Kiln & Co"),
+            ("headline", "Fired this week"),
+            ("theme", "atelier"),
+            ("accent", "clay"),
+            ("shipping", "6"),
+            ("free_over", "0"),
+            ("published", "1"),
+        ],
+    );
+    assert_eq!(saved.location(), "/admin/settings?m=saved");
+    let restyled = shopper.get("/s/kiln");
+    assert!(
+        restyled.body.contains("theme-atelier accent-clay")
+            && restyled.body.contains("Fired this week")
+    );
+    let mut other = Browser::new(&base);
+    other.post(
+        "/signup",
+        &[
+            ("name", "Loom"),
+            ("slug", "loom"),
+            ("email", "loom@example.com"),
+            ("password", "weaving all day long"),
+        ],
+    );
+    assert_eq!(other.get(&format!("/admin/orders/{first}")).status, 404);
+    assert!(!other.get("/admin/products").body.contains("Speckled"));
+
+    // Login throttling and logout.
+    let mut guesser = Browser::new(&base);
+    for _ in 0..8 {
+        assert_eq!(
+            guesser
+                .post(
+                    "/login",
+                    &[
+                        ("email", "owner@example.com"),
+                        ("password", "wrong password!")
+                    ]
+                )
+                .status,
+            401
+        );
+    }
+    assert_eq!(
+        guesser
+            .post(
+                "/login",
+                &[
+                    ("email", "owner@example.com"),
+                    ("password", "correct horse battery")
+                ]
+            )
+            .status,
+        429
+    );
+    let mut again = Browser::new(&base);
+    assert_eq!(
+        again
+            .post(
+                "/login",
+                &[
+                    ("email", "loom@example.com"),
+                    ("password", "weaving all day long")
+                ]
+            )
+            .location(),
+        "/admin"
+    );
+    let csrf2 = again.get("/admin").csrf();
+    again.post("/logout", &[("csrf", &csrf2)]);
+    assert_eq!(again.get("/admin").location(), "/login");
+
+    // Live release: a new theme goes live without a restart; bad releases are rejected.
+    let source = fs::read_to_string(THEME).unwrap();
+    let status: Value =
+        serde_json::from_str(control(&dir, "LISP/1 STATUS").strip_prefix("ok ").unwrap()).unwrap();
+    assert_eq!(status["version"], 1);
+    let night = source
+        .replace(
+            "(def themes '(\"market\" \"atelier\"))",
+            "(def themes '(\"market\" \"atelier\" \"night\"))",
+        )
+        .replace(
+            "(= view \"home\") (home store data)",
+            "(= view \"home\") (str (home store data) \"<!-- night -->\")",
+        );
+    assert!(control(&dir, &format!("LISP/1 PUBLISH 1\n{night}")).starts_with("ok 2"));
+    assert!(shopper.get("/s/kiln").body.ends_with("<!-- night -->"));
+    assert!(
+        merchant
+            .get("/admin/settings")
+            .body
+            .contains("value=\"night\"")
+    );
+    assert!(
+        control(
+            &dir,
+            "LISP/1 PUBLISH 2\n(defn render (v s d) (undefined-fn))"
+        )
+        .starts_with("error")
+    );
+    let drops = source.replace("\"market\" \"atelier\"", "\"market\"");
+    assert!(control(&dir, &format!("LISP/1 PUBLISH 2\n{drops}")).contains("in use"));
+    assert!(control(&dir, "LISP/1 PUBLISH 1\n(def x 1)").contains("stale"));
+    assert!(shopper.get("/s/kiln").body.ends_with("<!-- night -->"));
+    assert!(control(&dir, "LISP/1 ROLLBACK 2 1").starts_with("ok 3"));
+    assert!(!shopper.get("/s/kiln").body.contains("night"));
+    assert!(control(&dir, "LISP/1 PROBE").starts_with("ok {\"ready\":true"));
+    let snapshot = control(&dir, "LISP/1 SNAPSHOT test");
+    assert!(snapshot.contains("sha256"), "{snapshot}");
+
+    // Everything survives a hard restart.
+    drop(app);
+    let app = start(&dir, "-", port);
+    assert!(merchant.get("/admin/orders").body.contains("Refunded"));
+    assert!(merchant.get("/admin").body.contains("release r3"));
+    // The newest order (the webhook one) was the one refunded.
+    assert!(
+        hook.get(&order_url(&fake, &hook_session))
+            .body
+            .contains("This order was refunded")
+    );
+    assert!(shopper.get(&order_path).body.contains("Payment received"));
+    drop(app);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn checkout_is_off_without_a_key_and_bad_secrets_are_refused() {
+    let fake = stripe_double();
+    let (dir, port) = setup("nokey", &fake);
+    fs::remove_file(dir.join("stripe.key")).unwrap();
+    fs::remove_file(dir.join("stripe-webhook.secret")).unwrap();
+    let app = start(&dir, THEME, port);
+    let mut m = Browser::new(&app.base);
+    m.post(
+        "/signup",
+        &[
+            ("name", "Plain"),
+            ("slug", "plain"),
+            ("email", "p@example.com"),
+            ("password", "plain password 1"),
+        ],
+    );
+    let csrf = m.get("/admin").csrf();
+    assert!(m.get("/admin").body.contains("Not configured"));
+    m.post(
+        "/admin/products/new",
+        &[
+            ("csrf", &csrf),
+            ("title", "Card"),
+            ("art", "grid"),
+            ("status", "active"),
+            ("vid", ""),
+            ("vname", ""),
+            ("vprice", "3"),
+            ("vstock", ""),
+        ],
+    );
+    let page = m.get("/s/plain/p/card");
+    let at = page.body.find("name=variant value=").unwrap() + 19;
+    let variant: String = page.body[at..]
+        .chars()
+        .take_while(char::is_ascii_digit)
+        .collect();
+    m.post(
+        "/s/plain/cart/add",
+        &[("variant", &variant), ("quantity", "1")],
+    );
+    let refused = m.post("/s/plain/checkout", &[]);
+    assert_eq!(refused.status, 409);
+    assert!(refused.body.contains("Checkout isn&#39;t available"));
+    assert_eq!(
+        Browser::new(&app.base)
+            .send("POST", "/webhooks/stripe", "{}", None)
+            .status,
+        404
+    );
+    drop(app);
+
+    // A live-mode key is refused at startup.
+    fs::write(dir.join("stripe.key"), "sk_live_nope").unwrap();
+    fs::set_permissions(dir.join("stripe.key"), fs::Permissions::from_mode(0o600)).unwrap();
+    let out = Command::new(BIN)
+        .args(["bazaar", "-"])
+        .arg(&dir)
+        .arg(port.to_string())
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("test-mode"));
+    // So is a key file other users can read.
+    fs::write(dir.join("stripe.key"), "sk_test_double").unwrap();
+    fs::set_permissions(dir.join("stripe.key"), fs::Permissions::from_mode(0o644)).unwrap();
+    let out = Command::new(BIN)
+        .args(["bazaar", "-"])
+        .arg(&dir)
+        .arg(port.to_string())
+        .output()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&out.stderr).contains("chmod 600"));
+    let _ = fs::remove_dir_all(&dir);
+}

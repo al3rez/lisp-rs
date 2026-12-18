@@ -82,6 +82,21 @@ pricing and refund totals run independently of those adapters. The standalone
 CLI keeps its application state in memory. [Build and verification details](lisp-rattle/README.md)
 describe which checks require the native compiler.
 
+For durable Bazaar stores the host can select a native worker for one
+immutable release. A sequence number binds each response to its request.
+A worker restart reloads the release and retries a pure computation once.
+Only the host writes to SQLite. It checks the complete Classic transition
+and requires an exact match on merchant draft calculations and unit prices
+before publication or stock reservation. This costs a second execution of
+the shared rules on those paths. Regular merchant views use the worker's
+result directly. A worker never receives the SQLite file or a payment key.
+
+The worker holds up to 16 compiled merchant designs. A hit requires both
+the store ID and the exact source. Preview code has a separate image.
+A restored design replaces the cache entry on next use. Catalog data,
+visitor state and cart lines come from the current request, so a replacement
+worker can serve the same release without migrating process memory.
+
 ## Application release boundary
 
 Milestone 2 uses Hyper for HTTP/1, Tokio for bounded concurrent I/O, serde_json

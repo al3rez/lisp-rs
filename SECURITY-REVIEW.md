@@ -50,6 +50,22 @@ The live verification separately checked the executable inside the running
 container. The truncated-reply test exercises a worker disconnect before
 persistence. It does not interrupt SQLite itself during commit.
 
+## Native merchant review
+
+A separate local AI reviewer inspected `7163c4d` and rechecked both fixes
+at `cb2d9a2`. This was a scoped source review. The author ran the fault,
+browser and deployment checks recorded in [verification](VERIFICATION.md#native-merchant-execution).
+
+| Finding | Resolution |
+| --- | --- |
+| Worker disagreement reported as a merchant input error | A standalone 503 form retains the escaped draft. Publication requires a successful preview check and customer render. Invalid merchant code still returns 422. |
+| A browser's saved IDs for unrelated stores were sent to the worker | Only IDs in the requested store's active catalog cross the socket. The original cookie remains intact. |
+
+The host checks discounted unit prices as well as the totals. An injected
+one-cent difference with unchanged totals left inventory and orders intact.
+The worker and host share pricing source. This comparison cannot detect an
+incorrect rule implemented identically in both executions.
+
 ## What the reviewer receives
 
 Use a clean checkout of the candidate commit or a local `git archive` of

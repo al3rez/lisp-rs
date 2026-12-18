@@ -389,3 +389,59 @@ Uncached search remains the largest performance gap. The private deployment
 continues to depend on Docker, the Rust host and local SQLite. The proof
 covers the specified resource accounting contract. Checkout correctness,
 host security and availability still require separate evidence.
+
+## Native merchant execution
+
+On 2026-12-19 the private mock store switched to `cb2d9a2` with
+`classic/2` and `merchant/1`. Storefront release 6 and SQLite schema 3
+stayed in place. These hashes identify the final artifacts.
+
+| Artifact | SHA-256 |
+| --- | --- |
+| Native Rattle CLI and verdict executable | `d625078d08fa97e2acd491017e2a07b55604abb2e9fc44b0d6b16e5774e0cc84` |
+| macOS arm64 host | `2aebc8175856fd87695cd56422cf4ba7122f9fb00f77988479ed5d668504b109` |
+| Linux x86-64 host | `463597fdaa423af2fcc29b300c4fefb554e116bc28552a6dbe722b4fa87c2b84` |
+
+The native gate passed the proof checks, 14 engine tests, five external CLI
+tests and the [session suite](lisp-rattle/session_test.py). The latter
+exercises two stores, separate draft and published programs, design restore,
+per-unit discount rounding and 200 products with 12 variants each. The
+host passed 97 release tests per OS, 42 minimal tests and all eight commerce
+tests with the native worker. Dependency audit, TLS, disk-full recovery and
+an isolated Linux allocation failure passed.
+
+On Linux and macOS the [fault suite](lisp-rattle/renderer_test.py) checked
+the stale and interrupted Classic cases above. It also injected a one-cent
+price mismatch and an incorrect draft offer. A separate local Chrome check
+submitted the 503 retry form. Name, headline, source, subtotal and quantity
+survived. The shopper saw the prior design until the second submission
+succeeded. Chrome also covered both storefronts, eight widths, 34 photos,
+11 department tabs and two mock payments.
+
+Both short runs completed 11 synthetic merchant orders, 11 worker kills and
+five host restarts. A 48-hour disposable run with the final pair started at
+05:28 Bangkok time on December 19. Its first checkpoint passed. The
+long-duration result is pending. Separate local tests checked systemd units,
+Prometheus rules, backup recovery and the generic application's three-member
+replica failover. The private Bazaar store remains a single SQLite host.
+
+After activation the executable inside the network-disabled worker matched
+the verifier output. Two live Fieldwork requests advanced merchant renders
+from 17 to 19 and checks from 2 to 3. A Classic search advanced Classic
+renders from 48 to 49. All 17 sampled Fieldwork pages matched pre-switch
+response hashes, including the cart, filters, sorting and all six products.
+All 17 application tables matched the pre-switch snapshot in both directions.
+No shopper writes were needed to verify the live service.
+
+Median loopback requests per second with the eight-client benchmark above
+and matching response hashes follow.
+
+| Workload | Embedded | Native Linux worker on Mac |
+| --- | ---: | ---: |
+| Classic | 50,663 | 32,354 |
+| Classic with cart | 47,129 | 29,793 |
+| Merchant | 45,438 | 45,260 |
+| Uncached Classic search | 30,535 | 4,398 |
+
+These are warm synthetic workloads except for the search case. They do not
+measure production traffic or establish a checkout throughput guarantee.

@@ -169,7 +169,7 @@ pub fn signup(error: Option<&str>, form: &[(String, String)]) -> String {
              <label>Store name<input name=name required maxlength=60 value=\"{}\"></label>\
              <label>Store address<span class=hint>Lowercase letters, numbers and dashes</span>\
              <span class=prefix><span>/s/</span><input name=slug required minlength=3 maxlength=30 \
-             pattern=\"[a-z0-9-]+\" value=\"{}\"></span></label>\
+             pattern=\"[a-z0-9\\-]+\" value=\"{}\"></span></label>\
              <label>Email<input name=email type=email required autocomplete=username value=\"{}\"></label>\
              <label>Password<span class=hint>At least 10 characters</span>\
              <input name=password type=password required minlength=10 autocomplete=new-password></label>\
@@ -438,7 +438,7 @@ pub fn product_form(nav: &Nav, f: &ProductForm) -> String {
              <input type=hidden name=csrf value={}>\
              <label>Title<input name=title required maxlength=80 value=\"{}\"></label>\
              <label>URL handle<span class=hint>Leave blank to make one from the title</span>\
-             <input name=handle maxlength=60 pattern=\"[a-z0-9-]*\" value=\"{}\"></label>\
+             <input name=handle maxlength=60 pattern=\"[a-z0-9\\-]*\" value=\"{}\"></label>\
              <label>Description<textarea name=description rows=4 maxlength=1000>{}</textarea></label>\
              <fieldset><legend>Artwork</legend><div class=swatches>{arts}</div></fieldset>\
              <label>Status<select name=status>{statuses}</select></label>\
@@ -482,12 +482,16 @@ pub fn order_detail(nav: &Nav, flash: Option<&str>, o: &Json) -> String {
              <button class=primary>Mark as shipped</button></form>\
              <form method=post action=/admin/orders/{id}/refund class=inline>\
              <input type=hidden name=csrf value={csrf}>\
+             <label class=check><input type=checkbox name=confirm value=1 required> \
+             Return the full amount to the customer's card</label>\
              <button class=danger>Refund {} in full</button></form>",
             money(n(o, "total"))
         ),
         ("paid", _) => format!(
             "<form method=post action=/admin/orders/{id}/refund class=inline>\
              <input type=hidden name=csrf value={csrf}>\
+             <label class=check><input type=checkbox name=confirm value=1 required> \
+             Return the full amount to the customer's card</label>\
              <button class=danger>Refund {} in full</button></form>",
             money(n(o, "total"))
         ),

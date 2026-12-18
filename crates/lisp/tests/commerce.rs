@@ -721,7 +721,13 @@ fn merchant_builds_a_store_and_customers_buy_from_it() {
         shipped.location(),
         format!("/admin/orders/{first}?m=shipped")
     );
-    let refunded = merchant.post(&format!("/admin/orders/{first}/refund"), &[("csrf", &csrf)]);
+    let unconfirmed = merchant.post(&format!("/admin/orders/{first}/refund"), &[("csrf", &csrf)]);
+    assert!(unconfirmed.location().ends_with("m=refund-confirm"));
+    assert!(fake.lock().unwrap().refunds.is_empty());
+    let refunded = merchant.post(
+        &format!("/admin/orders/{first}/refund"),
+        &[("csrf", &csrf), ("confirm", "1")],
+    );
     assert_eq!(
         refunded.location(),
         format!("/admin/orders/{first}?m=refunded")
@@ -1057,7 +1063,10 @@ fn mock_payments_run_the_whole_flow_without_stripe() {
             .body
             .contains("ada@example.com")
     );
-    let refunded = m.post(&format!("/admin/orders/{id}/refund"), &[("csrf", &csrf)]);
+    let refunded = m.post(
+        &format!("/admin/orders/{id}/refund"),
+        &[("csrf", &csrf), ("confirm", "1")],
+    );
     assert!(refunded.location().ends_with("m=refunded"));
     wait_for(|| {
         db.query_row("SELECT COUNT(*) FROM events", [], |r| r.get::<_, i64>(0))

@@ -745,6 +745,7 @@ async fn route(r: Req, ctx: &Arc<Ctx>) -> Resp {
             .await
         }
         (false, ["healthz"]) => Resp::text(200, "ok"),
+        (false, ["favicon.ico"]) => Resp::text(204, ""),
         (false, ["assets", "admin.css"]) => Resp::css(ADMIN_CSS.into()),
         (false, ["signup"]) => Resp::html(200, pages::signup(None, &[])),
         (true, ["signup"]) => signup(r, ctx).await,
@@ -945,6 +946,7 @@ fn flash(code: &str) -> Option<&'static str> {
         "refund-failed" => {
             "Stripe couldn't issue that refund. Check the Stripe dashboard and try again."
         }
+        "refund-confirm" => "Tick the confirmation box to issue a refund.",
         "welcome" => "Your store is open. Add a product to start selling.",
         _ => return None,
     })
@@ -1227,6 +1229,9 @@ async fn admin(r: Req, rest: Vec<String>, ctx: &Arc<Ctx>) -> Resp {
 
 async fn refund(r: Req, token: Option<String>, order: i64, ctx: &Arc<Ctx>) -> Resp {
     let csrf = field(&r.form, "csrf").to_owned();
+    if field(&r.form, "confirm") != "1" {
+        return Resp::redirect(format!("/admin/orders/{order}?m=refund-confirm"));
+    }
     let found = ctx
         .owner
         .run(move |c| -> Result<Option<Json>> {

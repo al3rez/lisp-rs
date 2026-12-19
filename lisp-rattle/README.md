@@ -188,7 +188,7 @@ python3 -B lisp-rattle/web_load.py "$bin"
 
 `render THEME VIEW` takes an object with `store` and `data` on stdin. It runs the release check and prints rendered HTML. `orders FILE` takes an object with `store` and `orders`. `offer FILE CENTS UNITS` evaluates a restricted merchant promotion. [The executable examples](session_test.py) cover all of these commands and reload a running shop.
 
-The [Cargo adapter](../crates/lisp/src/lib.rs) compiles the shared modules with rustc and uses `checked_sub` for the contracted debit. Cargo also builds the existing operational host. It still owns SQLite, Bazaar backup and restore, etcd, HTTP admission, TLS clients, authentication, asset packaging, database queries, payment transport and the mock processor. The Rattle CLI does not replace those services. It rejects `LISP_MAX_AS_MIB` because the host memory limiter is unavailable there. Rattle panics abort the process. Keep untrusted workloads isolated and keep using the existing service for Bazaar data.
+The [Cargo adapter](../crates/lisp/src/lib.rs) compiles the shared modules with rustc and uses `checked_sub` for the contracted debit. Cargo also builds the existing operational host. The paired deployment uses that host for storage, authentication, recovery, networking and payment transport. [Native mock Bazaar](#native-mock-bazaar) has a separate single-writer implementation with SQLite and local payment simulation. The Rattle CLI does not replace those services. It rejects `LISP_MAX_AS_MIB` because the host memory limiter is unavailable there. Rattle panics abort the process. Keep untrusted workloads isolated and keep using the existing service for Bazaar data.
 
 ### Test checkout
 
@@ -371,6 +371,72 @@ a consistent offline backup first. Startup can release expired inventory.
 To switch back, stop the native owner completely and run
 `"$LISP_RATTLE_HOST" bazaar - "$copy" "$port"` with the same configuration.
 Use the reconciler in that host if native startup refuses pending work.
+
+### Operate a native mock store
+
+Use the same account as the service. Keep the 0700 instance directory
+and its parents under trusted control. The 0600 `control.sock` accepts
+LISP/1 commands. Only expose the separate FastCGI socket to Caddy.
+The examples below assume the new instance above is on release 1.
+
+```sh
+"$store" probe "$dir"
+"$store" status "$dir"
+"$store" metrics "$dir"
+"$store" publish "$dir" 1 examples/bazaar/theme.lisp
+"$store" rollback "$dir" 2 1
+"$store" snapshot "$dir" before-change
+```
+
+Use the actual version returned by `status` as the first version argument.
+Publication checks the stylesheet, release check, catalog options and
+design API. A rollback rechecks the chosen source against current data.
+Keep the last 32 versions in mind when choosing a target. A disconnected
+client can miss a successful commit. Check status before retrying.
+Snapshots never replace existing files. If a digest is lost, create a
+new snapshot with a fresh label. Protect the snapshot like customer data.
+
+For scheduled exports use a separate private backup volume and a
+node-exporter textfile directory. Use absolute paths. The backup job
+restores a temporary copy inside the private instance before publishing
+its receipt. Allow space for the live store, WAL growth and an extra database copy
+on the instance volume. The export removes its local snapshot before
+creating the verification copy. A crash or lost reply can leave a
+`snapshot-export-*.sqlite3` file. Inspect it after the job has stopped,
+keep it private and confirm a newer verified backup before cleanup.
+Never rely on an archive without a complete receipt and separately
+trusted digest. Monitor errors replace the readiness gauge with zero.
+
+```sh
+export LISP_BIN="$store"
+python3 ops/maintain.py monitor "$dir" "$collector"
+python3 ops/maintain.py bazaar-backup "$dir" "$collector" "$archives" \
+  --assets "$PWD/examples/bazaar" --origin "$origin"
+```
+
+Keep the returned SHA-256 in a separate trusted log. Preserve the
+approved asset bundle and copies of `bazaar.json`, `mock-stripe.key`
+and `mock-webhook.secret` in a separate private recovery directory.
+Both secrets require mode 0600. The nonsecret config can also use
+0640 or 0644. The archive alone cannot recover the mock origin binding.
+Test restore with an unused destination under a trusted parent.
+
+```sh
+"$store" restore-bazaar examples/bazaar "$archive" "$trusted_sha256" \
+  "$credentials_dir" "$new_dir" "$origin"
+```
+
+Compare the printed release with the receipt. Preserve incomplete
+directories after errors and retry with a new path. Stop the old writer
+before routing any traffic to the restored instance. A rehearsal copy
+must stay isolated. Recovery restores point-in-time data and can lose
+writes accepted after the snapshot. Verify receipts and inventory before
+reopening. To exercise these commands on disposable data, run
+
+```sh
+python3 -B lisp-rattle/ops_test.py "$store"
+python3 -B lisp-rattle/merchant_endurance.py "$store" --operations --seconds 60
+```
 
 ## Parser checks on other architectures
 

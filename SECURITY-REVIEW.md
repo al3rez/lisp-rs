@@ -351,3 +351,32 @@ refund synchronization on the paired host before rehearsing a switch.
 
 This was local source inspection. It provides no external certification.
 Standalone mock mode omits external provider APIs and webhooks.
+
+## Native Bazaar operations review, 2026-12-19
+
+A separate local AI reviewer inspected the private operator socket,
+publication transaction and recovery path at `f6c1711`. Two compatibility
+findings were resolved and rechecked at `eb4345a`.
+
+- A legacy nonsecret config could pass startup yet fail restoration
+  because it had mode 0644. Both now use one owner and permission check.
+  The credential files and database still require 0600.
+- A manually installed backup could retain DELETE journal mode. An online
+  reader could then block order commits. Bazaar now activates WAL before
+  serving and checks the mode during the readiness probe. The regression
+  fixture starts in DELETE mode and submits cart writes during backup.
+
+The reviewer also caught a missing module in the Cargo entry point.
+Commit `4c8654a` fixed the import and the full Cargo gate passed. Subsequent
+maintenance and Darwin timeout changes were tested separately. This was
+local source review, with no third-party certification. The native store
+continues to require an authentic store, trusted operator, original mock
+credentials, protected assets and independent storage of backup digests.
+
+The reviewer confirmed the Cargo import fix and found no new blocker in
+the socket handling at `ded0beb`. Two operational follow-ups were addressed
+in `92fe832`. The original merchant endurance mode is usable without the
+new flag, and the export removes its private snapshot after the archive
+sync, before restoring the verification copy. Check for private orphan
+files after interruptions as described in the
+[operator guide](lisp-rattle/README.md#operate-a-native-mock-store).

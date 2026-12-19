@@ -978,3 +978,76 @@ tabs, six Fieldwork products and the 18 original tables. Native renders
 advanced from 214 to 249 without a worker restart. A merchant cutover
 still requires the operational controls, backup and recovery rehearsal,
 base release management and long-run results for the exact candidate.
+
+## Native mock store operations, 2026-12-19
+
+**Private rehearsal passed. Standalone cutover remains pending.** Linux
+x86-64 Rattle built `classic_store` from `ded0beb` with SHA-256
+`eb526f8c6432da7a4dfcef650a7a54586aa56dbef36184244211c46d2a273c18`.
+This executable embeds the shared Lisp engine, SQLite and mock payment
+processor. The store target has proofs disabled. The general CLI gate
+and its proof settings are separate.
+
+- [Operations tests](lisp-rattle/ops_test.py) ran on the Linux builder,
+  on the portable preview and in an isolated local Linux container with
+  a compatible Cargo executable. One of four publishers won. Older
+  writers, incompatible catalogs and a forced database abort left the
+  previous release intact. The test checked 32 retained releases,
+  status, metrics, probe, a snapshot during cart writes, bad digests,
+  wrong secrets, symlinks, history damage and destination reuse. The
+  restored pending order settled exactly once. The receipt survived a
+  forced restart and the database reopened under the Cargo host.
+- The native merchant Chrome run over loopback HTTPS captured 19
+  screenshots. Cross-host merchant, inventory, payment, refund,
+  Classic TLS and disk exhaustion checks passed again. The portable
+  preview passed 60 tests plus the external suites. The native CLI gate
+  passed. The Cargo gate at `4c8654a` ran 249 successful test executions
+  across configurations including the catalog soak, formatting, Clippy
+  and dependency audit. The soak recorded 16,000 HTTP requests in 3.37 s
+  on the Mac. This measures the Cargo editor workload.
+- An intermittent Darwin Unix socket timeout affected the portable
+  editor and durable tests. The socket had delivered every byte. After
+  a timed-out read, a second read returned EOF. With the short recheck
+  and absolute deadline in `ded0beb`, a local transport harness completed
+  360,000 half-closed commands from 4 to 128,000 bytes without error.
+  The editor and durable suites each passed three consecutive reruns.
+- The live Tailscale service stayed on paired release 7 at port 9445.
+  Read-only checks verified 34 product photos and pages, all 11 active
+  tabs, six Fieldwork product pages, and unchanged contents of the 18
+  tables from before the handoff migration. The native renderer counter
+  advanced from 249 to 284 with the same worker and zero restarts.
+- A local SQLite online copy went through an in-memory pipe into a
+  network-disabled Linux container on the Mac. The original instance
+  directory was never mounted. The native owner served the copied shop.
+  All 19 current tables, including row IDs, matched both after initial
+  restore and after a monitored export and second restore. The previous
+  host reopened that recovered copy. The fixture used a read-only root,
+  temporary storage and a 1 GiB memory limit. At 512 MiB a concurrent
+  metrics client had exited on signal 9 during the earlier rehearsal.
+  This test does not establish the cause of the signal or a production
+  memory budget.
+- The [extended workload](lisp-rattle/merchant_endurance.py) in
+  `--operations` mode completed 280 requests, 15 purchases with both base
+  and merchant release changes, seven refunds, three intermediate
+  restarts and five verified exports over 30 seconds. The optional flag
+  and export cleanup were corrected in `92fe832`. Both workload modes
+  passed short reruns and the copied-store rehearsal passed again.
+
+The 48-hour run for the digest above started at **08:26:00 Bangkok time
+on December 19** in `lisp-native-ops-ded0beb`. It uses a pinned copy of
+the binary and scripts at `ded0beb`, synthetic data, one CPU, 1 GiB,
+no network and a read-only root. Its first checkpoint included one
+purchase and one verified export. It uses the earlier two-copy scratch
+layout. A short preliminary run on `d781397` was superseded after the
+socket change. The other three long runs cover different executables.
+
+```sh
+docker inspect lisp-native-ops-ded0beb --format '{{json .State}}'
+docker logs --tail 2 lisp-native-ops-ded0beb
+```
+
+Require a completed process with exit code zero, no OOM kill, a final
+`pass` event after at least 172800 seconds and the exact SHA-256 above.
+Keep the paired service running until the native deployment has also
+passed supervision, final data synchronization and rollback checks.
+A completed mock run cannot qualify a store for real payments.

@@ -104,7 +104,7 @@ The [standalone Classic server](lisp-rattle/README.md#standalone-classic)
 is a separate Rattle executable with a narrow SQLite C binding. It shares
 the editor's FastCGI framing. Four responders pass admitted requests to one
 image owner. That owner reads and updates visitor sessions in a transaction
-and emits redirects only after commit. All database filenames are fixed.
+and emits redirects only after commit. The active database name is fixed.
 Classic stores the hash of the visitor token. The catalog digest is
 pinned because a session revision does not capture independent price changes.
 
@@ -130,6 +130,22 @@ It keeps Bazaar's existing cart and receipt tokens so a buyer can cross a
 host change. It loads the published Lisp release at startup. Shop queries
 select the tenant before applying catalog and price rules. JSON aggregates
 are explicitly decoded as arrays across SQLite subqueries.
+
+The Bazaar owner accepts LISP/1 commands on a private control socket.
+It compiles base themes against a clean asset image, checks the catalog
+and design API against all stores, then commits the new release, head
+and 32-version retention window together. A rollback appends historical
+source at the next version. Only a confirmed commit swaps the image and
+stylesheets. Account throttles and shopper state survive the swap.
+Merchant designs have a separate publication history.
+
+A control thread opens a read-only WAL connection for online SQLite
+backups. A copy must pass integrity, mock, catalog, asset and live theme
+checks before installation under a new label. The digest covers the
+standalone file. Restore verifies the staged bytes against a separately
+trusted digest before opening the database. It requires the original
+mock credentials and origin. Only a new private directory can receive
+the recovered instance. No backup is an automatic failover mechanism.
 
 One owner serializes POSTs and expiration batches with BEGIN IMMEDIATE.
 Opening checkout writes stock, order, items and the local mock session

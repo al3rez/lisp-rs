@@ -1227,3 +1227,46 @@ All 18 earlier tables matched. The supervised workload passed its
 refunds and one backup. The 48-hour check still returned 2 for running.
 Its pinned harness predates the host scheduler. The scheduler was
 exercised separately against the same native executable.
+
+## Native endurance evidence, 2026-12-19
+
+The former checker accepted a synthetic final line reporting two orders,
+zero requests and no preceding checkpoints. That experiment only tested
+the validator. The original workload is still running. The replacement
+[checker](ops/native-bazaar/soak_check.py) at `c5f9d99` validates the
+mounted files against the launch commit, the native executable against
+the trusted digest, the Docker configuration and the full timestamped
+history. It requires the scheduled workload, a verified final reopen
+and backup, and a successful container exit. See the
+[acceptance thresholds](ops/native-bazaar/README.md#rehearse-before-switching).
+
+Twelve [synthetic regression cases](ops/native-bazaar/test_soak_check.py)
+passed on Python 3.9.6 and 3.14.7. Changes to disposable copies of the
+binary, supervisor, workload and assets failed verification. An extra
+importable module, altered isolation settings and a wrong digest also
+failed. The separate local reviewer found issues with timestamp precision,
+read counts and deadline handling. Source review of the fixes cleared
+those issues. This is a workload consistency check on a trusted host.
+
+Two shortened native trials exercised the timing checks against real
+Docker logs at their own schedules. The 84-second trial passed 41
+orders and three restarts. A 30-second trial using the updated driver
+passed 15 orders and one restart. The production command rejected the
+accelerated schedule as intended.
+
+Two runs also exercised the full order count without idle periods, using
+a separate networkless container for each. Both completed all 576
+checkpoints, 288 refunds, 47 planned restarts, 50 verified backups and
+7,011 requests, ending on release 577. The first completed in 76.37 s
+and the committed `soak.sh burst` command in 76.61 s. The highest
+observed cgroup memory peak during the first run was 691.4 MiB under
+a 1 GiB limit. Peak sampled tmpfs use was 13.85 MiB of 96 MiB. These
+figures describe a serial synthetic workload with frequent restarts.
+They do not establish 48-hour reliability or concurrent throughput.
+
+The live TLS check still found paired release 7. All 34 Classic product
+pages and images, 11 tabs and six Fieldwork products passed. Native
+render count advanced from 389 to 424 without a restart. The original
+18 tables matched. The pinned `cbdf849` supervised run passed the
+2,100-second checkpoint with 6,357 requests and eight orders. Its
+result remains pending. Evidence is in ignored `target/rt-lab/gate`.

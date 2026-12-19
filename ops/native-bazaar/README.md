@@ -33,10 +33,42 @@ only connects to 127.0.0.1 with a synthetic Host header. The soak command
 pins tracked files from HEAD and a private binary copy outside the build
 tree. It prints a container name and checkout path. The isolated test
 uses tmpfs and exercises the supervisor, FastCGI, merchant updates and
-backups. Run `ops/native-bazaar/soak.sh check "$name" "$STORE_DIGEST"`.
-Exit 2 means running. Exit 0 requires the expected digest and a successful
-48-hour report. Preserve the logs before removing the container or
-checkout. This workload does not exercise the external Tailscale service.
+backups. Check the exact name printed by the launch command from the
+same repository. Keep its original Git commit and checkout available.
+
+```sh
+ops/native-bazaar/soak.sh check "$name" "$STORE_DIGEST"
+```
+
+Exit 2 means Docker still reports an active workload. Check the age of
+its latest checkpoint. A warning after ten minutes warrants inspecting
+the same container. Exit 1 means the evidence could not be verified.
+Recheck Docker state and logs before deciding whether a run failed.
+Only exit 0 permits using this run as endurance evidence.
+
+The checker compares the mounted binary with the trusted SHA-256 and
+the mounted files with the recorded Git commit. It checks the image,
+command, resource limits, isolation and full timestamped log. The
+five-minute schedule targets 576 purchases over 48 hours. Startup and
+planned restarts can displace one purchase. The minimum background
+traffic is 95% of the scheduled once-per-second three-page checks,
+leaving time for checkouts, backups, restarts and scheduling delays.
+A duplicate, missing or out-of-order checkpoint, a gap over ten minutes
+or inconsistent release, refund, request, backup or restart totals
+invalidate the result. A final reopen, verified backup and clean exit
+are required. Save the complete timestamps and container metadata
+before cleanup. This check assumes a trusted host and Docker engine.
+It does not exercise the external Tailscale service.
+
+For faster feedback on writes and recovery, the following foreground
+command runs all 576 purchases without the background read intervals.
+It uses a separate temporary container and removes it on exit. Keep the
+output and final `pass` record. This run is ineligible for the time gate.
+
+```sh
+ops/native-bazaar/soak.sh burst "$STORE_BINARY" "$STORE_DIGEST"
+python3 -B ops/native-bazaar/test_soak_check.py
+```
 
 ## Start a disposable instance
 

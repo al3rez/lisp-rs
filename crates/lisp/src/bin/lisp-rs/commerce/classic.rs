@@ -38,11 +38,7 @@ pub(super) fn install(image: &mut Image) -> Result<()> {
 }
 
 pub(super) fn init(db: &Connection) -> Result<()> {
-    db.execute_batch(
-        "CREATE TABLE IF NOT EXISTS classic_sessions(
-        token TEXT PRIMARY KEY, data TEXT NOT NULL, expires INTEGER NOT NULL);
-        CREATE INDEX IF NOT EXISTS classic_expiry ON classic_sessions(expires);",
-    )?;
+    db.execute_batch(super::schema::CLASSIC)?;
     Ok(())
 }
 

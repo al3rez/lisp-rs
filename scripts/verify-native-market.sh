@@ -20,7 +20,8 @@ port=$(python3 -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0));print
 origin="https://localhost:$port"
 mode=${3:-buyer}
 [[ $mode == buyer || $mode == --merchant ]]
-PYTHONPATH=lisp-rattle python3 -B - "$dir" "$origin" "${LISP_RATTLE_HOST:-target/release/lisp-rs}" "$mode" <<'PY'
+if [[ $mode == buyer ]]; then
+    PYTHONPATH=lisp-rattle python3 -B - "$dir" "$origin" "${LISP_RATTLE_HOST:-target/release/lisp-rs}" <<'PY'
 import json, socket, sys
 from pathlib import Path
 from market_test import assets, running, seed
@@ -34,9 +35,9 @@ with socket.socket() as sock:
 with running([sys.argv[3], "bazaar", assets / "theme.lisp", root, str(port)], f"http://127.0.0.1:{port}"):
     pass
 (root / "control.sock").unlink(missing_ok=True)
-if sys.argv[4] == "buyer":
-    seed(root / "bazaar.sqlite3")
+seed(root / "bazaar.sqlite3")
 PY
+fi
 docker run --rm --network none --platform linux/amd64 --entrypoint cat \
     caddy:2-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0 /usr/bin/caddy >"$dir/caddy"
 chmod 555 "$dir/caddy"
@@ -50,7 +51,11 @@ id=$(docker run --rm -d --platform linux/amd64 --read-only --cap-drop ALL \
     --entrypoint /bin/sh rust:1.94.1-slim-bookworm@sha256:cf9dd0ec73e75f827fe59123fff9dc65af1a1c8363c3c31ee8d7f8ad0b6a5fb2 -ec '
     umask 077
     cd /tmp
-    cp -R /fixture/shop shop
+    if test -d /fixture/shop; then
+        cp -R /fixture/shop shop
+    else
+        /native init-bazaar /assets /tmp/shop "$ORIGIN"
+    fi
     export STORE_HOST=localhost STORE_CERT=/tmp/test.crt STORE_KEY=/tmp/test.key STORE_SOCKET=/tmp/shop/classic.sock
     openssl req -x509 -newkey rsa:2048 -nodes -days 1 -keyout "$STORE_KEY" -out "$STORE_CERT" \
         -subj "/CN=$STORE_HOST" -addext "subjectAltName=DNS:$STORE_HOST" 2>/dev/null

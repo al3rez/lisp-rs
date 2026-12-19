@@ -210,7 +210,11 @@ fn product(
             return Ok(Response::html(409, pages::product_form(nav, &form)));
         }
     }
-    let result = match forms::product_input(&r.fields, arts, item.as_ref()) {
+    if let Err(message) = forms::validate_rows(&r.fields, item.as_ref()) {
+        form.error = Some(message);
+        return Ok(Response::html(422, pages::product_form(nav, &form)));
+    }
+    let result = match forms::product_input(&r.fields, arts) {
         Ok(input) => save(db, store, item.as_ref(), &input)?,
         Err(msg) => Err(msg),
     };

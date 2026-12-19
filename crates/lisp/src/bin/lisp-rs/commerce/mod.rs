@@ -40,6 +40,8 @@ mod pages;
 #[path = "../../../../../../lisp-rattle/src/payments.rt"]
 mod payments;
 mod renderer;
+#[path = "../../../../../../lisp-rattle/cli/src/schema.rt"]
+mod schema;
 #[path = "../../../../../../lisp-rattle/src/classic.rt"]
 mod shopping;
 mod storefront;

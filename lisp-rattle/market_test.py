@@ -110,6 +110,26 @@ def test(root, binary, host, endurance=0):
 
     with rust(assets / "theme.lisp"):
         pass
+    # A native-created store can go straight to the deployed host. Compare
+    # the full schema, including checks, indexes and migration defaults.
+    def schema(path):
+        with closing(sqlite3.connect(path)) as db:
+            return [(name, " ".join(sql.split())) for name, sql in db.execute(
+                "SELECT name,sql FROM sqlite_schema WHERE sql IS NOT NULL ORDER BY name")]
+
+    copy = root / "fresh"
+    init = [binary, "init-bazaar", assets, copy, url]
+    subprocess.run(init, check=True)
+    assert subprocess.run(init, capture_output=True).returncode
+    for name in ("bazaar.json","mock-stripe.key","mock-webhook.secret","bazaar.sqlite3","bazaar.initialized"):
+        assert (copy / name).stat().st_mode & 0o777 == 0o600
+    assert schema(copy / "bazaar.sqlite3") == schema(file)
+    with running([binary, "bazaar", assets, copy, url], "ready"):
+        _, html = exchange(copy, "classic.sock", [("REQUEST_METHOD","GET"),("REQUEST_URI","/signup")], b"")
+        assert b"name=password" in html
+    with running([host, "bazaar", "-", copy, str(port)], url):
+        assert b"name=password" in fetch("/signup")[0]
+    print("Native initialization, permissions, schema parity, existing-directory refusal and Rust reopen passed")
     seed(file)
     paths = [shop, shop + "?q=Mug", shop + "/p/speckled-mug", shop + "/p/glass", cart,
              shop + "/theme.css", "/assets/fieldwork.webp", "/assets/wares.webp", "/assets/admin.css"]

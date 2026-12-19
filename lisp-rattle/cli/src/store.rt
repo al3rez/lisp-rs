@@ -10,6 +10,7 @@ mod digest;
 mod market;
 mod owner;
 mod sale;
+mod schema;
 mod sqlite;
 mod storefront;
 mod wire;
@@ -52,8 +53,76 @@ struct Store {
     lock: File,
 }
 
+enum Open<'a> {
+    Classic,
+    Bazaar,
+    NewClassic,
+    NewBazaar { source: &'a str, origin: &'a str },
+}
+
+fn install(name: &str, value: &str) -> Fallible<()> {
+    let mut file = OpenOptions::new()
+        .mode(0o600)
+        .create_new(true)
+        .write(true)
+        .open(name)?;
+    file.write_all(value.as_bytes())?;
+    file.sync_all()?;
+    Ok(())
+}
+
+fn batch(db: &Database, sql: &'static str) -> Fallible<()> {
+    for statement in sql.split(';').map(str::trim).filter(|s| !s.is_empty()) {
+        db.run(statement, &[])?;
+    }
+    Ok(())
+}
+
+fn initialize(store: &Store, source: &str, origin: &str) -> Fallible<()> {
+    let db = &store.db;
+    let key = format!("sk_test_mock_{}", token()?);
+    let hook = format!("whsec_mock_{}", token()?);
+    let binding = digest::sha256(&format!("{key}\n{hook}\n{origin}"));
+    let config = lisp_rattle::page_data::object([
+        ("public_url", Value::string(origin)),
+        ("payments", Value::string("mock")),
+    ]);
+    // Only a newly created directory reaches here. Publish the config last.
+    install("mock-stripe.key", &key)?;
+    install("mock-webhook.secret", &hook)?;
+    if db.one("PRAGMA journal_mode=WAL", &[])? != "wal" {
+        return Err("WAL unavailable".into());
+    }
+    store.write(|| {
+        batch(db, schema::INITIAL)?;
+        db.change("INSERT INTO releases VALUES(1,?,unixepoch())", &[source])?;
+        db.change("INSERT INTO live VALUES(1,1)", &[])?;
+        for sql in [
+            schema::DESIGNS,
+            schema::REFUNDS,
+            schema::CARTS,
+            schema::CLASSIC,
+        ] {
+            batch(db, sql)?;
+        }
+        db.change("INSERT INTO mock_config VALUES(1,?)", &[&binding])?;
+        sale::validate(db, origin)?;
+        Ok(())
+    })?;
+    install("bazaar.initialized", "")?;
+    File::open(".")?.sync_all()?;
+    install("bazaar.json", &config.to_json()?)?;
+    File::open(".")?.sync_all()?;
+    if let Some(parent) = store.root.parent() {
+        File::open(parent)?.sync_all()?
+    }
+    Ok(())
+}
+
 impl Store {
-    fn open(dir: &str, init: bool, bazaar: bool) -> Fallible<Self> {
+    fn open(dir: &str, mode: Open<'_>) -> Fallible<Self> {
+        let init = matches!(mode, Open::NewClassic | Open::NewBazaar { .. });
+        let bazaar = matches!(mode, Open::Bazaar | Open::NewBazaar { .. });
         if init {
             fs::DirBuilder::new().mode(0o700).create(dir)?;
         }
@@ -85,7 +154,11 @@ impl Store {
                 .write(true)
                 .create_new(true)
                 .mode(0o600)
-                .open("classic.sqlite3")?;
+                .open(if bazaar {
+                    "bazaar.sqlite3"
+                } else {
+                    "classic.sqlite3"
+                })?;
         }
         let name = match (
             fs::symlink_metadata("classic.sqlite3"),
@@ -124,13 +197,11 @@ impl Store {
             return Err("expected a mock Bazaar database".into());
         }
         db.run("PRAGMA synchronous=FULL", &[])?;
-        if init {
+        if let Open::NewBazaar { source, origin } = mode {
+            initialize(&store, source, origin)?;
+        } else if init {
             db.run("BEGIN IMMEDIATE", &[])?;
-            db.run("CREATE TABLE classic_sessions(token TEXT PRIMARY KEY,data TEXT NOT NULL,expires INTEGER NOT NULL)",&[])?;
-            db.run(
-                "CREATE INDEX classic_expiry ON classic_sessions(expires)",
-                &[],
-            )?;
+            batch(db, schema::CLASSIC)?;
             db.run("PRAGMA user_version=1", &[])?;
             db.run("COMMIT", &[])?;
             File::open(".")?.sync_all()?;
@@ -469,14 +540,20 @@ fn run() -> Fallible<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     match args.as_slice() {
         [op, dir] if op == "init" => {
-            Store::open(dir, true,false)?;
+            Store::open(dir, Open::NewClassic)?;
+            Ok(())
+        }
+        [op, assets, dir, origin] if op=="init-bazaar" && storefront::valid_origin(origin)=>{
+            Shop::load(&format!("{assets}/classic"),None)?;
+            let source=market::Market::seed(assets,origin)?;
+            Store::open(dir,Open::NewBazaar{source:&source,origin})?;
             Ok(())
         }
         [op, assets, dir, origin] if (op=="serve" || op=="bazaar") && storefront::valid_origin(origin) => {
             let assets = fs::canonicalize(assets)?;
             let assets = assets.to_str().ok_or("expected UTF-8 asset path")?;
             let bazaar=op=="bazaar";
-            let store = Store::open(dir, false,bazaar)?;
+            let store = Store::open(dir, if bazaar{Open::Bazaar}else{Open::Classic})?;
             let market=if bazaar {Some(market::Market::open(&store,assets,origin)?)}else{None};
             let classic=if bazaar {format!("{assets}/classic")}else{assets.to_owned()};
             let active = if store.name == "classic.sqlite3" {
@@ -508,7 +585,7 @@ fn run() -> Fallible<()> {
             serve(shop, store, origin,market)
         }
         _ => {
-            Err("usage: classic_store init NEW_DIR | serve CLASSIC_ASSETS STORE_DIR ORIGIN | bazaar BAZAAR_ASSETS STORE_DIR ORIGIN".into())
+            Err("usage: classic_store init NEW_DIR | init-bazaar BAZAAR_ASSETS NEW_DIR ORIGIN | serve CLASSIC_ASSETS STORE_DIR ORIGIN | bazaar BAZAAR_ASSETS STORE_DIR ORIGIN".into())
         }
     }
 }

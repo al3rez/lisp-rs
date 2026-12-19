@@ -70,7 +70,11 @@ pub(super) async fn admin(r: Req, ctx: &Arc<Ctx>) -> Resp {
                         form.error = Some("Product or stock changed. Review the latest values before saving.");
                         return Ok(Resp::html(409, pages::product_form(&nav, &form)));
                     }
-                    let outcome = match product_input(&r.form, &c.release.program.arts, product.as_ref()) {
+                    if let Err(message) = super::forms::validate_rows(&r.form, product.as_ref()) {
+                        form.error = Some(message);
+                        return Ok(Resp::html(422, pages::product_form(&nav, &form)));
+                    }
+                    let outcome = match product_input(&r.form, &c.release.program.arts) {
                         Ok(input) => db::save_product(&tx, id, existing, &input)?,
                         Err(message) => Err(message),
                     };

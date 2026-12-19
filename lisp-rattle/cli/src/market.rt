@@ -102,6 +102,20 @@ impl Market {
             "SELECT source FROM releases WHERE version=?",
             &[&version.to_string()],
         )?;
+        let site = Self::load(assets, origin, &source, version)?;
+        sale::validate(db, origin)?;
+        site.expire(store)?;
+        Ok(site)
+    }
+
+    pub fn seed(assets: &str, origin: &str) -> Fallible<String> {
+        let source =
+            String::from_utf8(read(&format!("{assets}/theme.lisp"), crate::SOURCE_LIMIT)?)?;
+        Self::load(assets, origin, &source, 1)?;
+        Ok(source)
+    }
+
+    fn load(assets: &str, origin: &str, source: &str, version: i64) -> Fallible<Self> {
         let mut image = Image::new();
         let mut files = BTreeMap::new();
         for (key, name) in [("assets/hero", "fieldwork"), ("assets/wares", "wares")] {
@@ -129,7 +143,7 @@ impl Market {
                 .ok_or("missing hero")?
                 .to_owned(),
         )?;
-        let draft = Draft::compile(image, &source, version)?;
+        let draft = Draft::compile(image, source, version)?;
         let css = Asset::install(&mut files, "theme.css", mime, draft.css.as_bytes().to_vec());
         let mut stylesheet = draft.css.as_bytes().to_vec();
         stylesheet.push(b'\n');
@@ -146,8 +160,6 @@ impl Market {
             designs: BTreeMap::new(),
             origin: origin.to_owned(),
         };
-        sale::validate(db, origin)?;
-        site.expire(store)?;
         Ok(site)
     }
 

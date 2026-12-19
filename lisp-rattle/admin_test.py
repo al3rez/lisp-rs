@@ -106,6 +106,12 @@ def exercise(native, rust, request, fetch, sql, equal, customer, review):
         current = dict(edit, revision=hidden(admin(product)[0], "revision"))
         for field in ("vid", "vstock", "vprice", "vname"):
             admin(product, {k: v for k, v in current.items() if k != field}, 422)
+        rejected = admin(product, {k: v for k, v in current.items() if k != "vstock"}, 422)[0]
+        rows = [(k.decode(), v.decode()) for k, v in re.findall(
+            rb'<input[^>]*name=(vid|vname|vprice|vstock) [^>]*?value="([^"]*)"', rejected)]
+        assert rows[:4] == [("vid", "5"), ("vname", ""), ("vprice", "14.00"), ("vstock", "5")], rows
+        retry = [(k, v) for k, v in current.items() if not k.startswith("v")] + rows
+        assert admin(product, retry)[1].endswith("?m=saved")
         for bad in ("", "005", "5x", "-1"):
             admin(product, dict(current, vid=bad), 422)
         assert review(request("/s/ceramics/cart", visitor=buyer)[0]) == confirm

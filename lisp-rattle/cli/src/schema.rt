@@ -1,0 +1,142 @@
+//! Fixed, ordered SQL shared by Cargo upgrades and fresh native stores.
+//! Each block contains simple statements separated by semicolons.
+
+pub const INITIAL: &str = "
+    PRAGMA user_version=1;
+    CREATE TABLE merchants(
+        id INTEGER PRIMARY KEY,
+        email TEXT NOT NULL UNIQUE COLLATE NOCASE,
+        password TEXT NOT NULL,
+        created INTEGER NOT NULL);
+    CREATE TABLE sessions(
+        token TEXT PRIMARY KEY,
+        merchant INTEGER NOT NULL REFERENCES merchants(id) ON DELETE CASCADE,
+        csrf TEXT NOT NULL,
+        expires INTEGER NOT NULL);
+    CREATE TABLE stores(
+        id INTEGER PRIMARY KEY,
+        merchant INTEGER NOT NULL UNIQUE REFERENCES merchants(id),
+        slug TEXT NOT NULL UNIQUE,
+        name TEXT NOT NULL,
+        headline TEXT NOT NULL DEFAULT '',
+        theme TEXT NOT NULL,
+        accent TEXT NOT NULL,
+        shipping INTEGER NOT NULL DEFAULT 0 CHECK(shipping BETWEEN 0 AND 100000),
+        free_over INTEGER NOT NULL DEFAULT 0 CHECK(free_over BETWEEN 0 AND 10000000),
+        published INTEGER NOT NULL DEFAULT 1,
+        next_order INTEGER NOT NULL DEFAULT 1001);
+    CREATE TABLE products(
+        id INTEGER PRIMARY KEY,
+        store INTEGER NOT NULL REFERENCES stores(id),
+        handle TEXT NOT NULL,
+        title TEXT NOT NULL,
+        description TEXT NOT NULL,
+        art TEXT NOT NULL,
+        status TEXT NOT NULL CHECK(status IN ('active','draft','archived')),
+        created INTEGER NOT NULL,
+        UNIQUE(store, handle));
+    CREATE TABLE variants(
+        id INTEGER PRIMARY KEY,
+        product INTEGER NOT NULL REFERENCES products(id) ON DELETE CASCADE,
+        position INTEGER NOT NULL,
+        name TEXT NOT NULL,
+        price INTEGER NOT NULL CHECK(price BETWEEN 1 AND 10000000),
+        stock INTEGER CHECK(stock IS NULL OR stock >= 0));
+    CREATE TABLE carts(
+        token TEXT PRIMARY KEY,
+        store INTEGER NOT NULL REFERENCES stores(id),
+        updated INTEGER NOT NULL);
+    CREATE TABLE cart_items(
+        cart TEXT NOT NULL REFERENCES carts(token) ON DELETE CASCADE,
+        variant INTEGER NOT NULL REFERENCES variants(id) ON DELETE CASCADE,
+        quantity INTEGER NOT NULL CHECK(quantity BETWEEN 1 AND 99),
+        PRIMARY KEY(cart, variant));
+    CREATE TABLE orders(
+        id INTEGER PRIMARY KEY,
+        store INTEGER NOT NULL REFERENCES stores(id),
+        number INTEGER NOT NULL,
+        token TEXT NOT NULL UNIQUE,
+        status TEXT NOT NULL CHECK(status IN ('pending','paid','expired','refunded')),
+        fulfillment TEXT NOT NULL DEFAULT 'unfulfilled'
+            CHECK(fulfillment IN ('unfulfilled','fulfilled')),
+        tracking TEXT NOT NULL DEFAULT '',
+        subtotal INTEGER NOT NULL,
+        shipping INTEGER NOT NULL,
+        total INTEGER NOT NULL CHECK(total = subtotal + shipping),
+        email TEXT NOT NULL DEFAULT '',
+        ship_to TEXT NOT NULL DEFAULT '',
+        cart TEXT NOT NULL DEFAULT '',
+        session TEXT UNIQUE,
+        payment_intent TEXT,
+        created INTEGER NOT NULL,
+        expires INTEGER NOT NULL,
+        paid_at INTEGER,
+        UNIQUE(store, number));
+    CREATE TABLE order_items(
+        order_id INTEGER NOT NULL REFERENCES orders(id) ON DELETE CASCADE,
+        variant INTEGER REFERENCES variants(id) ON DELETE SET NULL,
+        title TEXT NOT NULL,
+        price INTEGER NOT NULL,
+        quantity INTEGER NOT NULL,
+        reserved INTEGER NOT NULL);
+    CREATE INDEX orders_pending ON orders(status, created);
+    CREATE INDEX order_items_order ON order_items(order_id);
+    CREATE TABLE events(id TEXT PRIMARY KEY, received INTEGER NOT NULL);
+    CREATE TABLE releases(
+        version INTEGER PRIMARY KEY,
+        source TEXT NOT NULL,
+        created INTEGER NOT NULL);
+    CREATE TABLE live(
+        id INTEGER PRIMARY KEY CHECK(id=1),
+        version INTEGER NOT NULL REFERENCES releases(version));
+";
+
+pub const DESIGNS: &str = "
+    CREATE TABLE designs(
+        store INTEGER NOT NULL REFERENCES stores(id),
+        version INTEGER NOT NULL,
+        name TEXT NOT NULL, headline TEXT NOT NULL,
+        theme TEXT NOT NULL, accent TEXT NOT NULL,
+        source TEXT NOT NULL, created INTEGER NOT NULL,
+        PRIMARY KEY(store,version));
+    ALTER TABLE orders ADD COLUMN savings INTEGER NOT NULL DEFAULT 0 CHECK(savings>=0);
+    PRAGMA user_version=2;
+";
+
+pub const REFUNDS: &str = "
+    CREATE UNIQUE INDEX payment_intents ON orders(payment_intent) WHERE payment_intent IS NOT NULL AND payment_intent!='';
+    CREATE TABLE mock_config(id INTEGER PRIMARY KEY CHECK(id=1), binding TEXT NOT NULL);
+    CREATE TABLE mock_sessions(id TEXT PRIMARY KEY, idem TEXT UNIQUE, intent TEXT UNIQUE, body TEXT NOT NULL);
+    CREATE TABLE mock_refunds(id TEXT PRIMARY KEY, idem TEXT UNIQUE, intent TEXT NOT NULL UNIQUE);
+    ALTER TABLE orders ADD COLUMN refund_state TEXT NOT NULL DEFAULT '';
+    ALTER TABLE orders ADD COLUMN refunded_amount INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE orders ADD COLUMN refund_revision INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE orders ADD COLUMN refund_sync INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE orders ADD COLUMN retry_after INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE orders ADD COLUMN retry_count INTEGER NOT NULL DEFAULT 0;
+    CREATE INDEX orders_reconcile ON orders(id) WHERE status='pending' OR refund_sync=1;
+    -- Legacy test-provider refunds may have been partial or pending.
+    -- Mock refunds were always full and are checked against the imported ledger.
+    UPDATE orders SET refunded_amount=total, refund_state='refunded'
+        WHERE status='refunded' AND session GLOB 'cs_test_mock_*';
+    UPDATE orders SET status='paid', refund_state='pending', refund_sync=1
+        WHERE status='refunded' AND refund_state='';
+    PRAGMA user_version=3;
+";
+
+pub const CARTS: &str = "
+    CREATE TABLE IF NOT EXISTS mock_handoffs(
+    order_id INTEGER PRIMARY KEY REFERENCES orders(id) ON DELETE CASCADE,
+    request_hash TEXT NOT NULL CHECK(length(request_hash)=64));
+    CREATE TABLE IF NOT EXISTS cart_deductions(
+    order_id INTEGER NOT NULL REFERENCES orders(id) ON DELETE CASCADE,
+    variant INTEGER NOT NULL REFERENCES variants(id) ON DELETE CASCADE,
+    units INTEGER NOT NULL CHECK(units BETWEEN 0 AND 99),
+    PRIMARY KEY(order_id,variant))
+";
+
+pub const CLASSIC: &str = "
+    CREATE TABLE IF NOT EXISTS classic_sessions(
+    token TEXT PRIMARY KEY, data TEXT NOT NULL, expires INTEGER NOT NULL);
+    CREATE INDEX IF NOT EXISTS classic_expiry ON classic_sessions(expires);
+";

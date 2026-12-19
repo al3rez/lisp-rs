@@ -1,11 +1,13 @@
 """Run a disposable merchant and buyer on a pinned native executable, without Cargo."""
 import argparse
-from contextlib import closing
+from contextlib import closing, contextmanager
 from hashlib import sha256
 import json
 import os
 import sys
 from pathlib import Path
+import select
+import signal
 import sqlite3
 import subprocess
 import tempfile
@@ -43,7 +45,25 @@ def maintenance(root, binary, origin, version, cycles):
             assert db.execute("SELECT version FROM live").fetchone() == (version,)
 
 
-def exercise(root, binary, duration, interval, restart, operations=False):
+@contextmanager
+def supervised(origin, fingerprint, version):
+    # The container init reaps both processes after a simulated crash.
+    env = dict(os.environ, STORE_HOST="merchant.test", STORE_ORIGIN=origin, STORE_DIGEST=fingerprint,
+               PYTHONPATH=str(Path("lisp-rattle").resolve()))
+    service = [sys.executable, "-Bu", "ops/native-bazaar/service.py"]
+    with subprocess.Popen([*service, "serve"], env=env, stdout=subprocess.PIPE, start_new_session=True) as app:
+        try:
+            assert select.select([app.stdout], [], [], 40)[0]
+            assert app.stdout.readline().decode().strip() == f"native store ready {version}"
+            subprocess.run([*service, "check"], check=True, env=env, timeout=20)
+            yield app
+        finally:
+            if app.poll() is None:
+                os.killpg(app.pid, signal.SIGKILL)
+            app.wait(timeout=10)
+
+
+def exercise(root, binary, duration, interval, restart, operations=False, supervisor=False):
     origin = "https://merchant.test"
     fingerprint = sha256(binary.read_bytes()).hexdigest()
     subprocess.run([binary, "init-bazaar", assets, root, origin], check=True, timeout=25)
@@ -57,6 +77,11 @@ def exercise(root, binary, duration, interval, restart, operations=False):
     if operations:
         from ops_test import command
         theme = (assets / "theme.lisp").read_text()
+    socket = (Path("/state/edge"), "store.sock") if supervisor else (root, "classic.sock")
+
+    def launch():
+        return supervised(origin, fingerprint, version) if supervisor else running(control, "ready")
+
     session = buyer = last_receipt = ""
     start = time.monotonic()
     until = start + duration
@@ -67,7 +92,7 @@ def exercise(root, binary, duration, interval, restart, operations=False):
         fields = [("REQUEST_METHOD", "GET" if form is None else "POST"), ("REQUEST_URI", path),
                   ("HTTP_ORIGIN", origin), ("HTTP_COOKIE", cookie),
                   ("CONTENT_TYPE", "application/x-www-form-urlencoded"), ("CONTENT_LENGTH", str(len(body)))]
-        head, data = exchange(root, "classic.sock", fields, body)
+        head, data = exchange(*socket, fields, body)
         assert int(head["Status"].split()[0]) == (status or (200 if form is None else 303)), (path, head["Status"])
         assert int(head["Content-Length"]) == len(data)
         requests += 1
@@ -86,11 +111,11 @@ def exercise(root, binary, duration, interval, restart, operations=False):
             assert db.execute("SELECT count(*) FROM cart_items").fetchone() == (0,)
         print(json.dumps(dict(event=event, sha256=fingerprint, elapsed_s=round(time.monotonic() - start, 2),
                               requests=requests, cycles=cycles, restarts=restarts, refunds=refunded,
-                              base_version=version, backups=backups)), flush=True)
+                              base_version=version, backups=backups, supervised=supervisor)), flush=True)
 
     while time.monotonic() < until or cycles == 0:
         assert sha256(binary.read_bytes()).hexdigest() == fingerprint
-        with running(control, "ready") as app:
+        with launch() as app:
             if not session:
                 _, dest, session = request("/signup", form=dict(email="maker@example.test", slug="kiln",
                                            name="Kiln", password="Disposable test shop"))
@@ -150,7 +175,7 @@ def exercise(root, binary, duration, interval, restart, operations=False):
                     assert b"Dinner plate" in request(last_receipt, buyer)[0]
                     assert b"Shopping Cart" in request("/classic")[0]
                     time.sleep(max(0, min(1, next_cycle - time.monotonic())))
-    with running(control, "ready"):
+    with launch():
         assert b"Dinner plate" in request(last_receipt, buyer)[0]
         request("/admin/orders", session)
         if operations:
@@ -166,8 +191,19 @@ if __name__ == "__main__":
     parser.add_argument("--interval", type=int, default=5)
     parser.add_argument("--restart-every", type=int, default=4)
     parser.add_argument("--operations", action="store_true", help="publish base themes, collect metrics and restore backups")
+    parser.add_argument("--supervised", action="store_true", help="use the service watchdog in a disposable container")
     args = parser.parse_args()
     if not __debug__ or min(args.seconds, args.interval, args.restart_every) < 1:
         parser.error("positive parameters and assertions required")
-    with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
-        exercise(Path(tmp) / "shop", args.binary.resolve(strict=True), args.seconds, args.interval, args.restart_every, args.operations)
+    binary = args.binary.resolve(strict=True)
+    if args.supervised:
+        state = Path("/state")
+        if (binary != Path("/native") or not state.is_mount() or any(state.iterdir())
+                or not Path("/assets").samefile(assets)):
+            parser.error("requires /native, the fixture assets and a new empty /state mount")
+        for name in ("private", "edge"):
+            (state / name).mkdir(mode=0o700)
+        exercise(state / "private/shop", binary, args.seconds, args.interval, args.restart_every, True, True)
+    else:
+        with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
+            exercise(Path(tmp) / "shop", binary, args.seconds, args.interval, args.restart_every, args.operations)

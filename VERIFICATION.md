@@ -924,3 +924,57 @@ pages, 11 active department tabs and six Fieldwork products. Uncached
 queries advanced the native worker's render count from 179 to 214 with
 the same PID and zero restarts. The 18 pre-existing database tables
 matched the pre-activation snapshot. No standalone cutover occurred.
+
+## Native merchant store, 2026-12-19
+
+Release candidate `38ebbcc` compiled with Rattle on Linux x86-64. The
+SQLite and Argon2 linked store SHA-256 was
+`e9d29c1e310925edeabbf0ecb0098c23596785a987d39a9f7142c8501bbb2c22`.
+The separate CLI and verdict matched at
+`fcbe6565318617823ef79f953eccc6a70f6e2646f114bb33e40a0b61a4630b17`.
+The CLI verification does not cover the server or its foreign code.
+
+- [Initialization and handoff](lisp-rattle/market_test.py) compared the
+  complete database schema across both hosts, checked private files,
+  rejected repeat initialization and reopened a native store with Cargo.
+  Both processes used the same synthetic v3 data in sequence.
+- [Merchant checks](lisp-rattle/admin_test.py) covered sign-in with hashes
+  and cookies from each host, expiry, logout, request and account limits,
+  duplicate session and CSRF fields, isolation between merchants, and
+  byte comparisons for admin, catalog, design, CSS and receipt responses.
+  Eight concurrent publish requests produced one new version. Loading an
+  old version stayed private until publish. Replaying a shipment left
+  tracking unchanged. Eight refund submissions committed one refund.
+  An injected failure between mock ledger insert and order update rolled
+  both back. No live payment processor was contacted.
+- [The HTTPS browser run](scripts/verify-native-market.sh) in
+  `--merchant` mode created a clean store using only the native executable.
+  Chrome created a merchant and six products, tested a private promotion,
+  published and restored a live design, searched, saved, viewed mobile
+  and desktop pages, retried declined payments, placed two orders,
+  shipped, refunded and signed out. It captured 19 screenshots. The
+  separate buyer, Classic, TLS and disk exhaustion checks passed.
+- The Linux native engine passed 18 tests and five external CLI tests.
+  The portable preview passed 60 tests. The Cargo gate passed minimal,
+  debug and release suites, the 16,000-request catalog workload, lint,
+  formatting and dependency audit. All nine Linux commerce tests passed.
+- [The standalone workload](lisp-rattle/merchant_endurance.py) at
+  `675feb2` ran the pinned store in an isolated Linux container on the
+  Mac. The 30-second exercise completed 280 requests, 15 promotion
+  changes during checkout, 15 purchases, seven refunds and three
+  intermediate restarts. It checked prices on both sides of each change,
+  stock, history, sessions, order states, database integrity and final
+  reopening. This is a correctness run, not a throughput benchmark.
+
+A separate 48-hour merchant run started on 2026-12-19 at 08:08:39 Bangkok
+time under `lisp-native-merchant-675feb2`. Check `docker inspect` for the
+container state and `docker logs` for its final report. A pass requires a
+zero exit code and the final `pass` event with the store digest above.
+The earlier paired-host and buyer-only runs cover different binaries.
+
+The private Tailscale store stayed on paired release 7. A read-only check
+matched all 34 Classic product images and pages, 11 active department
+tabs, six Fieldwork products and the 18 original tables. Native renders
+advanced from 214 to 249 without a worker restart. A merchant cutover
+still requires the operational controls, backup and recovery rehearsal,
+base release management and long-run results for the exact candidate.

@@ -120,8 +120,11 @@ on a quiescent Bazaar v3 copy and update only Classic sessions. The Cargo
 host must be stopped. This mode does not migrate Bazaar or run merchant
 services. The private storefront continues to use the paired deployment.
 
-The separate `bazaar` command serves Classic and the buyer side of a
-mock v3 store. It verifies the configured origin and credential binding,
+The `init-bazaar` command validates the theme and assets before creating
+a new private store. It applies the same ordered SQL as Cargo and commits
+the initial release and mock credential binding with the schema. The
+configuration is written last. The `bazaar` command serves Classic and
+both sides of a mock v3 store. It verifies the configured origin and credential binding,
 checks relationships and attached sessions, then expires overdue holds.
 It keeps Bazaar's existing cart and receipt tokens so a buyer can cross a
 host change. It loads the published Lisp release at startup. Shop queries
@@ -134,7 +137,22 @@ together. Payment commits the intent, receipt and remaining cart together.
 Expiry restores reserved stock once. A bounded sweep handles up to 32
 expired holds every five seconds. No external payment call occurs. An
 unresolved handoff must return to the paired host for reconciliation.
-This command has no merchant login, publication or refund endpoint.
+Refunds use the shared payment rules to verify a complete local ledger
+and commit the refund and order in the same transaction.
+
+Two of the four responders may perform Argon2 work concurrently. Shared
+admission limits bound the aggregate rate and attempts per normalized
+email. The owner verifies the account still matches the result before
+inserting a hashed session token. Every merchant mutation requires a
+matching origin, session and CSRF token. The owner derives the tenant,
+checks revisions and validates inventory rows before writing.
+
+The visual editor compiles tenant Lisp in a restricted image and renders
+a customer page before publishing. It appends the design and updates
+store fields together. Readers reload the program from committed history
+after cache eviction. Restoring an old draft appends another version.
+The base site theme and the per-merchant design are separate. Changing
+the base theme in this mode still requires the paired management path.
 
 For durable Bazaar stores the host can select a native worker for one
 immutable release. A sequence number binds each response to its request.

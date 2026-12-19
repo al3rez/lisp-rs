@@ -13,10 +13,11 @@ for the tested configuration and limits.
 
 [Standalone Classic](lisp-rattle/README.md#standalone-classic) runs the
 mock exhibit directly in Rattle with Caddy and SQLite. It can publish Lisp
-while shoppers keep their baskets. The same executable can serve
-[merchant storefronts](lisp-rattle/README.md#native-mock-bazaar) and complete
-mock orders against a disposable Bazaar v3 copy. The private store keeps
-the paired deployment for merchant accounts, editing, publication and refunds.
+while shoppers keep their baskets. The same executable now creates
+[private mock stores](lisp-rattle/README.md#native-mock-bazaar), handles
+merchant accounts, publishes Lisp designs and manages shopping, shipping
+and refunds without the Cargo executable. The existing private Tailscale
+store still runs the paired deployment described above.
 
 The storefront is an executable example of [Graham's Viaweb idea](https://paulgraham.com/avg.html).
 Merchants edit a catalog in a browser. Developers extend the routing language and

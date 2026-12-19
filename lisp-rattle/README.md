@@ -228,8 +228,8 @@ The native gate builds the CLI with proofs enabled, runs the Rattle tests and fe
 The `classic_store` target owns the Classic mock exhibit, including the
 catalog, product photos, bids, shopping sessions, receipts and live Lisp.
 Caddy terminates HTTPS and sends FastCGI to a private socket. This binary
-links SQLite through [a small C binding](cli/src/sqlite.rt) and uses the
-system runtime. Its Bazel target explicitly disables proofs. The separate
+links SQLite through [a small C binding](cli/src/sqlite.rt) and the
+Argon2 library through [the account module](cli/src/auth.rt). Its Bazel target explicitly disables proofs. The separate
 CLI verdict cannot establish properties of this executable.
 
 After [bootstrapping](#build-and-check-with-rattle) on Linux, run from the
@@ -251,8 +251,12 @@ The build script verifies the SHA-256 of the SQLite amalgamation from
 `libsqlite3-sys` 0.41.0 before use. You can supply the same file through
 `SQLITE_AMALGAMATION` on an offline builder. The ignored copy is
 `lisp-rattle/cli/sqlite3.c`. An unexpected file stops the build.
-`python3 -B lisp-rattle/preview.py --store --test` exercises the portable
-preview with the system SQLite library on development machines.
+The same build checks the static Argon2 archive from Debian 13 amd64
+`libargon2-dev` version `0~20190702+dfsg-4+b2`. Supply its path as
+`ARGON2_ARCHIVE` when unpacked outside the system library directory.
+Both ignored dependencies must match the digests in `native-store.sh`.
+The portable `python3 -B lisp-rattle/preview.py --store --test` uses
+development libraries for SQLite and Argon2, including Homebrew Argon2.
 
 Use [the loopback Caddy configuration](../ops/Caddyfile.classic) under the
 same user. Set `STORE_SOCKET` to the absolute path of `$dir/classic.sock`,
@@ -298,13 +302,42 @@ Bazaar host. Never run both owners against the same data simultaneously.
 
 ## Native mock Bazaar
 
-The separate `bazaar` command runs the buyer experience in Rattle. It
-requires a private, stopped, disposable Bazaar v3 instance initialized
-with mock payments by the Cargo host. It supports Classic, the merchant
-catalog and theme, product options, saved products, persistent carts,
-promotions, stock holds, cancellation, simulated payment and order pages.
-The root lists published shops. The original host is still needed for
-sign-in, merchant editing, publication, fulfillment, refunds and webhooks.
+The native binary handles merchant signup, login, sessions, inventory,
+settings, live design previews, publishing, history, carts, checkout,
+fulfillment and full mock refunds. It also serves the Classic exhibit.
+All payments are simulated. For a new private instance, use a directory
+that does not exist yet.
+
+```sh
+store="$PWD/lisp-rattle/bazel-bin/cli/classic_store"
+dir="$PWD/instance/merchant"
+origin=https://shop.test:8443
+mkdir -p instance
+"$store" init-bazaar examples/bazaar "$dir" "$origin"
+"$store" bazaar examples/bazaar "$dir" "$origin"
+```
+
+Use Caddy with the same origin and `STORE_SOCKET=$dir/classic.sock`.
+Open `/signup` to create a store and `/admin/design` to preview and
+publish changes while the buyer session stays open. If initialization
+is interrupted, preserve the partial directory for inspection. Choose
+a fresh path for another initialization. Never initialize over a backup.
+
+To exercise the entire flow without a Cargo executable, run from the
+project root with the digest printed by the native build. Browser tests
+use Docker, Chrome, OpenSSL and Node with `playwright-core`.
+
+```sh
+scripts/verify-native-market.sh "$store" "$sha256" --merchant target/native-shots
+python3 -B lisp-rattle/merchant_endurance.py "$store" --seconds 60
+```
+
+The browser test pins a disposable loopback certificate key. The
+workload alternates promotion releases during payment, checks each
+original quote, ships, refunds every second purchase and reopens the
+same private store after forced stops. For 48 hours use
+`--seconds 172800 --interval 300 --restart-every 12`. Require the final
+`pass` event and a zero exit code.
 
 For an isolated rehearsal on Linux with a compatible Cargo host and the
 native toolchain, run from the repository root.
@@ -320,12 +353,11 @@ python3 -B lisp-rattle/market_test.py "$store" "$LISP_RATTLE_HOST" --endurance 6
 The test creates its own shops and sends mock orders in both directions
 across forced stops. The optional duration in seconds adds an idle expiry
 check and a continuous workload. Require exit code zero after reopening
-the last receipt with the Cargo host. Expect two injected statement
+the last receipt with the Cargo host. Expect three injected statement
 failures during the rollback tests. For browser coverage install Chrome
 and make `playwright-core` available to Node, then run
 `scripts/verify-native-market.sh "$store" "$sha256"` with the digest from
-the native build. The script creates a disposable certificate and accepts
-it only in test browser contexts on loopback. The separate
+the native build. This shorter buyer test uses a Cargo-seeded fixture. The separate
 `scripts/verify-native-classic.sh` checks certificate and hostname trust.
 
 To open an existing **test copy**, use

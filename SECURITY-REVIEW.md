@@ -319,3 +319,35 @@ These checks assume trusted local configuration, a private service account
 and an authentic v3 database. The native server and SQLite binding are
 outside the compiler proof. No external audit or payment certification
 was performed.
+
+## Native merchant review, 2026-12-19
+
+The separate local AI reviewer inspected the merchant changes at
+`d68dc0a` and `8c98f24`, then rechecked `157ffa2` and `38ebbcc`.
+The final verdict covers private mock evaluation. The review found
+three data integrity issues in both hosts.
+
+- Malformed option IDs or missing stock fields could replace a variant
+  or remove its stock limit. Both paths check the submitted columns and
+  account for the complete set of existing IDs before writing. A follow-up
+  review caught a retry risk in the error form. Structural errors now
+  reload the stored rows. Tests resubmit the returned fields while a
+  checkout holds stock.
+- A stale settings tab could overwrite a newer published design. Both
+  hosts now require the exact settings revision and return 409 on conflict.
+  Clients must reload settings after the upgrade.
+- A repeated shipment could overwrite tracking. Both paths now reject
+  invalid tracking, limit the update to paid, unfulfilled orders and
+  return 409 for stale submissions.
+
+The native server uses the Argon2 reference library with a pinned Linux
+archive. It accepts the existing host's Argon2id profile. Other stored
+profiles require a migration decision. No customer credentials were used
+in the tests. New instance creation requires a fresh private directory.
+After an interruption preserve the incomplete directory and retry with a
+new path. Existing stores need an accepted canonical origin and matching
+mock credential binding. Resolve pending payment handoffs and outstanding
+refund synchronization on the paired host before rehearsing a switch.
+
+This was local source inspection. It provides no external certification.
+Standalone mock mode omits external provider APIs and webhooks.

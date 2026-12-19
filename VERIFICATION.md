@@ -1119,3 +1119,71 @@ The original 18 tables matched the pre-handoff snapshot. Standalone
 activation, a final fenced data transfer and live post-switch checks
 remain outstanding. Single-host restart protection cannot provide
 automatic failover during host loss.
+
+## Two-way private handover, 2026-12-19
+
+The [supervised drill](scripts/verify-supervised-bazaar.py) ran with
+`--hangs`, the native digest above, the installed paired executable
+`511a0a8f7dcdcf461d8c93d144f101fab0c0753e9b632b9849d5d43e599c1db9`
+and its original `LISP_RATTLE_RENDERER` launcher. Disposable volumes,
+a spare loopback port and synthetic orders kept writes away from the
+private shop. No drill volumes remained. Observed recovery times were
+1.09 s for a killed owner, 0.52 s for a killed proxy, 27.82 s for a
+frozen owner and 20.20 s for a frozen proxy.
+
+* After the scheduled backup the native host received a second payment
+  and held the last item for a third buyer. The stopped writer exported
+  all three orders. The paired host reopened release 3 with zero stock,
+  published release 4, retained both paid receipts and settled the third
+  order once. Replays returned 410. The new native volume reported three
+  paid orders, zero pending and release 4. Merchant sessions survived.
+* The drill interrupted retirement after moving the configuration and
+  interrupted return after claiming a destination. Restarts of the retired
+  writer failed. Recovery refused changed keys, database, receipt, staged
+  files, a stray WAL, another destination and a stale backup. An unsettled
+  processor event prevented retirement before the source changed.
+* Only the volume that verified the forward transfer could restore it.
+  Neither an incomplete transfer nor an ordinary older backup was accepted
+  there. After a failed restore with a changed key, retry with the correct
+  key succeeded. Ordinary offline export left the source configured.
+
+A separate local compatibility check took a read-only SQLite backup of
+live release 7 in memory. A networkless, read-only container received
+the snapshot and mock credentials over stdin and restored to tmpfs.
+The standalone binary passed its readiness probe and served all six
+Fieldwork products, 34 Classic products and their exact images over
+FastCGI. All 19 tables, including four mock orders, matched the input
+in both directions before and after serving. The temporary container
+was removed. This exercise did not switch the Tailscale upstream.
+
+Live TLS checks still found the paired host on release 7. The native
+renderer advanced from 319 to 354 renders with no restart. All 11
+department tabs, 34 Classic items and images, six Fieldwork products
+and 18 tables from the earlier snapshot passed. Local logs and the
+one-off compatibility check are in ignored `target/rt-lab/handover`.
+
+At the 1,200-second checkpoint, the pinned supervisor run reported
+3,638 requests, five purchases, two refunds and one verified backup.
+The gate still returned 2. That workload uses the pinned serving code.
+The new one-off transfer commands were exercised separately. Live
+cutover, final transfer and post-switch verification remain pending.
+
+Repeated fault injection reproduced a host and guest discrepancy. After
+a Mac edit to the pending receipt, the container accepted the original
+214-byte marker yet promoted a 215-byte file with a different hash.
+The retired volume still held the original marker. No live store was
+involved. Both in-place edits and synced replacements were tested.
+A smaller file visibility check missed the problem.
+
+A fresh host fingerprint is now required before a container can resume
+retirement or publish the return. It covers the exact receipt bytes,
+snapshot, configuration, credentials and any claimed staging database.
+The container compares it with the retired volume's data. The host also
+checks the final archive digest, returned files and SQLite consistency.
+
+The final stress run refused all 120 altered inputs, alternating a key,
+the image and the pending receipt. At attempt 75 the guest's own checks
+accepted the old view of the marker. The host fingerprint rejected it.
+The unchanged transfer subsequently resumed successfully. The complete
+crash, hang and two-way transfer drill also passed with fingerprinting.
+See `proof-cycle.log` and `proof.log` in the local handover directory.

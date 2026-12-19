@@ -399,3 +399,36 @@ The [runbook](ops/native-bazaar/README.md) requires explicit fencing
 during a switch. A buffered digest also avoids requiring Python 3.11 on
 the exporting host. The review was local source inspection. It did not
 certify a deployment, external payment integration or the Docker host.
+
+## Fenced private handover, 2026-12-19
+
+The separate local AI reviewer found that a final copy could disable
+the original host before detecting an unsettled payment. A crash could
+also leave retirement incomplete or allow return to two destinations.
+The new explicit retirement path holds the writer lock during native
+validation and retirement. It binds the final receipt to the renamed
+configuration. Return requires the original private files, trusted digest
+and a single durable claim. The ordinary copy command still releases
+its lock without disabling the original writer.
+
+A follow-up found that a failed restore could occupy the only reserved
+volume. Restore now checks the image and version in a temporary directory
+on that volume before publishing the shop. The reviewer confirmed this
+fix by inspection. The author separately exercised rejection of a changed
+key and successful retry on the same volume. The review cleared private
+mock rehearsal only. It did not certify the host, payments or deployment.
+
+The [handover instructions](ops/native-bazaar/README.md#interrupted-transfers)
+assume one trusted operator with exclusive access to transfer paths.
+A pre-claim interruption can leave sensitive partial output. Preserve the
+original staging directory after a claim. Losing the volume or manually
+starting independent copies requires separate disaster recovery.
+
+Repeated interruption testing also exposed a discrepancy on a shared
+Docker mount. The guest could verify old pending receipt bytes and
+rename a newer file. The independent reviewer checked the resulting
+host fingerprint requirement and found no remaining path for this
+failure under the single-operator assumptions. Recompute the fingerprint
+on the Mac for each resume or return, including the fallback directory
+for a return. Never reuse a fingerprint after modifying transfer files.
+The digest checks content consistency. It does not authenticate a user.

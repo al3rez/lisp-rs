@@ -8,7 +8,9 @@ import json
 import os
 from pathlib import Path
 import secrets
+import shutil
 import socket
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -27,9 +29,9 @@ SHOP = "/state/private/shop"
 CONFIG = ROOT / "ops/native-bazaar/compose.yaml"
 
 
-def run(*args, env=None, timeout=120, fail=False):
+def run(*args, env=None, timeout=120, fail=False, contains=None):
     result = subprocess.run(args, env=env, capture_output=True, text=True, timeout=timeout)
-    if (result.returncode == 0) == fail:
+    if (result.returncode == 0) == fail or (contains and contains not in result.stderr):
         raise RuntimeError(f"unexpected exit {result.returncode} for {args[:3]}\n{result.stderr[-900:]}")
     return result.stdout.strip()
 
@@ -154,6 +156,133 @@ os.kill(pid, getattr(signal, 'SIG'+sys.argv[1]))"""
         return archive, receipt["sha256"]
 
 
+def reserved(store):
+    _, _, visitor = store.request("/s/kiln/cart/add", form={"variant": 1})
+    confirmation = review(store.request("/s/kiln/cart", visitor)[0])
+    path = store.request("/s/kiln/checkout", visitor, confirmation)[1]
+    assert path.startswith("/mock-stripe/pay/")
+    return visitor, path
+
+
+def interrupt_transfer(store, mounts, *args):
+    # Kill only the disposable transfer process. Leave normal deployment
+    # code unaware of faults, including whether the caller saw a reply.
+    code = """
+import os, sys
+from pathlib import Path
+sys.path.insert(0, "/app")
+import service
+rename = os.rename
+def stop(src, dst):
+    rename(src, dst)
+    if Path(src).name == 'bazaar.json' or Path(dst).name == '.return.json':
+        print("interrupted", flush=True)
+        os._exit(72)
+os.rename = stop
+service.main(sys.argv[1:])
+"""
+    flags = [arg for mount in mounts for arg in ("-v", mount)]
+    result = store.compose("run", "--rm", "-T", "--no-deps", *flags, "--entrypoint", "python3",
+                           "owner", "-B", "-c", code, *args, fail=True)
+    assert result == "interrupted"
+
+
+@contextmanager
+def corrupt(path):
+    # Sync and replace the entry before exposing it to a new bind mount.
+    def replace(data):
+        new = path.with_suffix(".new")
+        with new.open("xb") as out:
+            out.write(data)
+            out.flush()
+            os.fsync(out.fileno())
+        new.replace(path)
+    original = path.read_bytes()
+    try:
+        replace(original + b" ")
+        print("Checking rejection of changed", path.name)
+        yield
+    finally:
+        replace(original)
+
+
+def transfer_back(store, folder, stale_digest):
+    archive, keys, out = [folder / name for name in ("retirement", "keys", "fallback")]
+    for path in (archive, keys, out):
+        path.mkdir(mode=0o700)
+    source = [f"{archive}:/archives", f"{keys}:/credentials"]
+    target = [f"{archive}:/archives:ro", f"{keys}:/credentials:ro", f"{out}:/fallback"]
+    store.job("retire", mounts=source, fail=True)
+    assert not any(archive.iterdir()) and not any(keys.iterdir())
+    store.compose("stop", "edge")
+    store.compose("stop", "owner")
+    store.job("return", stale_digest, "0"*64, mounts=target, fail=True)
+    assert not any(out.iterdir())
+    interrupt_transfer(store, source, "retire")
+    assert not (archive / "final/receipt.json").exists()
+    store.job("serve", timeout=15, fail=True)
+    fingerprint = [sys.executable, "-B", CONFIG.parent / "export.py", "--fingerprint",
+                   archive / "final", keys / "final"]
+    original = run(*fingerprint)
+    store.job("retire", mounts=source, fail=True)
+    store.job("resume", "0"*64, mounts=source, fail=True, contains="host files disagree")
+    for path in (keys / "final/mock-stripe.key", archive / "final/image.sqlite3", archive / "final/.pending"):
+        with corrupt(path):
+            changed = run(*fingerprint)
+            assert changed != original
+            store.job("resume", changed, mounts=source, fail=True)
+            assert not (archive / "final/receipt.json").exists()
+    assert run(*fingerprint) == original
+    receipt = json.loads(store.job("resume", original, mounts=source))
+    assert json.loads(store.job("resume", run(*fingerprint), mounts=source)) == receipt
+    digest = receipt["sha256"]
+    assert receipt["retired"] is True and receipt["origin"] == ORIGIN and digest != stale_digest
+    assert receipt == json.loads((archive / "final/receipt.json").read_text())
+    assert hashlib.sha256((archive / "final/image.sqlite3").read_bytes()).hexdigest() == digest
+    store.job("serve", timeout=15, fail=True)
+    fingerprint.extend(["--fallback", out])
+    assert run(*fingerprint) == original
+    store.job("return", stale_digest, original, mounts=target, fail=True)
+    assert not any(out.iterdir())
+    other = folder / "other"
+    other.mkdir(mode=0o700)
+    alternate = [*target[:-1], f"{other}:/fallback"]
+    interrupt_transfer(store, target, "return", digest, original)
+    assert not (out / "shop").exists()
+    staged = run(*fingerprint)
+    assert staged != original
+    store.job("return", digest, original, mounts=target, fail=True, contains="host files disagree")
+    store.job("return", digest, staged, mounts=alternate, fail=True)
+    stage, = out.glob(".ready-*")
+    for path in (stage / "bazaar.sqlite3", stage / "mock-stripe.key"):
+        with corrupt(path):
+            if path.name == "bazaar.sqlite3":
+                store.job("return", digest, run(*fingerprint), mounts=target, fail=True)
+            else:
+                run(*fingerprint, fail=True)
+            assert not (out / "shop").exists()
+    sidecar = stage / "bazaar.sqlite3-wal"
+    sidecar.touch()
+    run(*fingerprint, fail=True)
+    sidecar.unlink()
+    assert run(*fingerprint) == staged
+    assert json.loads(store.job("return", digest, staged, mounts=target)) == receipt
+    store.job("return", digest, staged, mounts=alternate, fail=True)
+    assert not any(other.iterdir())
+    print("Interrupted retirement and return resumed only with the matching data and destination.")
+    store.job("return", digest, staged, mounts=target, fail=True)
+    old = out / "shop"
+    for name in ("bazaar.json", "mock-stripe.key", "mock-webhook.secret"):
+        assert (old / name).read_bytes() == (keys / "final" / name).read_bytes()
+    with closing(sqlite3.connect((old / "bazaar.sqlite3").as_uri() + "?mode=ro", uri=True)) as db:
+        assert db.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
+        assert not db.execute("PRAGMA foreign_key_check").fetchall()
+        assert db.execute("SELECT stock FROM variants").fetchall() == [(0,)]
+        assert db.execute("SELECT status FROM orders ORDER BY id").fetchall() == [("paid",), ("paid",), ("pending",)]
+    print("Retirement refused an active owner, blocked restart and rejected the earlier backup.")
+    return old
+
+
 def drill(factory, folder, previous, hangs):
     creds = folder / "credentials"
     creds.mkdir(mode=0o700)
@@ -181,9 +310,7 @@ def drill(factory, folder, previous, hangs):
         csrf = hidden(first.request("/admin", merchant)[0], "csrf")
         first.request("/admin/products/new", merchant, dict(csrf=csrf, title="Plate", art="sun",
                       status="active", vid="", vname="", vprice="40", vstock="3"))
-        _, _, buyer = first.request("/s/kiln/cart/add", form={"variant":1})
-        confirmation = review(first.request("/s/kiln/cart", buyer)[0])
-        pay = first.request("/s/kiln/checkout", buyer, confirmation)[1]
+        buyer, pay = reserved(first)
         assert first.ctl("publish", "1", "/assets/theme.lisp") == 2
         first.crash("owner")
         assert first.ctl("status")["pending_orders"] == 1
@@ -211,17 +338,33 @@ def drill(factory, folder, previous, hangs):
         assert hidden(second.request("/admin", merchant)[0], "csrf") == csrf
         second.request(pay, buyer, customer, 410)
         print("New volume restored after removal of the first volume. Buyer and merchant sessions passed.")
-    if previous:
-        # Use a fresh private copy. The source is sealed and its digest was verified above.
-        import shutil
-        old = folder / "previous"
-        shutil.copytree(creds, old)
-        shutil.copy2(archive / "image.sqlite3", old / "bazaar.sqlite3")
-        (old / "bazaar.initialized").touch(mode=0o600)
+        if not previous:
+            return
+        # These orders did not exist in the scheduled backup we restored.
+        late_buyer, late_pay = reserved(second)
+        late_order = second.request(late_pay, late_buyer, customer)[1]
+        late_page = second.request(late_order, late_buyer)[0]
+        waiting, pending = reserved(second)
+        old = transfer_back(second, folder, digest)
+    with factory().volume() as third:
+        env = dict(third.env, COMPOSE_PROJECT_NAME=third.name)
         port = listen_port()
         final = folder / "final"
         bundle = folder / "bundle"
-        export = [sys.executable, "-B", CONFIG.parent / "export.py", old, final, bundle]
+        export = [sys.executable, "-B", CONFIG.parent / "export.py", old, final, bundle, "--retire-for", ORIGIN]
+        # The mock processor has expired the session but the ledger has not
+        # yet applied its event. An otherwise intact copy must stay recoverable.
+        broken = folder / "unsettled"
+        shutil.copytree(old, broken)
+        (broken / "owner.lock").touch(mode=0o600)
+        with closing(sqlite3.connect(broken / "bazaar.sqlite3")) as db, db:
+            changed = db.execute("UPDATE mock_sessions SET body=json_set(body,'$.status','expired') "
+                                 "WHERE id IN (SELECT session FROM orders WHERE status='pending')")
+            assert changed.rowcount == 1
+        run(*export[:3], broken, folder / "unsettled-archive", folder / "unsettled-keys",
+            "--retire-for", ORIGIN, env=env, fail=True, contains="resolve outstanding payment work")
+        assert (broken / "bazaar.json").exists() and not (folder / "unsettled-archive/receipt.json").exists()
+        print("Native preflight refused unreconciled payment history before fencing.")
         with running([previous, "bazaar", "-", old, str(port)], f"http://127.0.0.1:{port}"):
             run(*export, fail=True)
             assert not final.exists() and not bundle.exists()
@@ -229,17 +372,49 @@ def drill(factory, folder, previous, hangs):
             assert call(port, receipt, buyer)[0] == page
             assert hidden(call(port, "/admin", merchant)[0], "csrf") == csrf
             call(port, pay, buyer, customer, 410)
-        print("Fallback to previous host preserved receipt, session and replay protection.")
-        info = json.loads(run(*export))
-        assert info["version"] == 4
-        with factory().volume() as third:
-            third.job("restore", info["sha256"], mounts=[f"{bundle}:/credentials:ro", f"{final}:/input:ro"])
-            third.start()
-            assert third.ctl("probe") == dict(ready=True, version=4)
-            assert third.request(receipt, buyer)[0] == page
-            assert hidden(third.request("/admin", merchant)[0], "csrf") == csrf
-            third.request(pay, buyer, customer, 410)
-        print("Offline export refused a running writer and retained the fallback host's latest release.")
+            assert call(port, late_order, late_buyer)[0] == late_page
+            call(port, late_pay, late_buyer, customer, 410)
+            last_order = call(port, pending, waiting, customer)[1].removeprefix(ORIGIN)
+            last_page = call(port, last_order, waiting)[0]
+            assert b"Payment received" in last_page
+            call(port, pending, waiting, customer, 410)
+        print("Fallback retained the late payment and settled the pending checkout exactly once.")
+        copy = folder / "copy"
+        snapshot = json.loads(run(*export[:4], copy, folder / "copy-keys"))
+        assert snapshot == json.loads((copy / "receipt.json").read_bytes())
+        assert snapshot["version"] == 4 and "retired" not in snapshot and (old / "bazaar.json").exists()
+        run(*export[:4], folder / "wrong", folder / "wrong-keys", "--retire-for", "https://other.test", fail=True)
+        assert (old / "bazaar.json").is_file() and not list(old.glob(".retired-*.json"))
+        info = json.loads(run(*export, env=env))
+        assert info["version"] == 4 and info["retired"] is True
+        assert json.loads(run(*export, env=env)) == info
+        assert len(list(old.glob(".retired-*.json"))) == 1
+        assert not (old / "bazaar.json").exists() and (old / "owner.lock").stat().st_mode & 0o777 == 0o400
+        run(previous, "bazaar", "-", old, str(port), fail=True, timeout=8)
+        incoming = [f"{bundle}:/credentials:ro", f"{final}:/input:ro"]
+        third.job("create", fail=True)
+        third.job("restore", digest, mounts=mounts, fail=True)
+        with factory().volume() as other:
+            other.job("restore", info["sha256"], mounts=incoming, fail=True, contains="reserved volume")
+        marker = final / "receipt.json"
+        marker.rename(final / ".pending")
+        third.job("restore", info["sha256"], mounts=incoming, fail=True)
+        (final / ".pending").rename(marker)
+        with corrupt(bundle / "mock-stripe.key"):
+            third.job("restore", info["sha256"], mounts=incoming, fail=True)
+        third.job("restore", info["sha256"], mounts=incoming)
+        print("Only the prepared volume accepted the final receipt. Stale and incomplete copies failed.")
+        third.start()
+        assert third.ctl("probe") == dict(ready=True, version=4)
+        assert third.request(receipt, buyer)[0] == page
+        assert hidden(third.request("/admin", merchant)[0], "csrf") == csrf
+        third.request(pay, buyer, customer, 410)
+        assert third.request(late_order, late_buyer)[0] == late_page
+        assert third.request(last_order, waiting)[0] == last_page
+        third.request(pending, waiting, customer, 410)
+        state = third.ctl("status")
+        assert state["paid_orders"] == 3 and state["pending_orders"] == 0
+    print("Offline export refused a running writer and retained the fallback host's latest release.")
 
 
 if __name__ == "__main__":

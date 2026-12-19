@@ -18,10 +18,15 @@ environment used Compose 5.5.1 with volume subpaths, container init,
 a Linux amd64 runtime and a native ARM64 Caddy on the Mac.
 
 ```sh
-python3 -B scripts/verify-supervised-bazaar.py "$STORE_BINARY" "$STORE_DIGEST" \
-  --previous target/release/lisp-rs --hangs
+LISP_RATTLE_RENDERER="$paired_launcher" python3 -B scripts/verify-supervised-bazaar.py \
+  "$STORE_BINARY" "$STORE_DIGEST" --previous "$paired_executable" --hangs
 ops/native-bazaar/soak.sh start "$STORE_BINARY" "$STORE_DIGEST"
 ```
+
+Set `paired_launcher` and `paired_executable` to the absolute paths of the
+trusted renderer launcher and host used by the paired service. For a
+development host without an external renderer, omit the environment
+assignment and use `--previous target/release/lisp-rs`.
 
 The drill creates and removes its own tagged volumes. Its HTTP client
 only connects to 127.0.0.1 with a synthetic Host header. The soak command
@@ -93,33 +98,122 @@ the returned digest independently. The export tests a restore before
 issuing a receipt. A lost response may leave a private orphan snapshot.
 See [native operations](../../lisp-rattle/README.md#operate-a-native-mock-store).
 
-For a **final move from the existing v3 mock host**, first quiesce
-traffic, disable that writer's automatic restart and stop it. Keep it
-stopped until the cutover or rollback decision. Run the following with
-two new output paths under trusted parents.
-
-```sh
-python3 -B ops/native-bazaar/export.py "$old_instance" "$archive" "$credentials"
-```
-
-Export refuses an active writer. Its lock ends when export finishes.
-Keep the original instance and rollback binary intact. For either
-restore, use the original canonical HTTPS origin, a fresh project and
-volume, and the same numeric uid/gid. Follow the volume setup above
-through `owner volume`. Substitute the following for `owner create`.
+For a **backup restore**, provision a fresh volume through `owner volume`.
+Use a completed archive with its original `receipt.json`, the original
+HTTPS origin and the independently recorded snapshot digest. Establish
+that the old writer cannot restart before accepting writes. A backup
+can lag sales and expiry work. Reconcile that gap before routing traffic.
 
 ```sh
 docker compose run --rm -T --no-deps -v "$credentials:/credentials:ro" \
   -v "$archive:/input:ro" owner restore "$trusted_sha256"
 ```
 
-Start the restored shop on an isolated port and compare its release,
-order states, receipts, stock and administrator sessions with the
-source. Check TLS, forwarded Host, same-origin POSTs and private routing
-after attaching the existing upstream. Keep other Tailscale routes
-unchanged. Withhold writes until validation succeeds. If switching back
-after accepting writes, fence incoming traffic and take a new verified
-export of the latest state before stopping the native owner. Follow
-[the previous host recovery procedure](../../examples/bazaar/README.md#restore-a-schema-3-snapshot)
-in a fresh directory. Reconcile any writes or expiry work since the
-snapshot. Never silently revert to an older copy.
+## Final move from the paired host
+
+Require a successful 48-hour report for the chosen native build and
+a two-way drill with the exact previous binary and renderer. Keep an
+independent recovery backup. Use the existing HTTPS origin, the same
+numeric uid/gid and a fresh project and volume. Export the environment
+variables from the disposable setup and run through `owner volume`.
+Leave the volume empty. Use protected absolute paths under trusted
+parents. Keep backups and keys separate and outside the shop.
+
+Quiesce traffic, finish outstanding mock processor reconciliation,
+disable the paired service manager's automatic restart and stop the
+writer. With two new output paths, run
+
+```sh
+python3 -B ops/native-bazaar/export.py "$old_instance" "$archive" "$credentials" \
+  --retire-for "$STORE_ORIGIN"
+```
+
+Without `--retire-for`, this only copies a stopped schema 3 mock shop.
+For a move, the command locks the source, validates a sealed copy through
+the native restore code on the local Docker engine, and reserves the
+target volume. It disables the old writer by renaming its configuration
+and making the lock read-only. The final receipt follows both changes.
+Record its snapshot SHA-256 as `trusted_sha256` independently of the
+archive. Use the restore command above **on that reserved volume**.
+A scheduled backup or a second volume cannot take its place.
+
+Start the restored shop on an isolated loopback port with the checks
+above. Compare its release, order states, receipts, stock and administrator
+sessions. Verify TLS, forwarded Host, same-origin POSTs and private routing
+after attaching the existing upstream. Keep unrelated Tailscale routes
+unchanged. Withhold customer traffic until validation succeeds.
+
+## Return to the paired host after native writes
+
+Stop ingress first, disable automatic startup and retain the native
+volume. Use new dedicated directories. The following commands stop the
+proxy and owner, then lock and export the last committed state. They
+disable the native writer before issuing a receipt.
+
+```sh
+docker compose stop edge
+docker compose stop owner
+mkdir -m 700 "$archives" "$keys" "$fallback"
+docker compose run --rm -T --no-deps -v "$archives:/archives" \
+  -v "$keys:/credentials" owner retire
+```
+
+Record the new digest as `final_sha256` independently. The final snapshot
+and keys reside in separate `final` subdirectories. Check the archive
+from the Mac as well as inside the container. Use a shell with
+`set -euo pipefail` and stop on any mismatch. Keep these files immutable
+during the transfer. Publish a verified copy to the empty fallback parent.
+
+```sh
+test "$(shasum -a 256 "$archives/final/image.sqlite3" | cut -d ' ' -f 1)" = "$final_sha256"
+proof=$(python3 -B ops/native-bazaar/export.py --fingerprint \
+  "$archives/final" "$keys/final" --fallback "$fallback")
+docker compose run --rm -T --no-deps -v "$archives:/archives:ro" \
+  -v "$keys:/credentials:ro" -v "$fallback:/fallback" owner return "$final_sha256" "$proof"
+for file in bazaar.json mock-stripe.key mock-webhook.secret; do
+  cmp -s "$keys/final/$file" "$fallback/shop/$file"
+done
+test "$(sqlite3 -readonly "$fallback/shop/bazaar.sqlite3" 'PRAGMA integrity_check; PRAGMA foreign_key_check;')" = ok
+```
+
+Point the paired service at **`$fallback/shop`** with its pinned renderer,
+previous executable and original HTTPS origin. Check readiness, release,
+sessions, receipts and routing before reopening traffic. Leave both
+retired writers disabled. Never reactivate a stale directory.
+
+## Interrupted transfers
+
+* If the original `bazaar.json` remains, retirement did not take effect.
+  Keep traffic paused and resolve the failure on the original instance.
+  A new attempt needs fresh output paths and a fresh target if already
+  reserved. Treat all partial output as sensitive.
+* If the original configuration moved on the paired host, repeat the
+  original `export.py --retire-for` command with the same paths. For an
+  interrupted native retirement use the resume command below. Preserve
+  the marker and original volume. Never promote a pending file by hand.
+* A failed forward restore before publication can retry on the reserved
+  volume after correcting the inputs or freeing space. Preserve hidden
+  staging files for inspection after a crash. If the shop already exists,
+  inspect its version and readiness before considering further action.
+* A return records a durable claim before publishing `shop`. After that
+  claim, recompute the fingerprint including `--fallback` using the same
+  unmodified staging directory and parent. A different
+  destination, changed contents or unexpected SQLite sidecars fail the
+  retry. If `shop` exists, verify it instead of repeating the return.
+  Before a claim, preserve any partial output privately and use a new
+  empty parent. Never launch a hidden staging copy.
+
+To resume native retirement after the configuration moved, take a fresh
+fingerprint on the Mac. The owner compares it with the retired instance
+before promoting the receipt. A pending and completed receipt have the
+same contents. Keep all files unchanged between fingerprint and resume.
+
+```sh
+proof=$(python3 -B ops/native-bazaar/export.py --fingerprint "$archives/final" "$keys/final")
+docker compose run --rm -T --no-deps -v "$archives:/archives" \
+  -v "$keys:/credentials" owner resume "$proof"
+```
+
+These safeguards assume a trusted operator and intact private filesystems.
+They cannot fence deliberate manual copies or recover a lost volume.
+For storage loss use independently verified disaster recovery backups.

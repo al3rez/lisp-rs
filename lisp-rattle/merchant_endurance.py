@@ -1,0 +1,124 @@
+"""Run a disposable merchant and buyer on a pinned native executable, without Cargo."""
+import argparse
+from contextlib import closing
+from hashlib import sha256
+import json
+from pathlib import Path
+import sqlite3
+import subprocess
+import tempfile
+import time
+from urllib.parse import urlencode
+
+from admin_test import hidden
+from fastcgi_client import exchange
+from market_test import assets, customer, review, running
+
+
+def exercise(root, binary, duration, interval, restart):
+    origin = "https://merchant.test"
+    fingerprint = sha256(binary.read_bytes()).hexdigest()
+    subprocess.run([binary, "init-bazaar", assets, root, origin], check=True, timeout=25)
+    control = [binary, "bazaar", assets, root, origin]
+    summer = (assets / "summer.lisp").read_text()
+    starter = Path("lisp-rattle/src/starter.lisp").read_text()
+    shop = "/s/kiln"
+    cart = shop + "/cart"
+    requests = cycles = restarts = refunded = 0
+    session = buyer = last_receipt = ""
+    start = time.monotonic()
+    until = start + duration
+
+    def request(path, cookie="", form=None, status=None):
+        nonlocal requests
+        body = urlencode(form).encode() if form is not None else b""
+        fields = [("REQUEST_METHOD", "GET" if form is None else "POST"), ("REQUEST_URI", path),
+                  ("HTTP_ORIGIN", origin), ("HTTP_COOKIE", cookie),
+                  ("CONTENT_TYPE", "application/x-www-form-urlencoded"), ("CONTENT_LENGTH", str(len(body)))]
+        head, data = exchange(root, "classic.sock", fields, body)
+        assert int(head["Status"].split()[0]) == (status or (200 if form is None else 303)), (path, head["Status"])
+        assert int(head["Content-Length"]) == len(data)
+        requests += 1
+        return data, head.get("Location"), head.get("Set-Cookie", "").split(";")[0]
+
+    def verify(event):
+        with closing(sqlite3.connect((root / "bazaar.sqlite3").as_uri() + "?mode=ro", uri=True)) as db:
+            assert db.execute("PRAGMA integrity_check").fetchone() == ("ok",)
+            assert not db.execute("PRAGMA foreign_key_check").fetchone()
+            assert db.execute("SELECT stock FROM variants").fetchone() == (10000 - cycles,)
+            assert db.execute("SELECT max(version) FROM designs").fetchone() == (cycles,)
+            assert db.execute("SELECT count(*) FROM mock_refunds").fetchone() == (refunded,)
+            assert db.execute("SELECT count(*) FROM mock_sessions WHERE intent IS NOT NULL").fetchone() == (cycles,)
+            assert db.execute("SELECT count(*) FROM orders WHERE status='paid'").fetchone() == (cycles - refunded,)
+            assert db.execute("SELECT count(*) FROM orders WHERE status='refunded'").fetchone() == (refunded,)
+            assert db.execute("SELECT count(*) FROM cart_items").fetchone() == (0,)
+        print(json.dumps(dict(event=event, sha256=fingerprint, elapsed_s=round(time.monotonic() - start, 2),
+                              requests=requests, cycles=cycles, restarts=restarts, refunds=refunded)), flush=True)
+
+    while time.monotonic() < until or cycles == 0:
+        assert sha256(binary.read_bytes()).hexdigest() == fingerprint
+        with running(control, "ready") as app:
+            if not session:
+                _, dest, session = request("/signup", form=dict(email="maker@example.test", slug="kiln",
+                                           name="Kiln", password="Disposable test shop"))
+                assert dest == "/admin" and session.startswith("__Host-bz_session=")
+                csrf = hidden(request("/admin", session)[0], "csrf")
+                request("/admin/products/new", session, dict(csrf=csrf, title="Dinner plate", art="sun",
+                        status="active", vid="", vname="", vprice="40", vstock="10000"))
+            else:
+                restarts += 1
+                assert hidden(request("/admin", session)[0], "csrf") == csrf
+                assert b"Dinner plate" in request(last_receipt, buyer)[0]
+            for _ in range(restart):
+                if time.monotonic() >= until and cycles:
+                    break
+                next_cycle = min(until, time.monotonic() + interval)
+                _, _, new_cookie = request(cart + "/add", buyer, dict(variant=1))
+                buyer = new_cookie or buyer
+                assert buyer.startswith("__Host-bz_cart=")
+                confirmation = review(request(cart, buyer)[0])
+                assert confirmation["total"] == ("3400" if cycles % 2 else "4500")
+                pay = request(shop + "/checkout", buyer, confirmation)[1]
+                editor = "/admin/design"
+                revision = hidden(request(editor, session)[0], "revision")
+                draft = dict(csrf=csrf, revision=revision, action="publish", name="Kiln", headline="Clay",
+                             theme="market", accent="ink", source=starter if cycles % 2 else summer)
+                assert request(editor, session, draft)[1] == editor + "?m=published"
+                request(editor, session, draft, 409)
+                cycles += 1
+                assert (b"Summer sale" in request(shop)[0]) == bool(cycles % 2)
+                # Payment must honour the previous release's quote.
+                last_receipt = request(pay, buyer, customer)[1]
+                request(pay, buyer, customer, 410)
+                receipt = request(last_receipt, buyer)[0]
+                assert b"Payment received" in receipt and (b"$45.00" if cycles % 2 else b"$34.00") in receipt
+                order = "/admin/orders/" + str(cycles)
+                request(order + "/fulfil", session, dict(csrf=csrf, tracking="Shipment " + str(cycles)))
+                if cycles % 2 == 0:
+                    request(order + "/refund", session, dict(csrf=csrf, confirm=1))
+                    assert b"refunded" in request(last_receipt, buyer)[0]
+                    refunded += 1
+                verify("checkpoint")
+                while time.monotonic() < next_cycle:
+                    assert app.poll() is None
+                    assert b"Dinner plate" in request(shop)[0]
+                    assert b"Dinner plate" in request(last_receipt, buyer)[0]
+                    assert b"Shopping Cart" in request("/classic")[0]
+                    time.sleep(max(0, min(1, next_cycle - time.monotonic())))
+    with running(control, "ready"):
+        assert b"Dinner plate" in request(last_receipt, buyer)[0]
+        request("/admin/orders", session)
+    verify("pass")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("binary", type=Path)
+    parser.add_argument("--seconds", type=int, default=60)
+    parser.add_argument("--interval", type=int, default=5)
+    parser.add_argument("--restart-every", type=int, default=4)
+    args = parser.parse_args()
+    if not __debug__ or min(args.seconds, args.interval, args.restart_every) < 1:
+        parser.error("positive parameters and assertions required")
+    with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
+        exercise(Path(tmp) / "shop", args.binary.resolve(strict=True), args.seconds, args.interval, args.restart_every)

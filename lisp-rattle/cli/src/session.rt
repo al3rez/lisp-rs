@@ -229,7 +229,7 @@ pub fn open(seed: &str, directory: Option<&str>) -> Fallible<Session> {
             .ok_or("reopening requires a directory")?
             .load()?
     } else {
-        let source = crate::console::read(std::fs::File::open(initial.join(seed))?, SOURCE_LIMIT)?;
+        let source = crate::input::read(std::fs::File::open(initial.join(seed))?, SOURCE_LIMIT)?;
         let mut image = app::build(&source, 1, None, Interrupt::default())?;
         let history = VecDeque::new();
         if let Some(disk) = &mut disk {

@@ -1,7 +1,7 @@
 //! Single-owner storage for the native application runner. The synced
 //! state record selects one of two source banks. A publication replaces
 //! only the inactive bank before committing the new state record.
-use crate::{Fallible, SOURCE_LIMIT, console, digest::sha256};
+use crate::{Fallible, SOURCE_LIMIT, digest::sha256, input};
 use lisp_rattle::{Image, Interrupt, Value, app};
 use std::collections::VecDeque;
 use std::fs::{self, File, Metadata, OpenOptions};
@@ -136,7 +136,7 @@ fn read_private(path: &Path, uid: u32, limit: usize) -> Fallible<(String, Stamp)
     if identity(&file.metadata()?, uid)? != expected {
         return Err("file changed during open".into());
     }
-    Ok((console::read(file, limit)?, expected))
+    Ok((input::read(file, limit)?, expected))
 }
 
 pub struct Disk {

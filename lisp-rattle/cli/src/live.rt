@@ -1,6 +1,6 @@
 //! Private demonstration host. Only the owner thread executes Lisp. Each
 //! listener has one IO thread and at most one outstanding request.
-use crate::{SOURCE_LIMIT, console::read, metrics::Metrics};
+use crate::{SOURCE_LIMIT, input::read, metrics::Metrics};
 use lisp_rattle::{Image, Value};
 use std::{
     fs,

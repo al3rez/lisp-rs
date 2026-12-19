@@ -19,6 +19,8 @@ mod console;
 #[cfg(unix)]
 #[path = "../../../../../lisp-rattle/cli/src/control.rt"]
 mod control;
+#[path = "../../../../../lisp-rattle/cli/src/input.rt"]
+mod input;
 #[cfg(unix)]
 #[path = "../../../../../lisp-rattle/cli/src/metrics.rt"]
 mod metrics;

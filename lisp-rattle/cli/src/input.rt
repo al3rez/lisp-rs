@@ -9,19 +9,11 @@ pub fn read(input: impl Read, limit: usize) -> io::Result<String> {
     let mut text = String::new();
     input.take((limit + 1) as u64).read_to_string(&mut text)?;
     if text.len() > limit {
-        return Err(io::Error::other(if limit == SOURCE_LIMIT {
-            "source exceeds 1 MiB"
-        } else {
-            "input too large"
-        }));
+        return Err(io::Error::other(if limit == SOURCE_LIMIT { "source exceeds 1 MiB" } else { "input too large" }));
     }
     Ok(text)
 }
 
 pub fn source(path: &str) -> io::Result<String> {
-    if path == "-" {
-        read(io::stdin(), SOURCE_LIMIT)
-    } else {
-        read(File::open(path)?, SOURCE_LIMIT)
-    }
+    if path == "-" { read(io::stdin(), SOURCE_LIMIT) } else { read(File::open(path)?, SOURCE_LIMIT) }
 }

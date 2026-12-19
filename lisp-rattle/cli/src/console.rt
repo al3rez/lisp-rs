@@ -1,6 +1,6 @@
 //! Shared bounded file input and multiline REPL.
 use crate::Image;
-pub use crate::input::{read,source,SOURCE_LIMIT};
+pub use crate::input::{SOURCE_LIMIT, source};
 use std::io::{self, BufRead, IsTerminal, Read, Write};
 
 pub type Fallible<T> = Result<T, Box<dyn std::error::Error>>;

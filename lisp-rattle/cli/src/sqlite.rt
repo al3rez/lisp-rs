@@ -6,6 +6,9 @@ use std::ptr::{null, null_mut};
 type Handle = *mut u8;
 unsafe extern "C" {
     fn sqlite3_open_v2(path: *const u8, db: *mut Handle, flags: i32, vfs: *const u8) -> i32;
+    fn sqlite3_backup_init(dest: Handle, to: *const u8, source: Handle, from: *const u8) -> Handle;
+    fn sqlite3_backup_step(job: Handle, pages: i32) -> i32;
+    fn sqlite3_backup_finish(job: Handle) -> i32;
     fn sqlite3_close(db: Handle) -> i32;
     fn sqlite3_prepare_v2(
         db: Handle,
@@ -50,19 +53,49 @@ impl Drop for Statement {
 impl Database {
     // The owner pre-opens and checks the file. Never create a missing store.
     pub fn open(file: &str) -> Fallible<Self> {
-        let name = match file {
-            "classic.sqlite3" => b"classic.sqlite3\0".as_slice(),
-            "bazaar.sqlite3" => b"bazaar.sqlite3\0".as_slice(),
-            _ => return Err("invalid database name".into()),
-        };
+        if !matches!(file, "classic.sqlite3" | "bazaar.sqlite3") {
+            return Err("invalid database name".into());
+        }
+        Self::connect(file, 2)
+    }
+
+    pub fn reader() -> Fallible<Self> {
+        Self::connect("bazaar.sqlite3", 1)
+    }
+
+    pub fn staging(name: &str) -> Fallible<Self> {
+        Self::connect(name, 2)
+    }
+
+    fn connect(file: &str, access: i32) -> Fallible<Self> {
+        let name = std::ffi::CString::new(file)?;
         let mut raw = null_mut();
-        // READWRITE | NOFOLLOW. The name is fixed and NUL terminated.
-        let status = unsafe { sqlite3_open_v2(name.as_ptr(), &mut raw, 2 | 0x01000000, null()) };
+        // READONLY or READWRITE with NOFOLLOW, never CREATE.
+        let status =
+            unsafe { sqlite3_open_v2(name.as_ptr().cast(), &mut raw, access | 0x01000000, null()) };
         let db = Self(raw);
         if status != 0 || raw.is_null() {
             return Err("cannot open store".into());
         }
         Ok(db)
+    }
+
+    pub fn copy_to(&self, dest: &Self) -> Fallible<()> {
+        let main = b"main\0".as_ptr();
+        // Distinct handles owned by this thread. Finish every initialized
+        // backup, including on busy, full disk and other step errors.
+        unsafe {
+            let job = sqlite3_backup_init(dest.0, main, self.0, main);
+            if job.is_null() {
+                return Err("cannot start snapshot".into());
+            }
+            let step = sqlite3_backup_step(job, -1);
+            let end = sqlite3_backup_finish(job);
+            if step != 101 || end != 0 {
+                return Err("incomplete snapshot".into());
+            }
+        }
+        Ok(())
     }
 
     pub fn run(&self, sql: &'static str, args: &[&str]) -> Fallible<Option<String>> {

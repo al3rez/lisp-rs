@@ -253,6 +253,7 @@ pub fn parameters(form: &str) -> Result<Vec<(String, String)>, Response> {
     Ok(fields)
 }
 
+#[derive(Clone)]
 pub struct Asset {
     version: String,
     mime: &'static str,

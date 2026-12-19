@@ -1,4 +1,4 @@
-//! One-shot SHA-256 for bounded local files (RFC 6234, sections 4–6).
+//! SHA-256 for local files and application data (RFC 6234, sections 4–6).
 //! The restore digest must come from a separate trusted record.
 const K: [u32; 64] = [
     0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
@@ -54,21 +54,50 @@ pub fn sha256(text: &str) -> String {
     bytes_sha256(text.as_bytes())
 }
 
+const INITIAL: [u32; 8] = [
+    0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+];
 pub fn bytes_sha256(input: &[u8]) -> String {
-    let mut state = [
-        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
-        0x5be0cd19,
-    ];
+    let mut state = INITIAL;
     let mut chunks = input.chunks_exact(64);
     for bytes in &mut chunks {
         block(&mut state, bytes);
     }
-    let tail = chunks.remainder();
+    finish(state, chunks.remainder(), input.len() as u64)
+}
+
+// Backups can exceed the image heap. Hash one fixed-size buffer at a time.
+#[allow(dead_code)]
+pub fn file_sha256(file: &mut std::fs::File) -> std::io::Result<String> {
+    use std::io::Read;
+    let length = file.metadata()?.len();
+    let mut left = length;
+    let mut state = INITIAL;
+    let mut buf = [0u8; 16384];
+    while left >= buf.len() as u64 {
+        file.read_exact(&mut buf)?;
+        for bytes in buf.chunks_exact(64) {
+            block(&mut state, bytes)
+        }
+        left -= buf.len() as u64;
+    }
+    file.read_exact(&mut buf[..left as usize])?;
+    let mut chunks = buf[..left as usize].chunks_exact(64);
+    for bytes in &mut chunks {
+        block(&mut state, bytes)
+    }
+    if file.read(&mut [0])? != 0 {
+        return Err(std::io::Error::other("file grew during verification"));
+    }
+    Ok(finish(state, chunks.remainder(), length))
+}
+
+fn finish(mut state: [u32; 8], tail: &[u8], length: u64) -> String {
     let mut padding = [0u8; 128];
     let end = if tail.len() < 56 { 64 } else { 128 };
     padding[..tail.len()].copy_from_slice(tail);
     padding[tail.len()] = 128;
-    padding[end - 8..end].copy_from_slice(&((input.len() as u64) * 8).to_be_bytes());
+    padding[end - 8..end].copy_from_slice(&length.wrapping_mul(8).to_be_bytes());
     for bytes in padding[..end].chunks_exact(64) {
         block(&mut state, bytes);
     }

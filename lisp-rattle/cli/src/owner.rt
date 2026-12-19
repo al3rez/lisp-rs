@@ -42,11 +42,19 @@ pub fn accept(listener: &UnixListener) -> io::Result<UnixStream> {
 
 pub fn listen(
     listener: UnixListener,
+    run: impl FnMut(&str) -> crate::Fallible<String>,
+) -> crate::Fallible<()> {
+    listen_limit(listener, crate::SOURCE_LIMIT, run)
+}
+
+pub fn listen_limit(
+    listener: UnixListener,
+    limit: usize,
     mut run: impl FnMut(&str) -> crate::Fallible<String>,
 ) -> crate::Fallible<()> {
     loop {
         let mut peer = accept(&listener)?;
-        match receive(&mut peer) {
+        match receive(&mut peer, limit) {
             Ok(command) => {
                 let reply = match run(&command) {
                     Ok(answer) => format!("ok {answer}\n"),
@@ -69,7 +77,7 @@ pub fn remaining(start: std::time::Instant) -> io::Result<Duration> {
         .ok_or_else(|| io::Error::other("owner IO timeout"))
 }
 
-fn receive(peer: &mut UnixStream) -> io::Result<String> {
+fn receive(peer: &mut UnixStream, limit: usize) -> io::Result<String> {
     use std::io::Read;
     let start = std::time::Instant::now();
     let mut bytes = Vec::new();
@@ -80,7 +88,7 @@ fn receive(peer: &mut UnixStream) -> io::Result<String> {
         if n == 0 {
             return String::from_utf8(bytes).map_err(|_| io::Error::other("invalid UTF-8"));
         }
-        if bytes.len() + n > crate::SOURCE_LIMIT {
+        if bytes.len() + n > limit {
             return Err(io::Error::other("command too large"));
         }
         bytes.extend_from_slice(&chunk[..n]);

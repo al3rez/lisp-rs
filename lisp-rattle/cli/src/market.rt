@@ -1,4 +1,4 @@
-//! Native mock Bazaar storefront. Only the owner reads the private database.
+//! Native mock Bazaar storefront. Only the image owner writes the private database.
 //! Customer-supplied input is always bound, never used as SQL or a filename.
 use crate::{
     Database, Fallible, Store, digest, sale, stamp,
@@ -18,6 +18,9 @@ use std::{collections::BTreeMap, fs, io::Read};
 
 pub struct Market {
     pub theme: Theme,
+    bindings: Image,
+    editor_css: Vec<u8>,
+    pub assets: String,
     pub attempts: crate::identity::Attempts,
     pub version: i64,
     pub files: BTreeMap<String, Asset>,
@@ -37,8 +40,8 @@ fn read(path: &str, max: usize) -> Fallible<Vec<u8>> {
     Ok(bytes)
 }
 
-fn validate_mock(store: &Store, origin: &str) -> Fallible<()> {
-    let cfg = Value::from_json(&String::from_utf8(read("bazaar.json", 65536)?)?)?;
+pub fn validate_mock(db: &Database, origin: &str, config: &str) -> Fallible<()> {
+    let cfg = Value::from_json(config)?;
     let raw = get(&cfg, "public_url")?;
     let raw = raw.strip_suffix('/').unwrap_or(raw);
     let (scheme, authority) = origin.split_once("://").ok_or("invalid origin")?;
@@ -50,7 +53,7 @@ fn validate_mock(store: &Store, origin: &str) -> Fallible<()> {
         return Err("expected the configured mock Bazaar origin".into());
     }
     let secret = |path: &str, prefix: &str| -> Fallible<String> {
-        stamp(path, store.uid)?;
+        stamp(path, crate::geteuid())?;
         let value = String::from_utf8(read(path, 128)?)?;
         if !value
             .strip_prefix(prefix)
@@ -63,11 +66,7 @@ fn validate_mock(store: &Store, origin: &str) -> Fallible<()> {
     let key = secret("mock-stripe.key", "sk_test_mock_")?;
     let hook = secret("mock-webhook.secret", "whsec_mock_")?;
     let binding = digest::sha256(&format!("{key}\n{hook}\n{origin}"));
-    if store
-        .db
-        .one("SELECT binding FROM mock_config WHERE id=1", &[])?
-        != binding
-    {
+    if db.one("SELECT binding FROM mock_config WHERE id=1", &[])? != binding {
         return Err("mock origin or credentials changed".into());
     }
     Ok(())
@@ -91,10 +90,25 @@ pub struct Shop<'a> {
     theme: &'a mut Theme,
 }
 
+pub fn config() -> Fallible<String> {
+    Ok(String::from_utf8(read("bazaar.json", 65536)?)?)
+}
+
 impl Market {
     pub fn open(store: &Store, assets: &str, origin: &str) -> Fallible<Self> {
-        validate_mock(store, origin)?;
-        let db = &store.db;
+        let site = Self::inspect(&store.db, assets, origin, &config()?, true)?;
+        site.expire(store)?;
+        Ok(site)
+    }
+
+    pub fn inspect(
+        db: &Database,
+        assets: &str,
+        origin: &str,
+        config: &str,
+        serving: bool,
+    ) -> Fallible<Self> {
+        validate_mock(db, origin, config)?;
         let version = db
             .one("SELECT version FROM live WHERE id=1", &[])?
             .parse::<i64>()?;
@@ -102,20 +116,26 @@ impl Market {
             "SELECT source FROM releases WHERE version=?",
             &[&version.to_string()],
         )?;
-        let site = Self::load(assets, origin, &source, version)?;
+        let site = Self::load(assets, origin, &source, version, serving)?;
+        crate::operations::check_release(db, version, &site.theme)?;
         sale::validate(db, origin)?;
-        site.expire(store)?;
         Ok(site)
     }
 
     pub fn seed(assets: &str, origin: &str) -> Fallible<String> {
         let source =
             String::from_utf8(read(&format!("{assets}/theme.lisp"), crate::SOURCE_LIMIT)?)?;
-        Self::load(assets, origin, &source, 1)?;
+        Self::load(assets, origin, &source, 1, false)?;
         Ok(source)
     }
 
-    fn load(assets: &str, origin: &str, source: &str, version: i64) -> Fallible<Self> {
+    fn load(
+        assets: &str,
+        origin: &str,
+        source: &str,
+        version: i64,
+        serving: bool,
+    ) -> Fallible<Self> {
         let mut image = Image::new();
         let mut files = BTreeMap::new();
         for (key, name) in [("assets/hero", "fieldwork"), ("assets/wares", "wares")] {
@@ -130,29 +150,30 @@ impl Market {
             );
         }
         let mime = "text/css; charset=utf-8";
-        install_checkout_css(
-            Asset::install(
-                &mut files,
-                "/assets/admin.css",
-                mime,
-                read(&format!("{assets}/assets/admin.css"), 1024 * 1024)?,
-            ),
-            image
-                .lookup("assets/hero")
-                .and_then(Value::as_str)
-                .ok_or("missing hero")?
-                .to_owned(),
-        )?;
-        let draft = Draft::compile(image, source, version)?;
-        let css = Asset::install(&mut files, "theme.css", mime, draft.css.as_bytes().to_vec());
-        let mut stylesheet = draft.css.as_bytes().to_vec();
-        stylesheet.push(b'\n');
-        stylesheet.extend(read(&format!("{assets}/assets/design.css"), 1024 * 1024)?);
-        let design = Asset::install(&mut files, "/admin/design.css", mime, stylesheet);
-        let theme = draft.finish(&css, &design)?;
+        let admin = Asset::install(
+            &mut files,
+            "/assets/admin.css",
+            mime,
+            read(&format!("{assets}/assets/admin.css"), 1024 * 1024)?,
+        );
+        if serving {
+            install_checkout_css(
+                admin,
+                image
+                    .lookup("assets/hero")
+                    .and_then(Value::as_str)
+                    .ok_or("missing hero")?
+                    .to_owned(),
+            )?;
+        }
+        let editor_css = read(&format!("{assets}/assets/design.css"), 1024 * 1024)?;
+        let theme = Self::compile(image.clone(), &editor_css, &mut files, source, version)?;
         let sample = String::from_utf8(read(&format!("{assets}/summer.lisp"), 65536)?)?;
         let site = Self {
             sample,
+            assets: assets.to_owned(),
+            bindings: image,
+            editor_css,
             attempts: Default::default(),
             theme,
             version,
@@ -161,6 +182,40 @@ impl Market {
             origin: origin.to_owned(),
         };
         Ok(site)
+    }
+
+    fn compile(
+        image: Image,
+        editor_css: &[u8],
+        files: &mut BTreeMap<String, Asset>,
+        source: &str,
+        version: i64,
+    ) -> Fallible<Theme> {
+        let mime = "text/css; charset=utf-8";
+        let draft = Draft::compile(image, source, version)?;
+        let css = Asset::install(files, "theme.css", mime, draft.css.as_bytes().to_vec());
+        let mut stylesheet = draft.css.as_bytes().to_vec();
+        stylesheet.push(b'\n');
+        stylesheet.extend_from_slice(editor_css);
+        let design = Asset::install(files, "/admin/design.css", mime, stylesheet);
+        let theme = draft.finish(&css, &design)?;
+        Ok(theme)
+    }
+
+    pub fn candidate(
+        &self,
+        source: &str,
+        version: i64,
+    ) -> Fallible<(Theme, BTreeMap<String, Asset>)> {
+        let mut files = self.files.clone();
+        let theme = Self::compile(
+            self.bindings.clone(),
+            &self.editor_css,
+            &mut files,
+            source,
+            version,
+        )?;
+        Ok((theme, files))
     }
 
     pub fn expire(&self, store: &Store) -> Fallible<()> {

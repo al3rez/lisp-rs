@@ -1,0 +1,98 @@
+//! Administrative commands on the private owner socket. No HTTP exposure.
+use crate::{
+    Database, Fallible, Store,
+    market::{self, Market},
+    sale,
+};
+use lisp_rattle::{
+    release::{self, Command},
+    theme::Theme,
+};
+
+pub fn check_release(db: &Database, version: i64, theme: &Theme) -> Fallible<()> {
+    if version<1 || db.one("SELECT version FROM live WHERE id=1",&[])?!=version.to_string()
+        || db.one("SELECT count(*)=min(32,?1+0) AND min(version)=max(1,?1-31) AND max(version)=?1+0 FROM releases", &[&version.to_string()])? != "1" {
+        return Err("inconsistent release history".into())
+    }
+    if !theme.design && db.run("SELECT 1 FROM designs LIMIT 1", &[])?.is_some() {
+        return Err("release must support active store designs".into());
+    }
+    for (sql, names) in [
+        (
+            "SELECT DISTINCT json_quote(theme) FROM stores LIMIT 25",
+            &theme.themes,
+        ),
+        (
+            "SELECT DISTINCT json_quote(accent) FROM stores LIMIT 25",
+            &theme.accents,
+        ),
+        (
+            "SELECT DISTINCT json_quote(art) FROM products LIMIT 25",
+            &theme.arts,
+        ),
+    ] {
+        for name in db.values(sql, &[], 24)? {
+            if !names.iter().any(|s| Some(s.as_str()) == name.as_str()) {
+                return Err("release removes an option in use".into());
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn control(store: &Store, site: &mut Market, command: &str) -> Fallible<String> {
+    store.check()?;
+    let db = &store.db;
+    let (expected,source)=match release::parse(command)? {
+        Command::Status=>return db.one("SELECT json_object('version',version,'engine_source','lisp-rattle',
+            'renderer',json_object('mode','embedded'),'host','classic_store',
+            'stores',(SELECT count(*) FROM stores),'products',(SELECT count(*) FROM products),
+            'paid_orders',(SELECT count(*) FROM orders WHERE status='paid'),
+            'pending_orders',(SELECT count(*) FROM orders WHERE status='pending'),
+            'unresolved',(SELECT json_object('count',count(*),'oldest_seconds',unixepoch()-min(created),
+                'orders',json((SELECT json_group_array(json_object('order',id,'failures',retry_count,'retry_at',retry_after))
+                FROM (SELECT * FROM orders WHERE retry_count>0 AND (status='pending' OR refund_sync=1) ORDER BY created,id LIMIT 20))))
+                FROM orders WHERE retry_count>0 AND (status='pending' OR refund_sync=1)))
+            FROM live WHERE id=1 AND version=?",&[&site.version.to_string()]),
+        Command::Probe=>{
+            market::validate_mock(db,&site.origin,&market::config()?)?;
+            if db.one("PRAGMA quick_check(1)",&[])? != "ok" {return Err("store integrity error".into())}
+            sale::validate(db,&site.origin)?;
+            check_release(db,site.version,&site.theme)?;
+            let name=format!(".probe-{}",crate::token()?);
+            crate::install(&name,"ready")?;
+            std::fs::remove_file(name)?;
+            store.write(|| Ok(()))?;
+            return Ok(format!(r#"{{"ready":true,"version":{}}}"#,site.version))
+        }
+        Command::Publish(expected,source)=>(expected,source.to_owned()),
+        Command::Rollback(expected,target)=>(expected,db.one("SELECT source FROM releases WHERE version=?",&[&target.to_string()])?),
+        Command::Snapshot(_)=>return Err("snapshot requires backup worker".into()),
+    };
+    let version = release::next_version(site.version, expected)?;
+    if source.len() > crate::SOURCE_LIMIT {
+        return Err("source exceeds 1 MiB".into());
+    }
+    let (theme, files) = site.candidate(&source, version)?;
+    store.write(|| {
+        check_release(db, expected, &theme)?;
+        db.change(
+            "INSERT INTO releases(version,source,created) VALUES(?,?,unixepoch())",
+            &[&version.to_string(), &source],
+        )?;
+        db.change(
+            "UPDATE live SET version=? WHERE id=1 AND version=?",
+            &[&version.to_string(), &expected.to_string()],
+        )?;
+        db.run(
+            "DELETE FROM releases WHERE version<=?",
+            &[&(version - 32).to_string()],
+        )?;
+        Ok(())
+    })?;
+    site.theme = theme;
+    site.files = files;
+    site.version = version;
+    site.designs.clear();
+    Ok(version.to_string())
+}

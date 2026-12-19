@@ -1,0 +1,195 @@
+//! Backups run serially on the private control thread, with an independent
+//! SQLite connection. Restoration never opens the original database.
+use crate::{
+    Database, Fallible, Store, Value, digest, geteuid, install,
+    market::{self, Market},
+    stamp,
+    storefront::Shop,
+    token,
+};
+use std::{
+    fs::{self, File, OpenOptions},
+    io::{self, Read},
+    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
+    path::Path,
+};
+
+struct Stage(String);
+impl Stage {
+    fn create() -> Fallible<(Self, File)> {
+        let name = format!(".backup-{}", token()?);
+        let file = OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .open(&name)?;
+        Ok((Self(name), file))
+    }
+    fn publish(self, name: &str) -> Fallible<()> {
+        stamp(&self.0, geteuid())?;
+        File::open(&self.0)?.sync_all()?;
+        // link fails if any file or symlink already occupies the final name.
+        fs::hard_link(&self.0, name)?;
+        fs::remove_file(&self.0)?;
+        File::open(".")?.sync_all()?;
+        Ok(())
+    }
+}
+impl Drop for Stage {
+    fn drop(&mut self) {
+        for suffix in ["", "-journal", "-wal", "-shm"] {
+            let _ = fs::remove_file(format!("{}{suffix}", self.0));
+        }
+    }
+}
+
+fn validate(db: &Database, assets: &str, origin: &str, config: &str) -> Fallible<i64> {
+    db.run("PRAGMA trusted_schema=OFF", &[])?;
+    if db.one("PRAGMA user_version", &[])? != "3"
+        || db.one("PRAGMA integrity_check(1)", &[])? != "ok"
+        || db.one(
+            "SELECT type FROM sqlite_schema WHERE name='classic_sessions'",
+            &[],
+        )? != "table"
+    {
+        return Err("invalid snapshot".into());
+    }
+    db.run(
+        "SELECT data FROM classic_sessions WHERE token=? AND expires>unixepoch() LIMIT 0",
+        &[""],
+    )?;
+    Shop::load(&format!("{assets}/classic"), None)?;
+    Ok(Market::inspect(db, assets, origin, config, false)?.version)
+}
+
+pub fn worker(
+    store: &Store,
+    site: &Market,
+) -> Fallible<impl Fn(&str) -> Fallible<String> + Send + 'static> {
+    let (root, directory, name, uid, file, lock) = (
+        store.root.clone(),
+        store.directory,
+        store.name,
+        store.uid,
+        store.file,
+        store.lock.try_clone()?,
+    );
+    let (assets, origin) = (site.assets.clone(), site.origin.clone());
+    Ok(move |label: &str| {
+        let target = lisp_rattle::release::snapshot_name(label)?;
+        if fs::symlink_metadata(&target).is_ok() {
+            return Err("snapshot exists".into());
+        }
+        if stamp(name, uid)? != file {
+            return Err("store changed".into());
+        }
+        let source = Store {
+            db: Database::reader()?,
+            root: root.clone(),
+            directory,
+            name,
+            uid,
+            file,
+            lock: lock.try_clone()?,
+        };
+        source.check()?;
+        let (stage, empty) = Stage::create()?;
+        drop(empty);
+        let copy = Database::staging(&stage.0)?;
+        source.db.copy_to(&copy)?;
+        // The artifact must stand alone, including after a crash of the writer.
+        if copy.one("PRAGMA journal_mode=DELETE", &[])? != "delete" {
+            return Err("cannot seal snapshot".into());
+        }
+        let version = validate(&copy, &assets, &origin, &market::config()?)?;
+        drop(copy);
+        let digest = digest::file_sha256(&mut File::open(&stage.0)?)?;
+        source.check()?;
+        let path = root.join(&target);
+        let reply = lisp_rattle::page_data::object([
+            (
+                "path",
+                Value::string(path.to_str().ok_or("expected UTF-8 directory")?),
+            ),
+            ("version", Value::int(version)),
+            ("sha256", Value::string(&digest)),
+        ])
+        .to_json()?;
+        stage.publish(&target)?;
+        Ok(reply)
+    })
+}
+
+// Check the opened descriptor as well as the path. Reject symlinks, devices,
+// shared files and group/world-readable credentials or customer data.
+fn private(path: &Path) -> Fallible<File> {
+    let stamp = stamp(path.to_str().ok_or("expected UTF-8 path")?, geteuid())?;
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(if std::env::consts::OS == "macos" {
+            0x104
+        } else {
+            0x20800
+        })
+        .open(path)?;
+    let m = file.metadata()?;
+    if stamp != (m.dev(), m.ino()) {
+        return Err("restore input changed".into());
+    }
+    Ok(file)
+}
+
+pub fn restore(
+    assets: &str,
+    snapshot: &str,
+    expected: &str,
+    credentials: &str,
+    dir: &str,
+    origin: &str,
+) -> Fallible<()> {
+    let assets = fs::canonicalize(assets)?;
+    let assets = assets.to_str().ok_or("expected UTF-8 assets path")?;
+    let mut input = private(Path::new(snapshot))?;
+    let folder = fs::symlink_metadata(credentials)?;
+    if !folder.is_dir() || folder.uid() != geteuid() || folder.mode() & 0o777 != 0o700 {
+        return Err("expected private credential directory".into());
+    }
+    let read = |name: &str, limit: u64| -> Fallible<String> {
+        let mut value = String::new();
+        private(&Path::new(credentials).join(name))?
+            .take(limit + 1)
+            .read_to_string(&mut value)?;
+        if value.len() as u64 > limit {
+            return Err("oversized restore input".into());
+        }
+        Ok(value)
+    };
+    let config = read("bazaar.json", 65536)?;
+    let key = read("mock-stripe.key", 128)?;
+    let hook = read("mock-webhook.secret", 128)?;
+    fs::DirBuilder::new().mode(0o700).create(dir)?;
+    std::env::set_current_dir(dir)?;
+    let (stage, mut output) = Stage::create()?;
+    io::copy(&mut input, &mut output)?;
+    output.sync_all()?;
+    drop(output);
+    if digest::file_sha256(&mut File::open(&stage.0)?)? != expected {
+        return Err("snapshot digest mismatch".into());
+    }
+    install("mock-stripe.key", &key)?;
+    install("mock-webhook.secret", &hook)?;
+    let db = Database::staging(&stage.0)?;
+    let version = validate(&db, assets, origin, &config)?;
+    if db.one("PRAGMA journal_mode=WAL", &[])? != "wal" {
+        return Err("WAL unavailable".into());
+    }
+    drop(db);
+    stage.publish("bazaar.sqlite3")?;
+    install("bazaar.initialized", "")?;
+    File::open(".")?.sync_all()?;
+    install("bazaar.json", &config)?;
+    File::open(".")?.sync_all()?;
+    File::open("..")?.sync_all()?;
+    println!("{version}");
+    Ok(())
+}

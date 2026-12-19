@@ -3,11 +3,13 @@
 //! Password computation and socket I/O stay on the responder threads.
 mod admin;
 mod auth;
+mod backup;
 mod identity;
 use lisp_rattle::{forms::clean, merchant::slug_ok, pages::field};
 mod design;
 mod digest;
 mod market;
+mod operations;
 mod owner;
 mod sale;
 mod schema;
@@ -438,17 +440,37 @@ fn serve(
             }
         })?;
     }
-    if store.name == "classic.sqlite3" {
-        let socket = owner::bind("classic-control.sock")?;
+    if bazaar || store.name == "classic.sqlite3" {
+        let socket = owner::bind(if bazaar {
+            "control.sock"
+        } else {
+            "classic-control.sock"
+        })?;
         let queue = send.clone();
+        let backup = market
+            .as_ref()
+            .map(|site| backup::worker(&store, site))
+            .transpose()?;
         thread::Builder::new().spawn(move || {
-            let _ = owner::listen(socket, |command| {
+            let forward = |command: &str| -> Fallible<String> {
+                if let Some(snapshot) = &backup {
+                    if let Ok(lisp_rattle::release::Command::Snapshot(label)) =
+                        lisp_rattle::release::parse(command)
+                    {
+                        return snapshot(label);
+                    }
+                }
                 let (tx, rx) = sync_channel(1);
                 queue
                     .send(Job::Control(command.to_owned(), tx))
                     .map_err(|_| "owner stopped")?;
                 Ok(rx.recv().map_err(|_| "outcome unknown")??)
-            });
+            };
+            let _ = if bazaar {
+                owner::listen_limit(socket, SOURCE_LIMIT + 128, forward)
+            } else {
+                owner::listen(socket, forward)
+            };
             std::process::exit(1)
         })?;
     }
@@ -515,7 +537,11 @@ fn serve(
             }
             Job::Request(r, t, tx) => (r, t, tx),
             Job::Control(cmd, tx) => {
-                let _ = tx.send(control(&store, &mut shop, &cmd).map_err(|e| e.to_string()));
+                let result = match market.as_mut() {
+                    Some(site) => operations::control(&store, site, &cmd),
+                    None => control(&store, &mut shop, &cmd),
+                };
+                let _ = tx.send(result.map_err(|e| e.to_string()));
                 continue;
             }
         };
@@ -539,6 +565,8 @@ fn serve(
 fn run() -> Fallible<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     match args.as_slice() {
+        [op, assets,snapshot,digest,credentials,dir,origin] if op=="restore-bazaar" && storefront::valid_origin(origin)=>
+            backup::restore(assets,snapshot,digest,credentials,dir,origin),
         [op, dir] if op == "init" => {
             Store::open(dir, Open::NewClassic)?;
             Ok(())
@@ -585,7 +613,7 @@ fn run() -> Fallible<()> {
             serve(shop, store, origin,market)
         }
         _ => {
-            Err("usage: classic_store init NEW_DIR | init-bazaar BAZAAR_ASSETS NEW_DIR ORIGIN | serve CLASSIC_ASSETS STORE_DIR ORIGIN | bazaar BAZAAR_ASSETS STORE_DIR ORIGIN".into())
+            Err("usage: classic_store restore-bazaar BAZAAR_ASSETS SNAPSHOT SHA256 CREDENTIALS_DIR NEW_DIR ORIGIN | init NEW_DIR | init-bazaar BAZAAR_ASSETS NEW_DIR ORIGIN | serve CLASSIC_ASSETS STORE_DIR ORIGIN | bazaar BAZAAR_ASSETS STORE_DIR ORIGIN".into())
         }
     }
 }

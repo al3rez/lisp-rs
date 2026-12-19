@@ -122,6 +122,11 @@ with subprocess.Popen([{str(worker)!r}, "renderer"], stdin=subprocess.PIPE, stdo
             assert state(file) == (0, 1, 0, 1, 0, 0)
     with running():
         assert state(file) == (1, 0, 0, 0, 1, 0)
+    # Downgrade expiry restored inventory but left a marker. Do not restock twice.
+    with closing(sqlite3.connect(file)) as db, db:
+        db.execute("INSERT INTO mock_handoffs VALUES(1,hex(zeroblob(32)))")
+    with running():
+        assert state(file) == (1, 0, 0, 0, 1, 0)
         assert "Cup" in request("/s/clay/cart", cookie)[0]
         # Reject an incorrect provider calculation. Stock is immediately usable.
         fault.write_text("wrong")
@@ -145,6 +150,21 @@ with subprocess.Popen([{str(worker)!r}, "renderer"], stdin=subprocess.PIPE, stdo
         assert "Pay $15.00" in request(link)[0]
         assert request(checkout, "", body, 303)[2] == "/s/clay/cart"
         assert control("status")["renderer"]["start_checks"] == 0
+    # Reproduce the pre-handoff host dying after the ledger commit. A
+    # mismatched provider record must fail closed, even after tentative repair.
+    with closing(sqlite3.connect(file)) as db, db:
+        db.execute("UPDATE orders SET session=NULL WHERE status='pending'")
+        db.execute("DROP TABLE mock_handoffs")
+        db.execute("UPDATE mock_sessions SET body=json_set(body,'$.amount_total',1499)")
+    result = subprocess.run([host, "bazaar", "-", directory, str(port)], capture_output=True,
+                            env=dict(os.environ, LISP_RATTLE_RENDERER=str(proxy)), timeout=15)
+    assert result.returncode != 0 and b"mock checkout history does not match orders" in result.stderr
+    with closing(sqlite3.connect(file)) as db, db:
+        assert db.execute("SELECT session FROM orders WHERE status='pending'").fetchone() == (None,)
+        db.execute("UPDATE mock_sessions SET body=json_set(body,'$.amount_total',1500)")
+    with running():
+        assert state(file) == (0, 0, 1, 1, 3, 0)
+        assert link in request(checkout, cookie, body, 409)[0]
         address = dict(email="buyer@example.test", name="Buyer", line1="1 Main", city="Portland",
                        postal="97205", country="US", card="4242 4242 4242 4242")
         receipt = request(link, body=urllib.parse.urlencode(address), status=303)[2]
@@ -154,7 +174,7 @@ with subprocess.Popen([{str(worker)!r}, "renderer"], stdin=subprocess.PIPE, stdo
     with running():
         assert state(file) == (0, 0, 1, 0, 3, 1)
         request(link, status=410)
-    print("Interrupted checkout, wrong worker total, aborted ledger insert, resumed redirect and single payment passed")
+    print("Interrupted checkout, wrong worker total, aborted ledger insert, upgrade, rollback, resumed redirect and single payment passed")
 
 
 def state(file):

@@ -58,6 +58,48 @@ pub(super) fn validate(db: &Connection) -> Result<()> {
     Ok(())
 }
 
+// Pre-handoff hosts could commit a provider session before attaching it,
+// or expire a newer reservation during rollback. Repair only those two
+// unambiguous states. Normal reconciliation still owns all settlement.
+fn recover_history(db: &Connection, public: &str) -> Result<()> {
+    db.execute(
+        "DELETE FROM mock_handoffs WHERE order_id IN (
+            SELECT o.id FROM orders o WHERE o.status='expired' AND o.session IS NULL
+              AND NOT EXISTS(SELECT 1 FROM mock_sessions s WHERE s.idem='bazaar-checkout-' || o.token)
+        )",
+        [],
+    )?;
+    db.execute(
+        "UPDATE orders AS o SET session=s.id FROM mock_sessions s, stores shop
+         WHERE o.status='pending' AND o.session IS NULL AND o.store=shop.id
+           AND s.idem='bazaar-checkout-' || o.token
+           AND s.id GLOB 'cs_test_mock_?*' AND length(s.id)<=255 AND s.id NOT GLOB '*[^a-zA-Z0-9_]*'
+           AND json_extract(s.body,'$.client_reference_id')=CAST(o.id AS TEXT)
+           AND json_extract(s.body,'$.metadata.store')=shop.slug
+           AND json_extract(s.body,'$.expires_at')=o.expires
+           AND json_extract(s.body,'$.currency')='usd'
+           AND json_extract(s.body,'$.url')=?1 || '/mock-stripe/pay/' || s.id
+           AND json_extract(s.body,'$.success_url')=?1 || '/s/' || shop.slug || '/order/' || o.token || '?session_id={CHECKOUT_SESSION_ID}'
+           AND json_extract(s.body,'$.cancel_url')=?1 || '/s/' || shop.slug || '/cancelled/' || o.token
+           AND ((json_extract(s.body,'$.status') IN ('open','expired')
+                 AND json_extract(s.body,'$.payment_status')='unpaid' AND s.intent IS NULL)
+             OR (json_extract(s.body,'$.status')='complete'
+                 AND json_extract(s.body,'$.payment_status')='paid' AND s.intent GLOB 'pi_?*'))",
+        [public],
+    )?;
+    fail_if!(
+        db.prepare(
+            "SELECT 1 FROM orders o JOIN mock_sessions s ON s.idem='bazaar-checkout-' || o.token
+                    WHERE o.status='pending' AND o.session IS NOT s.id"
+        )?
+        .exists([])?,
+        "ambiguous legacy mock checkout"
+    );
+    // Also verify the session ID, token, amount, intent and marker absence
+    // before the repair transaction can commit.
+    validate(db)
+}
+
 impl Mock {
     fn lock(&self) -> Result<std::sync::MutexGuard<'_, Connection>> {
         let db = self.db.lock().map_err(|_| "mock lock poisoned")?;
@@ -90,7 +132,9 @@ impl Mock {
         let binding = super::sha256(&format!("{key}\n{webhook}\n{public}"));
         if let Some(saved) = configured {
             fail_if!(!super::same(&saved, &binding), "mock origin or credentials changed");
-            validate(&db)?;
+            let tx = db.transaction()?;
+            recover_history(&tx, public)?;
+            tx.commit()?;
         } else {
             // Copy the legacy simulator once. A crash leaves both tables and the
             // completion marker uncommitted. Never re-import over a restored snapshot.
@@ -115,7 +159,7 @@ impl Mock {
                 }
             }
             tx.execute("INSERT INTO mock_config VALUES(1,?)", [binding])?;
-            validate(&tx)?;
+            recover_history(&tx, public)?;
             tx.commit()?;
         }
         // No previous worker is still running while the directory lock is

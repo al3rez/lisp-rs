@@ -74,7 +74,9 @@ def test(folder, binary, host=None):
     with start(root):
         assert (root / "control.sock").stat().st_mode & 0o777 == 0o600
         assert json.loads(cli("probe")) == dict(ready=True, version=1)
-        assert json.loads(cli("status"))["products"] == 4
+        status = json.loads(cli("status"))
+        assert status["products"] == 4
+        assert status["unresolved"] == {"count": 0, "oldest_seconds": None, "orders": []}
         for bad in ["(def broken", source.replace('"wave" ', '"cloud" ', 1),
                     source.replace("(def design-api 1)", "(def design-api 0)")]:
             command(root, "PUBLISH 1\n" + bad, False)
@@ -90,6 +92,10 @@ def test(folder, binary, host=None):
         pay = request(root, url, checkout, cookie, confirmation)[0]["Location"]
         assert pay.startswith("/mock-stripe/pay/")
         assert json.loads(command(root, "STATUS"))["pending_orders"] == 1
+        sql("UPDATE orders SET retry_count=2, retry_after=50")
+        pending = json.loads(cli("status"))["unresolved"]
+        assert pending["count"] == 1 and pending["orders"] == [{"order": 1, "failures": 2, "retry_at": 50}]
+        sql("UPDATE orders SET retry_count=0, retry_after=0")
         (root / "snapshot-link.sqlite3").symlink_to("absent")
         for label in ["../unsafe", "link", "X" * 65]:
             command(root, "SNAPSHOT " + label, False)

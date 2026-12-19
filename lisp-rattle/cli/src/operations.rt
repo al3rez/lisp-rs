@@ -49,10 +49,10 @@ const STATUS: &str = "SELECT json_object('version',version,'engine_source','lisp
             'stores',(SELECT count(*) FROM stores),'products',(SELECT count(*) FROM products),
             'paid_orders',(SELECT count(*) FROM orders WHERE status='paid'),
             'pending_orders',(SELECT count(*) FROM orders WHERE status='pending'),
-            'unresolved',(SELECT json_object('count',count(*),'oldest_seconds',unixepoch()-min(created),
+            'unresolved',json((SELECT json_object('count',count(*),'oldest_seconds',unixepoch()-min(created),
                 'orders',json((SELECT json_group_array(json_object('order',id,'failures',retry_count,'retry_at',retry_after))
                 FROM (SELECT * FROM orders WHERE retry_count>0 AND (status='pending' OR refund_sync=1) ORDER BY created,id LIMIT 20))))
-                FROM orders WHERE retry_count>0 AND (status='pending' OR refund_sync=1)))
+                FROM orders WHERE retry_count>0 AND (status='pending' OR refund_sync=1))))
             FROM live WHERE id=1 AND version=?";
 
 pub fn control(store: &Store, site: &mut Market, command: &str) -> Fallible<String> {

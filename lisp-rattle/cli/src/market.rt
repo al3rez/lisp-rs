@@ -90,13 +90,37 @@ pub struct Shop<'a> {
     theme: &'a mut Theme,
 }
 
+pub fn config_at(dir: &std::path::Path) -> Fallible<String> {
+    use std::os::unix::fs::MetadataExt;
+    // Older instances use 0644 for the nonsecret origin and payment mode.
+    // This exception never applies to keys, snapshots or the database.
+    let path = dir.join("bazaar.json");
+    let m = fs::symlink_metadata(&path)?;
+    if !m.is_file() || m.uid() != crate::geteuid() || m.nlink() != 1 || m.mode() & 0o733 != 0o600 {
+        return Err("invalid Bazaar configuration file".into());
+    }
+    let mut value = String::new();
+    fs::File::open(path)?
+        .take(65537)
+        .read_to_string(&mut value)?;
+    if value.len() > 65536 {
+        return Err("oversized Bazaar configuration".into());
+    }
+    Ok(value)
+}
+
 pub fn config() -> Fallible<String> {
-    Ok(String::from_utf8(read("bazaar.json", 65536)?)?)
+    config_at(std::path::Path::new("."))
 }
 
 impl Market {
     pub fn open(store: &Store, assets: &str, origin: &str) -> Fallible<Self> {
         let site = Self::inspect(&store.db, assets, origin, &config()?, true)?;
+        // An offline copy can arrive in rollback-journal mode. Online
+        // snapshot readers must never prevent writer commits.
+        if store.db.one("PRAGMA journal_mode=WAL", &[])? != "wal" {
+            return Err("WAL unavailable".into());
+        }
         site.expire(store)?;
         Ok(site)
     }

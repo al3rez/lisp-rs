@@ -164,7 +164,7 @@ pub fn restore(
         }
         Ok(value)
     };
-    let config = read("bazaar.json", 65536)?;
+    let config = market::config_at(Path::new(credentials))?;
     let key = read("mock-stripe.key", 128)?;
     let hook = read("mock-webhook.secret", 128)?;
     fs::DirBuilder::new().mode(0o700).create(dir)?;

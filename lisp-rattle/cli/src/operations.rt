@@ -10,9 +10,13 @@ use lisp_rattle::{
 };
 
 pub fn check_release(db: &Database, version: i64, theme: &Theme) -> Fallible<()> {
-    if version<1 || db.one("SELECT version FROM live WHERE id=1",&[])?!=version.to_string()
-        || db.one("SELECT count(*)=min(32,?1+0) AND min(version)=max(1,?1-31) AND max(version)=?1+0 FROM releases", &[&version.to_string()])? != "1" {
-        return Err("inconsistent release history".into())
+    let history = "SELECT count(*)=min(32,?1+0) AND min(version)=max(1,?1-31)
+                   AND max(version)=?1+0 FROM releases";
+    if version < 1
+        || db.one("SELECT version FROM live WHERE id=1", &[])? != version.to_string()
+        || db.one(history, &[&version.to_string()])? != "1"
+    {
+        return Err("inconsistent release history".into());
     }
     if !theme.design && db.run("SELECT 1 FROM designs LIMIT 1", &[])?.is_some() {
         return Err("release must support active store designs".into());
@@ -40,11 +44,7 @@ pub fn check_release(db: &Database, version: i64, theme: &Theme) -> Fallible<()>
     Ok(())
 }
 
-pub fn control(store: &Store, site: &mut Market, command: &str) -> Fallible<String> {
-    store.check()?;
-    let db = &store.db;
-    let (expected,source)=match release::parse(command)? {
-        Command::Status=>return db.one("SELECT json_object('version',version,'engine_source','lisp-rattle',
+const STATUS: &str = "SELECT json_object('version',version,'engine_source','lisp-rattle',
             'renderer',json_object('mode','embedded'),'host','classic_store',
             'stores',(SELECT count(*) FROM stores),'products',(SELECT count(*) FROM products),
             'paid_orders',(SELECT count(*) FROM orders WHERE status='paid'),
@@ -53,21 +53,37 @@ pub fn control(store: &Store, site: &mut Market, command: &str) -> Fallible<Stri
                 'orders',json((SELECT json_group_array(json_object('order',id,'failures',retry_count,'retry_at',retry_after))
                 FROM (SELECT * FROM orders WHERE retry_count>0 AND (status='pending' OR refund_sync=1) ORDER BY created,id LIMIT 20))))
                 FROM orders WHERE retry_count>0 AND (status='pending' OR refund_sync=1)))
-            FROM live WHERE id=1 AND version=?",&[&site.version.to_string()]),
-        Command::Probe=>{
-            market::validate_mock(db,&site.origin,&market::config()?)?;
-            if db.one("PRAGMA quick_check(1)",&[])? != "ok" {return Err("store integrity error".into())}
-            sale::validate(db,&site.origin)?;
-            check_release(db,site.version,&site.theme)?;
-            let name=format!(".probe-{}",crate::token()?);
-            crate::install(&name,"ready")?;
+            FROM live WHERE id=1 AND version=?";
+
+pub fn control(store: &Store, site: &mut Market, command: &str) -> Fallible<String> {
+    store.check()?;
+    let db = &store.db;
+    let (expected, source) = match release::parse(command)? {
+        Command::Status => return db.one(STATUS, &[&site.version.to_string()]),
+        Command::Probe => {
+            market::validate_mock(db, &site.origin, &market::config()?)?;
+            if db.one("PRAGMA journal_mode", &[])? != "wal"
+                || db.one("PRAGMA quick_check(1)", &[])? != "ok"
+            {
+                return Err("store integrity error".into());
+            }
+            sale::validate(db, &site.origin)?;
+            check_release(db, site.version, &site.theme)?;
+            let name = format!(".probe-{}", crate::token()?);
+            crate::install(&name, "ready")?;
             std::fs::remove_file(name)?;
             store.write(|| Ok(()))?;
-            return Ok(format!(r#"{{"ready":true,"version":{}}}"#,site.version))
+            return Ok(format!(r#"{{"ready":true,"version":{}}}"#, site.version));
         }
-        Command::Publish(expected,source)=>(expected,source.to_owned()),
-        Command::Rollback(expected,target)=>(expected,db.one("SELECT source FROM releases WHERE version=?",&[&target.to_string()])?),
-        Command::Snapshot(_)=>return Err("snapshot requires backup worker".into()),
+        Command::Publish(expected, source) => (expected, source.to_owned()),
+        Command::Rollback(expected, target) => (
+            expected,
+            db.one(
+                "SELECT source FROM releases WHERE version=?",
+                &[&target.to_string()],
+            )?,
+        ),
+        Command::Snapshot(_) => return Err("snapshot requires backup worker".into()),
     };
     let version = release::next_version(site.version, expected)?;
     if source.len() > crate::SOURCE_LIMIT {
@@ -95,4 +111,32 @@ pub fn control(store: &Store, site: &mut Market, command: &str) -> Fallible<Stri
     site.version = version;
     site.designs.clear();
     Ok(version.to_string())
+}
+
+pub fn client(op: &str, dir: &str, args: &[String]) -> Fallible<()> {
+    use std::os::unix::fs::MetadataExt;
+    let root = std::fs::symlink_metadata(dir)?;
+    if !root.is_dir() || root.uid() != crate::geteuid() || root.mode() & 0o777 != 0o700 {
+        return Err("expected private store directory".into());
+    }
+    let message = match (op, args) {
+        ("status" | "metrics" | "probe", []) => format!("LISP/1 {}", op.to_ascii_uppercase()),
+        ("snapshot", [name]) => {
+            release::validate_snapshot_name(name)?;
+            format!("LISP/1 SNAPSHOT {name}")
+        }
+        ("publish", [expected, file]) => format!(
+            "LISP/1 PUBLISH {}\n{}",
+            expected.parse::<i64>()?,
+            crate::input::source(file)?
+        ),
+        ("rollback", [expected, target]) => format!(
+            "LISP/1 ROLLBACK {} {}",
+            expected.parse::<i64>()?,
+            target.parse::<i64>()?
+        ),
+        _ => return Err("invalid store command arguments".into()),
+    };
+    crate::control::send(&std::path::Path::new(dir).join("control.sock"), &message)?;
+    Ok(())
 }

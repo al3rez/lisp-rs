@@ -42,6 +42,7 @@ fi
 (cd lisp-rattle && bazel --batch build --lockfile_mode=off --jobs="${RATTLE_JOBS:-3}" //cli:classic_store)
 bin=lisp-rattle/bazel-bin/cli/classic_store
 python3 -B lisp-rattle/store_test.py "$bin" ${LISP_RATTLE_HOST:+"$LISP_RATTLE_HOST"}
+python3 -B lisp-rattle/ops_test.py "$bin" ${LISP_RATTLE_HOST:+"$LISP_RATTLE_HOST"}
 if [[ -n ${LISP_RATTLE_HOST:-} ]]; then
     python3 -B lisp-rattle/market_test.py "$bin" "$LISP_RATTLE_HOST"
 fi

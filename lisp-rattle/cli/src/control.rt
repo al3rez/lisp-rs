@@ -15,14 +15,16 @@ pub fn send(path: &Path, source: &str) -> io::Result<()> {
         return Err(io::Error::other("batch too large"));
     }
     let mut stream = UnixStream::connect(path)?;
-    stream.set_read_timeout(Some(IO_TIMEOUT))?;
+    stream.set_read_timeout(Some(if source.starts_with("LISP/1 SNAPSHOT ") {
+        Duration::from_secs(110)
+    } else { IO_TIMEOUT }))?;
     stream.set_write_timeout(Some(IO_TIMEOUT))?;
     let uncertain = |e: io::Error| {
         io::Error::other(format!("{e}, outcome unknown, inspect release and application data before retrying"))
     };
     stream.write_all(source.as_bytes()).map_err(uncertain)?;
     stream.shutdown(Shutdown::Write).map_err(uncertain)?;
-    let reply = crate::console::read(stream, 32 * 1024 * 1024).map_err(uncertain)?;
+    let reply = crate::input::read(stream, 32 * 1024 * 1024).map_err(uncertain)?;
     if !reply.ends_with('\n') {
         return Err(uncertain(io::Error::other("incomplete reply")));
     }

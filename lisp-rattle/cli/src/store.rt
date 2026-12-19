@@ -1,14 +1,16 @@
 #![dialect(Rust)]
-//! Native Classic storefront. One SQLite connection and one Lisp owner.
+//! Native Classic and Bazaar. One writer and one Lisp owner.
 //! Password computation and socket I/O stay on the responder threads.
 mod admin;
 mod auth;
 mod backup;
-mod identity;
-use lisp_rattle::{forms::clean, merchant::slug_ok, pages::field};
+mod control;
 mod design;
 mod digest;
+mod identity;
+mod input;
 mod market;
+mod metrics;
 mod operations;
 mod owner;
 mod sale;
@@ -17,8 +19,12 @@ mod sqlite;
 mod storefront;
 mod wire;
 
-use lisp_rattle::{Value, classic::EMPTY};
+use lisp_rattle::{Value, classic::EMPTY, forms::clean, merchant::slug_ok, pages::field};
 use sqlite::Database;
+use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering::Relaxed},
+};
 use std::{
     fs::{self, File, OpenOptions},
     io::{self, Read, Write},
@@ -30,7 +36,7 @@ use std::{
 use storefront::{Request, Response, Shop};
 
 type Fallible<T> = Result<T, Box<dyn std::error::Error>>;
-const SOURCE_LIMIT: usize = 1024 * 1024;
+use input::SOURCE_LIMIT;
 const LIFETIME: i64 = 90 * 86400;
 type Stamp = (u64, u64);
 unsafe extern "C" {
@@ -429,6 +435,10 @@ fn serve(
     let socket = owner::bind("classic.sock")?;
     let (send, jobs) = sync_channel::<Job>(5);
     let bazaar = market.is_some();
+    let metrics = Arc::new(metrics::Metrics::new(
+        market.as_ref().map_or(shop.version, |site| site.version) as u64,
+    ));
+    let depth = Arc::new(AtomicUsize::new(0));
     if bazaar {
         let queue = send.clone();
         thread::Builder::new().spawn(move || {
@@ -447,12 +457,17 @@ fn serve(
             "classic-control.sock"
         })?;
         let queue = send.clone();
+        let metrics = metrics.clone();
+        let depth = depth.clone();
         let backup = market
             .as_ref()
             .map(|site| backup::worker(&store, site))
             .transpose()?;
         thread::Builder::new().spawn(move || {
             let forward = |command: &str| -> Fallible<String> {
+                if command.trim() == "LISP/1 METRICS" {
+                    return Ok(metrics.render(depth.load(Relaxed)).trim_end().to_owned());
+                }
                 if let Some(snapshot) = &backup {
                     if let Ok(lisp_rattle::release::Command::Snapshot(label)) =
                         lisp_rattle::release::parse(command)
@@ -477,12 +492,16 @@ fn serve(
     let gate = std::sync::Arc::new(auth::Gate::default());
     for _ in 0..4 {
         let gate = gate.clone();
+        let metrics = metrics.clone();
+        let depth = depth.clone();
         let listener = socket.try_clone()?;
         let queue = send.clone();
         let origin = origin.to_owned();
         thread::Builder::new().spawn(move || {
             while let Ok(mut peer) = owner::accept(&listener) {
+                let start = Instant::now();
                 let Ok((id, fields, body)) = wire::receive(&mut peer) else {
+                    metrics.transport_errors.inc();
                     continue;
                 };
                 let head = wire::params(&fields).is_some_and(|p| p.method == Some("HEAD"));
@@ -493,10 +512,13 @@ fn serve(
                     }) {
                         Ok(r) => {
                             let (reply, rx) = sync_channel(1);
+                            depth.fetch_add(1, Relaxed);
                             if queue
                                 .try_send(Job::Request(r, Instant::now(), reply))
                                 .is_err()
                             {
+                                depth.fetch_sub(1, Relaxed);
+                                metrics.queue_full.inc();
                                 Response::busy()
                             } else {
                                 rx.recv().unwrap_or_else(|_| Response::busy())
@@ -504,13 +526,19 @@ fn serve(
                         }
                         Err(e) => e,
                     };
-                let _ = wire::send(
+                metrics.response(response.status, start.elapsed());
+                if wire::send(
                     &mut peer,
                     id,
                     &response.headers(),
                     if head { &[] } else { &response.body },
-                );
+                )
+                .is_err()
+                {
+                    metrics.transport_errors.inc();
+                }
             }
+            metrics.accept_errors.inc();
             std::process::exit(1);
         })?;
     }
@@ -524,28 +552,58 @@ fn serve(
                     let site = market.as_mut().ok_or("missing merchant service")?;
                     auth::lookup(&store.db, &mut site.attempts, &email)
                 });
+                if result.is_err() {
+                    metrics.db_errors.inc();
+                }
                 let _ = tx.send(result.map_err(|_| ()));
                 continue;
             }
             Job::Sweep => {
                 if let Some(site) = market.as_ref() {
                     if let Err(e) = site.expire(&store) {
+                        metrics.db_errors.inc();
                         eprintln!("expiry failed: {e}")
                     }
                 }
                 continue;
             }
-            Job::Request(r, t, tx) => (r, t, tx),
+            Job::Request(r, t, tx) => {
+                depth.fetch_sub(1, Relaxed);
+                (r, t, tx)
+            }
             Job::Control(cmd, tx) => {
+                let started = Instant::now();
                 let result = match market.as_mut() {
                     Some(site) => operations::control(&store, site, &cmd),
                     None => control(&store, &mut shop, &cmd),
                 };
+                let verb = cmd
+                    .strip_prefix("LISP/1 ")
+                    .unwrap_or(&cmd)
+                    .split_ascii_whitespace()
+                    .next();
+                match verb {
+                    Some("PUBLISH" | "ROLLBACK" | "publish" | "rollback") => {
+                        metrics.publication_time.observe(started.elapsed());
+                        if result.is_ok() {
+                            metrics.published.inc();
+                            metrics.version.store(
+                                market.as_ref().map_or(shop.version, |s| s.version) as u64,
+                                Relaxed,
+                            );
+                        } else {
+                            metrics.rejected.inc()
+                        }
+                    }
+                    Some("PROBE") if result.is_err() => metrics.probes_failed.inc(),
+                    _ => (),
+                }
                 let _ = tx.send(result.map_err(|e| e.to_string()));
                 continue;
             }
         };
         let response = if start.elapsed() > Duration::from_secs(3) {
+            metrics.timeouts.inc();
             Response::busy()
         } else if let Some(asset) = shop.asset(&request) {
             asset
@@ -553,6 +611,7 @@ fn serve(
             store
                 .request(&mut shop, &mut market, &request)
                 .unwrap_or_else(|e| {
+                    metrics.db_errors.inc();
                     eprintln!("store error: {e}");
                     Response::busy()
                 })
@@ -612,8 +671,9 @@ fn run() -> Fallible<()> {
             }
             serve(shop, store, origin,market)
         }
+        [op,dir,rest @ ..] if matches!(op.as_str(),"probe"|"metrics"|"status"|"snapshot"|"publish"|"rollback")=>operations::client(op,dir,rest),
         _ => {
-            Err("usage: classic_store restore-bazaar BAZAAR_ASSETS SNAPSHOT SHA256 CREDENTIALS_DIR NEW_DIR ORIGIN | init NEW_DIR | init-bazaar BAZAAR_ASSETS NEW_DIR ORIGIN | serve CLASSIC_ASSETS STORE_DIR ORIGIN | bazaar BAZAAR_ASSETS STORE_DIR ORIGIN".into())
+            Err("usage: classic_store probe|metrics|status DIR | snapshot DIR LABEL | publish DIR EXPECTED FILE | rollback DIR EXPECTED TARGET | restore-bazaar BAZAAR_ASSETS SNAPSHOT SHA256 CREDENTIALS_DIR NEW_DIR ORIGIN | init NEW_DIR | init-bazaar BAZAAR_ASSETS NEW_DIR ORIGIN | serve CLASSIC_ASSETS STORE_DIR ORIGIN | bazaar BAZAAR_ASSETS STORE_DIR ORIGIN".into())
         }
     }
 }

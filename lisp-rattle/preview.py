@@ -47,7 +47,8 @@ def build(test, store):
             subprocess.run(compiler + ["--extern", f"lisp_rattle={lib}", work / "cli/store.rs",
                                        "-l", "sqlite3", *argon, "-o", standalone], check=True)
             if test:
-                subprocess.run([sys.executable, "-B", ROOT / "store_test.py", standalone], check=True)
+                for suite in ("store_test.py", "ops_test.py"):
+                    subprocess.run([sys.executable, "-B", ROOT / suite, standalone], check=True, cwd=ROOT.parent)
             print(standalone)
         if test:
             project = ROOT.parent / "crates/lisp"

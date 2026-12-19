@@ -1,23 +1,9 @@
 //! Shared bounded file input and multiline REPL.
 use crate::Image;
-use std::fs::File;
+pub use crate::input::{read,source,SOURCE_LIMIT};
 use std::io::{self, BufRead, IsTerminal, Read, Write};
 
-pub const SOURCE_LIMIT: usize = 1024 * 1024;
 pub type Fallible<T> = Result<T, Box<dyn std::error::Error>>;
-
-pub fn read(input: impl Read, limit: usize) -> io::Result<String> {
-    let mut text = String::new();
-    input.take((limit + 1) as u64).read_to_string(&mut text)?;
-    if text.len() > limit {
-        return Err(io::Error::other(if limit == SOURCE_LIMIT { "source exceeds 1 MiB" } else { "input too large" }));
-    }
-    Ok(text)
-}
-
-pub fn source(path: &str) -> io::Result<String> {
-    if path == "-" { read(io::stdin(), SOURCE_LIMIT) } else { read(File::open(path)?, SOURCE_LIMIT) }
-}
 
 pub fn repl(image: &mut Image) -> Fallible<()> {
     let stdin = io::stdin();

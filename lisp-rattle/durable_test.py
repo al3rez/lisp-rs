@@ -354,7 +354,8 @@ def clients(tmp):
             lost.sendall(json.dumps(put(407)).encode())
             lost.shutdown(socket.SHUT_WR)
             lost.settimeout(8)
-            assert lost.recv(1) == b"o"
+            first = lost.recv(1)
+            assert first == b"o", first + lost.recv(512)
         assert json.loads(client(endpoint, ["GET", "/products", None])[2])["p1"]["cents"] == 407
     with owner(root, "-") as endpoint:
         assert client(endpoint, "LISP/1 PROBE") == ["ready", 2]

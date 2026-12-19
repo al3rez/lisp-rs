@@ -5,7 +5,7 @@ use lisp_rattle::{Image, Value, classic::Catalog};
 use std::{collections::BTreeMap, fs::File, io::Read, sync::Arc};
 
 pub struct Response {
-    status: u16,
+    pub status: u16,
     mime: &'static str,
     extra: String,
     pub body: Arc<Vec<u8>>,

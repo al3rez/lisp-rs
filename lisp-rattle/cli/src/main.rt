@@ -1,6 +1,7 @@
 #![dialect(Rust)]
 
 mod console;
+mod input;
 mod control;
 mod digest;
 mod durable;

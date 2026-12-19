@@ -84,6 +84,7 @@ pub fn control(store: &Store, site: &mut Market, command: &str) -> Fallible<Stri
             )?,
         ),
         Command::Snapshot(_) => return Err("snapshot requires backup worker".into()),
+        Command::Eval(_) => return Err("EVAL is not available on classic_store".into()),
     };
     let version = release::next_version(site.version, expected)?;
     if source.len() > crate::SOURCE_LIMIT {

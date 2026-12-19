@@ -6,6 +6,7 @@ pub enum Command<'a> {
     Snapshot(&'a str),
     Publish(i64, &'a str),
     Rollback(i64, i64),
+    Eval(&'a str),
 }
 
 pub fn parse(batch: &str) -> Result<Command<'_>, String> {
@@ -17,7 +18,8 @@ pub fn parse(batch: &str) -> Result<Command<'_>, String> {
         ["LISP/1", "SNAPSHOT", name] => Ok(Command::Snapshot(name)),
         ["LISP/1", "PUBLISH", expected] => Ok(Command::Publish(version(expected)?, source)),
         ["LISP/1", "ROLLBACK", expected, target] => Ok(Command::Rollback(version(expected)?, version(target)?)),
-        _ => Err("expected LISP/1 STATUS, PROBE, PUBLISH, ROLLBACK or SNAPSHOT".into()),
+        ["LISP/1", "EVAL"] => Ok(Command::Eval(source)),
+        _ => Err("expected LISP/1 STATUS, PROBE, PUBLISH, ROLLBACK, EVAL or SNAPSHOT".into()),
     }
 }
 

@@ -266,6 +266,37 @@ A merchant submits data only. The Lisp route generator, catalog validation and
 page templates execute inside the image. Operations and remaining release
 limitations are in [OPERATIONS.md](OPERATIONS.md).
 
+## Live evaluation
+
+The Cargo host accepts `LISP/1 EVAL` on the owner socket. The owner clones the
+current image, evaluates the source in the clone and runs its read-only check.
+A successful result swaps the clone into service. If `user/state` changed, the
+owner commits its canonical JSON to SQLite first. Other definitions and macros
+stay in memory until a publish, rollback or restart; `status` reports this with
+`live_edits`. A publish or rollback rebuilds from the committed source and clears
+the flag. If a state-changing write needs a source rebuild while unpublished
+edits exist, the host rejects the write instead of dropping them.
+
+```mermaid
+flowchart TD
+    A[lisp-rs repl or eval] -->|LISP/1 EVAL| B[owner thread]
+    B --> C[clone current image]
+    C --> D[compile, expand and evaluate]
+    D -->|error| E[discard clone, keep live image]
+    D -->|ok| F[run user/check read-only]
+    F -->|false or error| E
+    F -->|true| G{user/state changed?}
+    G -->|yes| H[UPDATE live SET state]
+    G -->|no| I[keep clone]
+    H --> I
+    I --> J[swap image and set live_edits]
+    J --> K[return last value]
+```
+
+Publishing a full release still rebuilds from source with the current state.
+Debugging definitions from a live session do not leak into snapshots or a
+restart. Persist code by publishing a complete release.
+
 ## Shared application host
 
 Demo, durable image and Bazaar share the HTTP and Unix socket listener, bounded

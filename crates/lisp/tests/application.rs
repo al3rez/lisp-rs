@@ -261,6 +261,135 @@ fn concurrent_catalog_edits_and_competing_releases() {
 }
 
 #[test]
+fn live_eval_mutates_the_running_image_and_publish_clears_it() {
+    let dir = Directory::new("live-eval");
+    let app = Running::start(&dir, SEED);
+    assert_eq!(
+        app.control("LISP/1 EVAL\n(defn label (x) (str \"live:\" x))"),
+        "ok #<fn user/label>\n"
+    );
+    assert_eq!(app.control("LISP/1 EVAL\n(label 7)"), "ok \"live:7\"\n");
+    assert!(
+        app.control("LISP/1 EVAL\n(defn page () \"<h1>live</h1>\")")
+            .starts_with("ok ")
+    );
+    assert_eq!(app.get("/"), "<h1>live</h1>");
+    let status = app.status();
+    assert_eq!(status["version"], 1);
+    assert_eq!(status["live_edits"], true);
+    assert!(app.control(
+        "LISP/1 EVAL\n(set! state (map/assoc state \"a\" (object \"sku\" \"a\" \"title\" \"A\" \"cents\" 100)))"
+    ).starts_with("ok "));
+    assert!(app.control("LISP/1 PROBE").starts_with("ok "));
+    assert!(
+        app.control("LISP/1 EVAL\n(map/get state \"a\")")
+            .starts_with("ok ")
+    );
+    let before = app.control("LISP/1 EVAL\n(label 9)");
+    assert!(
+        app.control("LISP/1 EVAL\n(defn label (x) x) (error \"stop\")")
+            .starts_with("error ")
+    );
+    assert_eq!(app.control("LISP/1 EVAL\n(label 9)"), before);
+    assert!(
+        app.control("LISP/1 EVAL\n(defn check () false)")
+            .starts_with("error ")
+    );
+    assert_eq!(app.control("LISP/1 EVAL\n(label 9)"), before);
+    assert_eq!(app.control(&format!("LISP/1 PUBLISH 1\n{SHOP}")), "ok 2\n");
+    let status = app.status();
+    assert_eq!(status["version"], 2);
+    assert_eq!(status["live_edits"], false);
+    assert!(app.get("/").contains("Store"));
+    assert!(!app.get("/").contains("live"));
+    assert!(app.get("/products").contains("\"a\""));
+    assert!(app.control("LISP/1 EVAL\n(label 9)").starts_with("error "));
+}
+
+#[test]
+fn live_eval_survives_writes_and_refuses_rebuild_when_unpublished() {
+    let dir = Directory::new("live-write");
+    let app = Running::start(&dir, SEED);
+    assert!(
+        app.control("LISP/1 EVAL\n(defn page () \"<h1>live</h1>\")")
+            .starts_with("ok ")
+    );
+    assert_eq!(app.get("/"), "<h1>live</h1>");
+    app.put("kept");
+    assert_eq!(app.get("/"), "<h1>live</h1>");
+    assert!(app.get("/products").contains("\"kept\""));
+    assert_eq!(app.status()["live_edits"], true);
+
+    let load = Directory::new("live-rebuild");
+    let app = Running::start(&load, SEED);
+    let program = r#"LISP/1 PUBLISH 1
+        (defonce state (object))
+        (defn read-state () state)
+        (defmacro at-load () (list 'quote (read-state)))
+        (def snapshot (at-load))
+        (defn check () (= snapshot state))
+        (defn request (m p v)
+          (if (= m "GET") (list 200 "json" snapshot)
+            (do (set! state v) (list 200 "json" state))))"#;
+    assert_eq!(app.control(program), "ok 2\n");
+    assert!(
+        app.control("LISP/1 EVAL\n(defn helper () 7)")
+            .starts_with("ok ")
+    );
+    app.request("PUT", "/", "9", true, 500);
+    assert_eq!(app.get("/"), "{}");
+    assert!(app.control("LISP/1 EVAL\n(helper)").starts_with("ok 7"));
+}
+
+#[test]
+fn cli_eval_and_repl_attach_to_the_running_image() {
+    let dir = Directory::new("live-cli");
+    let _app = Running::start(&dir, SEED);
+    let run = |args: &[&str], input: &str| {
+        let mut child = Command::new(BIN)
+            .args(args)
+            .arg(&dir.0)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(input.as_bytes())
+            .unwrap();
+        child.wait_with_output().unwrap()
+    };
+    let out = run(&["eval"], "(defn doubled (x) (* x 2))\n(doubled 21)\n");
+    assert!(
+        out.status.success(),
+        "{:?}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8(out.stdout).unwrap(), "42\n");
+    let out = run(&["repl"], "(defn plus (x)\n  (+ x 1))\n(plus 41)\n");
+    assert!(
+        out.status.success(),
+        "{:?}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(out.stdout).unwrap(),
+        "#<fn user/plus>\n42\n"
+    );
+    let bad = run(&["repl"], "(/ 1 0)\n(plus 1)\n");
+    assert!(!bad.status.success());
+    assert_eq!(String::from_utf8(bad.stdout).unwrap(), "2\n");
+    assert!(
+        String::from_utf8(bad.stderr)
+            .unwrap()
+            .contains("division by zero")
+    );
+}
+
+#[test]
 fn success_cannot_commit_state_that_breaks_restart() {
     let dir = Directory::new("bad-state");
     let app = Running::start(&dir, SEED);

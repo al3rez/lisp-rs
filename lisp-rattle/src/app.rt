@@ -69,6 +69,23 @@ fn checked(mut image: Image) -> Result<Image> {
 // A caller must discard it on conflict, rejection or an ambiguous commit.
 pub type Evaluation = (Response, Option<(Image, String)>);
 pub fn evaluate(image: &mut Image, source: &str, version: i64, request: Http) -> Result<Evaluation> {
+    evaluate_mode(image, source, version, request, false)
+}
+
+/// Keep definitions added by live evaluation when a write commits new state.
+/// A release that captures state while loading cannot be rebuilt without its
+/// source, so that case asks the operator to publish the live changes first.
+pub fn evaluate_preserving_live(image: &mut Image, source: &str, version: i64, request: Http) -> Result<Evaluation> {
+    evaluate_mode(image, source, version, request, true)
+}
+
+fn evaluate_mode(
+    image: &mut Image,
+    source: &str,
+    version: i64,
+    request: Http,
+    preserve_live: bool,
+) -> Result<Evaluation> {
     let body = match request.body.as_str() {
         "" => Value::nil(),
         json => match Value::from_json(json) {
@@ -102,6 +119,7 @@ pub fn evaluate(image: &mut Image, source: &str, version: i64, request: Http) ->
     // Only initializer execution can capture a value from the previous boot.
     // Always validate the canonical JSON state before the SQLite commit.
     let candidate = if fork.used_during_load(STATE) {
+        fail_if!(preserve_live, "publish live evaluation edits before a state change that requires rebuilding");
         build(source, version, Some(&state), image.interrupt())?
     } else {
         fork.bind(STATE, state);

@@ -96,6 +96,7 @@ impl Session {
                 let (path, digest) = disk.snapshot(name)?;
                 Ok(format!("[\"snapshot\",\"{path}\",\"{digest}\"]"))
             }
+            Eval(_) => Err("EVAL requires the lisp-rs app host".into()),
             Publish(expected, source) => self.publish(expected, source),
             Rollback(expected, target) => {
                 let source = if target == self.version {

@@ -26,6 +26,7 @@ pub struct App {
     source: String,
     requests: u64,
     errors: u64,
+    live_edits: bool,
 }
 
 pub fn private_dir(path: &Path) -> io::Result<()> {
@@ -90,6 +91,7 @@ impl App {
                 source,
                 requests: 0,
                 errors: 0,
+                live_edits: false,
             },
             secret,
         ))
@@ -160,6 +162,7 @@ impl App {
                 Ok(serde_json::json!({
                     "version": self.version, "oldest": oldest,
                     "requests": self.requests, "errors": self.errors,
+                    "live_edits": self.live_edits,
                 })
                 .to_string())
             }
@@ -168,7 +171,31 @@ impl App {
                 self.publish(expected, &storage::historical_source(&self.db, target).map_err(storage::local)?)
             }
             Snapshot(name) => self.snapshot(name),
+            Eval(source) => self.eval_live(source),
         }
+    }
+
+    fn eval_live(&mut self, source: &str) -> Result<String> {
+        fail_if!(source.trim().is_empty(), "expected Lisp source after LISP/1 EVAL");
+        let mut fork = self.image.clone();
+        let value = fork.eval("<eval>", source)?;
+        fail_if!(
+            !fork.accepts("user/request", 3) || !fork.accepts("user/check", 0),
+            "live evaluation must keep user/request and user/check callable"
+        );
+        fail_if!(fork.call_restricted("user/check", &[], &[])? != Value::boolean(true), "application check failed");
+        let old = self.image.lookup(STATE).ok_or("missing state")?.to_json()?;
+        let data = fork.lookup(STATE).ok_or("missing state")?.to_json()?;
+        let state = Value::from_json(&data)?;
+        if data != old {
+            self.check_storage()?;
+            let mut save = self.db.prepare_cached("UPDATE live SET state=? WHERE id=1 AND version=?")?;
+            fail_if!(save.execute(params![data, self.version])? != 1, "externally changed database");
+            fork.bind(STATE, state);
+        }
+        self.image = fork;
+        self.live_edits = true;
+        Ok(value.to_string())
     }
 
     fn snapshot(&self, name: &str) -> Result<String> {
@@ -185,6 +212,7 @@ impl App {
         self.image = candidate;
         self.version = version;
         self.source = code.to_owned();
+        self.live_edits = false;
         eprintln!("event=publish version={version}");
         Ok(version.to_string())
     }
@@ -214,7 +242,11 @@ impl App {
     }
 
     fn request(&mut self, request: Http) -> Result<Reply> {
-        let (reply, update) = evaluate(&mut self.image, &self.source, self.version, request)?;
+        let (reply, update) = if self.live_edits {
+            lisp_rs::app::evaluate_preserving_live(&mut self.image, &self.source, self.version, request)?
+        } else {
+            evaluate(&mut self.image, &self.source, self.version, request)?
+        };
         let Some((candidate, data)) = update else { return Ok(reply.into()) };
         self.check_storage()?;
         let mut save = self.db.prepare_cached("UPDATE live SET state=? WHERE id=1 AND version=?")?;

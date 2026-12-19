@@ -303,6 +303,7 @@ impl Core {
             Publish(expected, code) => self.publish(expected, code),
             Rollback(expected, target) => self.publish(expected, &storage::historical_source(&self.db, target)?),
             Snapshot(name) => self.snapshot(name),
+            Eval(_) => Err("EVAL is not available on Bazaar".into()),
         }
     }
 

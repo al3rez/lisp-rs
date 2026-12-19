@@ -215,6 +215,7 @@ impl Replica {
                 (expected, rollback.as_str())
             }
             Snapshot(_) => return Err("expected STATUS, PROBE, PUBLISH or ROLLBACK".into()),
+            Eval(_) => return Err("live eval is not available on replica images".into()),
         };
         let version = storage::next_version(self.version(), expected)?;
         let state = self.loaded.image.lookup(STATE).ok_or("missing state")?;

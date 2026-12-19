@@ -22,6 +22,8 @@ mod control;
 #[path = "../../../../../lisp-rattle/cli/src/input.rt"]
 mod input;
 #[cfg(unix)]
+mod live_repl;
+#[cfg(unix)]
 #[path = "../../../../../lisp-rattle/cli/src/metrics.rt"]
 mod metrics;
 #[cfg(unix)]
@@ -40,6 +42,8 @@ use std::{env, io, path::Path, process::ExitCode};
 const USAGE: &str = "Usage: lisp-rs [FILE]
        lisp-rs serve FILE SOCKET    (Unix)
        lisp-rs send SOCKET          (read a batch from stdin)
+       lisp-rs repl DIR             (interactive live eval over the app socket)
+       lisp-rs eval DIR [FILE]      (evaluate a batch in the running app image)
        lisp-rs app FILE DIR [PORT]  (use - as FILE to reopen a database)
        lisp-rs replica FILE DIR PORT (etcd-backed app, - to join)
        lisp-rs tailnet FILE DIR PORT  (trusted Tailscale Serve proxy only)
@@ -123,6 +127,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             )?;
         }
         #[cfg(unix)]
+        [cmd, dir] if cmd == "repl" => {
+            let path = Path::new(dir);
+            app::private_dir(path)?;
+            live_repl::repl(path)?;
+        }
+        #[cfg(unix)]
         [cmd, file, dir, port] if cmd == "replica" => {
             let path = Path::new(dir);
             let port = port.parse()?;
@@ -156,6 +166,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 ("rollback", [expected, target]) => {
                     format!("LISP/1 ROLLBACK {} {}", expected.parse::<i64>()?, target.parse::<i64>()?)
                 }
+                ("eval", []) => format!("LISP/1 EVAL\n{}", read_source("-")?),
+                ("eval", [file]) => format!("LISP/1 EVAL\n{}", read_source(file)?),
                 _ => return Err(USAGE.into()),
             };
             app::private_dir(path)?;

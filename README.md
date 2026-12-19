@@ -84,11 +84,64 @@ Rust callbacks are outside the transaction. Names in function bodies are resolve
 at execution, so forward references work. Application releases additionally
 use `eval_strict` to check referenced global slots after compilation.
 
-## Live reload
+## Live evaluation
 
-The store example publishes Lisp storefront themes, promotions and designs to
-the running server without dropping carts, sessions, orders or inventory. See
-[the store example](examples/amazon/README.md) for the walkthrough.
+The `app` command keeps a durable image behind a private owner socket. You can
+evaluate Lisp in that running image without rebuilding or restarting it. Start
+the app in one terminal and attach in another:
+
+```sh
+target/release/lisp-rs app target/shop.lisp instance 8080
+target/release/lisp-rs repl instance
+```
+
+The prompt accepts complete forms and continues on `....> ` when a form is
+unfinished. Definitions and macros apply to the next HTTP request. For scripts,
+send one batch with `eval`:
+
+```sh
+target/release/lisp-rs eval instance < change.lisp
+```
+
+```text
+  lisp-rs repl instance
+          |
+          |  LISP/1 EVAL + source
+          v
+  +-------------------+
+  | owner thread      |   fork current image
+  | Transaction       |--> compile, expand macros, evaluate
+  +---------+---------+
+            |
+      +-----+------+
+      |            |
+   error         success
+      |            |
+  keep old     run user/check read-only
+  image            |
+             state changed?
+              /         \
+            yes          no
+             |            |
+       UPDATE live      keep fork
+       SET state            |
+             \____________/
+                    |
+             swap image, set live_edits
+```
+
+`LISP/1 EVAL` runs on a copy of the current image first. A syntax error,
+runtime error or failed `user/check` discards the copy. On success, changes to
+`user/state` are written to SQLite. Other definitions stay in process memory.
+`status` reports `live_edits: true` until a publish, rollback or restart. A
+publish or rollback rebuilds from released source and clears the flag. Snapshots
+store the published release and committed state, not unpublished definitions.
+If a write needs to rebuild from source while live edits exist, it fails with a
+500 response until you publish those edits.
+
+The store example also publishes full Lisp storefront themes, promotions and
+designs to the running server. See [the store example](examples/amazon/README.md)
+for that walkthrough.
 
 ## Language
 

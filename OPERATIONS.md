@@ -153,14 +153,54 @@ for operator review. Running the test scripts does not install or enable units.
    the latest successful receipt. On overload check queue and proxy latency
    before adjusting admission limits. Inspect logs for failed release versions.
 
+## Live evaluation
+
+`lisp-rs repl DIR` connects to `DIR/control.sock` and evaluates each complete
+form in the running image. `lisp-rs eval DIR [FILE]` reads one batch from stdin
+or a file and prints the last value. Both send `LISP/1 EVAL` followed by a
+newline and the source.
+
+The owner thread clones the current image, evaluates the batch in the clone and
+runs `user/check` with writes forbidden. A failed compile, runtime error or
+failed check leaves the original image and state untouched. A successful batch
+replaces the image. If `user/state` changed, the owner saves its canonical JSON
+to SQLite using the current release version. Other bindings stay in memory.
+
+`LISP/1 STATUS` includes `live_edits`. The flag becomes true after a successful
+evaluation and clears on publish, rollback or restart. A restart drops
+unpublished definitions and keeps committed state. Snapshots capture the
+published release and committed state. If a write asks the host to rebuild from
+source while `live_edits` is true, the request fails until the edits are
+published. The socket is private to the operating user. Anyone who can write to
+it can run Lisp in the process.
+
+```mermaid
+sequenceDiagram
+    participant Client as lisp-rs repl
+    participant Owner as owner thread
+    participant DB as SQLite
+    Client->>Owner: LISP/1 EVAL source
+    Owner->>Owner: clone image and evaluate fork
+    alt rejected
+        Owner-->>Client: error; keep image and state
+    else accepted
+        opt state changed
+            Owner->>DB: UPDATE live SET state
+        end
+        Owner->>Owner: swap image, set live_edits
+        Owner-->>Client: ok value
+    end
+```
+
 ## Transport limits
 
 The application listens on IPv4 loopback. The versioned Unix socket checks peer
 UID and directory permissions. A client sends one command followed by a write
 half-close and reads `ok` or `error` through EOF. Commands start with `LISP/1`
-followed by STATUS, PROBE, METRICS, CANCEL, SNAPSHOT name, ROLLBACK current target, or PUBLISH
-current plus a newline and complete source. The development command `serve`
-uses raw evaluation instead of this publication protocol.
+followed by STATUS, PROBE, METRICS, CANCEL, SNAPSHOT name, ROLLBACK current
+target, PUBLISH current plus a newline and complete source, or EVAL plus a
+newline and source. The development command `serve` uses raw evaluation instead
+of this publication protocol.
 
 The host caps HTTP connections at 64, control connections at 4 and queued jobs
 at 32. Excess connections can close immediately. A full job queue returns 503
@@ -183,7 +223,7 @@ monitoring and tested backup destination.
 ## Reproducing the checks
 
 - `scripts/verify.sh` uses Cargo, rustfmt, Clippy, cargo-audit, Python 3.9+, Bash and curl.
-  It runs both suites, demos, recovery drill and packed editor load test, then audits
+  It runs the suites, recovery drill and packed editor load test, then audits
   the lockfile against refreshed RustSec data. Use
   `LISP_SOAK_ROUNDS=100000 scripts/verify.sh` for 400,000 requests. Four clients
   each update one product every tenth request while an operator alternates

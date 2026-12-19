@@ -1,7 +1,7 @@
 //! Authenticated merchant actions. Resolve the store from the session on every request.
 use super::{
     Ctx, Nav, Req, Resp, clean, db, design, field,
-    forms::{flash, product_input, settings_input},
+    forms::{flash, product_input, same_revision, settings_input},
     pages, same,
 };
 use std::sync::Arc;
@@ -66,14 +66,11 @@ pub(super) async fn admin(r: Req, ctx: &Arc<Ctx>) -> Resp {
                     error: existing.and(m),
                 };
                 if post {
-                    if let Some(expected) = revision.as_deref() {
-                        let mut sent = r.form.iter().filter(|(key, _)| key == "revision");
-                        if sent.next().map(|(_, value)| value.as_str()) != Some(expected) || sent.next().is_some() {
-                            form.error = Some("Product or stock changed. Review the latest values before saving.");
-                            return Ok(Resp::html(409, pages::product_form(&nav, &form)));
-                        }
+                    if revision.as_deref().is_some_and(|expected| !same_revision(&r.form, expected)) {
+                        form.error = Some("Product or stock changed. Review the latest values before saving.");
+                        return Ok(Resp::html(409, pages::product_form(&nav, &form)));
                     }
-                    let outcome = match product_input(&r.form, &c.release.program.arts) {
+                    let outcome = match product_input(&r.form, &c.release.program.arts, product.as_ref()) {
                         Ok(input) => db::save_product(&tx, id, existing, &input)?,
                         Err(message) => Err(message),
                     };
@@ -101,11 +98,33 @@ pub(super) async fn admin(r: Req, ctx: &Arc<Ctx>) -> Resp {
             },
             (true, ["orders", oid, "fulfil"]) => {
                 let oid: i64 = oid.parse().unwrap_or(0);
-                let tracking = clean(field(&r.form, "tracking"), 60, false).unwrap_or_default();
-                db::fulfil(&c.db, id, oid, &tracking)?;
+                let Some(tracking) = clean(field(&r.form, "tracking"), 60, false) else {
+                    return Ok(Resp::text(422, "Invalid tracking number."));
+                };
+                if !db::fulfil(&c.db, id, oid, &tracking)? {
+                    return Ok(if db::order(&c.db, id, oid)?.is_none() {
+                        Resp::not_found()
+                    } else {
+                        Resp::text(409, "This order cannot be shipped again.")
+                    });
+                }
                 Resp::redirect(format!("/admin/orders/{oid}?m=shipped"))
             }
             (_, ["settings"]) => {
+                let revision = super::sha256(&store.to_string());
+                if post && !same_revision(&r.form, &revision) {
+                    return Ok(Resp::html(
+                        409,
+                        pages::settings(
+                            &nav,
+                            &revision,
+                            &c.release.program.themes,
+                            &c.release.program.accents,
+                            Some("Store settings changed. Review the latest values before saving."),
+                            None,
+                        ),
+                    ));
+                }
                 if post && let Some(settings) = settings_input(&r.form, &c.release.program) {
                     db::save_settings(&c.db, id, &settings)?;
                     return Ok(Resp::redirect("/admin/settings?m=saved"));
@@ -116,6 +135,7 @@ pub(super) async fn admin(r: Req, ctx: &Arc<Ctx>) -> Resp {
                 );
                 let html = pages::settings(
                     &nav,
+                    &revision,
                     &c.release.program.themes,
                     &c.release.program.accents,
                     error,

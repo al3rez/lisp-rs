@@ -1,6 +1,7 @@
 //! Validate merchant submissions before opening a database transaction.
 use super::{
     merchant::slug_ok,
+    page_data::{Json, array, number},
     pages::{self, field},
     theme::Theme,
 };
@@ -68,7 +69,47 @@ pub fn flash(code: &str) -> Option<&'static str> {
     })
 }
 
-pub fn product_input(form: &[(String, String)], arts: &[String]) -> Result<ProductInput, String> {
+pub fn same_revision(fields: &[(String, String)], expected: &str) -> bool {
+    let mut values = fields.iter().filter(|(key, _)| key == "revision");
+    values.next().map(|(_, v)| v.as_str()) == Some(expected) && values.next().is_none()
+}
+
+// Every existing option must be accounted for, including intentional
+// removals (empty name and price). A lost field must not shift column
+// alignment or cause a delete and reinsert with a new inventory identity.
+pub fn product_input(
+    form: &[(String, String)],
+    arts: &[String],
+    existing: Option<&Json>,
+) -> Result<ProductInput, String> {
+    let [ids, names, prices, stocks] = pages::submitted_variants(form);
+    let old = existing.and_then(|p| array(p, "variants")).unwrap_or(&[]);
+    let message = "Review the product options before saving.";
+    if names.len() != prices.len()
+        || names.len() != stocks.len()
+        || (ids.len() != names.len() && (!ids.is_empty() || existing.is_some()))
+    {
+        return Err(message.into());
+    }
+    let mut submitted = Vec::new();
+    for raw in ids.into_iter().filter(|s| !s.is_empty()) {
+        let id = raw.parse::<i64>().map_err(|_| message)?;
+        if id <= 0
+            || raw != id.to_string()
+            || submitted.contains(&id)
+            || !old.iter().any(|v| number(v, "id") == Some(id))
+        {
+            return Err(message.into());
+        }
+        submitted.push(id);
+    }
+    if submitted.len() != old.len() {
+        return Err(message.into());
+    }
+    parse_product(form, arts)
+}
+
+fn parse_product(form: &[(String, String)], arts: &[String]) -> Result<ProductInput, String> {
     let title = clean(field(form, "title"), 80, false)
         .filter(|t| !t.is_empty())
         .ok_or("Give the product a title of up to 80 characters.")?;
@@ -161,16 +202,16 @@ mod tests {
         .map(|(k, v)| (k.into(), v.into()))
         .collect();
         let arts = ["sun".to_owned()];
-        let p = product_input(&form, &arts).unwrap();
+        let p = parse_product(&form, &arts).unwrap();
         assert_eq!(p.handle, "linen-tote");
         assert_eq!(p.description, "A\nB");
         assert_eq!(p.variants[0], (Some(42), "Large".into(), 123450, Some(0)));
         assert_eq!(p.variants[1], (None, "Small".into(), 1, None));
-        assert!(product_input(&form, &[]).is_err());
+        assert!(parse_product(&form, &[]).is_err());
         for (i, invalid) in [(9, "Large"), (10, "100000.01"), (11, "-1"), (2, "paid")] {
             let original = form[i].1.clone();
             form[i].1 = invalid.to_string();
-            assert!(product_input(&form, &arts).is_err());
+            assert!(parse_product(&form, &arts).is_err());
             form[i].1 = original;
         }
     }

@@ -12,10 +12,7 @@ impl Admission {
         let Ok(mut recent) = self.0.lock() else {
             return false;
         };
-        while recent
-            .front()
-            .is_some_and(|&start| now.saturating_duration_since(start).as_secs() >= 60)
-        {
+        while recent.front().is_some_and(|&start| now.saturating_duration_since(start).as_secs() >= 60) {
             recent.pop_front();
         }
         if recent.len() >= 60 {
@@ -28,7 +25,8 @@ impl Admission {
 
 /// A valid hash to compare against for unknown accounts, so response time
 /// does not reveal which emails are registered.
-pub const DUMMY_HASH: &str = "$argon2id$v=19$m=19456,t=2,p=1$c29tZXNhbHRzb21lc2FsdA$6S9Vb8Bq3JbQOhNeTQK1d8b6h1u6l5BUN9hEMOtw0YQ";
+pub const DUMMY_HASH: &str =
+    "$argon2id$v=19$m=19456,t=2,p=1$c29tZXNhbHRzb21lc2FsdA$6S9Vb8Bq3JbQOhNeTQK1d8b6h1u6l5BUN9hEMOtw0YQ";
 
 // Reserve before dispatch. A cancellation consumes one attempt, while a
 // successful login returns only its own place in the same window.
@@ -37,8 +35,7 @@ pub struct Attempts(std::collections::HashMap<String, (u8, i64)>);
 
 impl Attempts {
     pub fn reserve(&mut self, email: &str, now: i64) -> Option<i64> {
-        self.0
-            .retain(|_, (_, start)| now.saturating_sub(*start) < 900);
+        self.0.retain(|_, (_, start)| now.saturating_sub(*start) < 900);
         if self.0.len() >= 10_000 && !self.0.contains_key(email) {
             return None;
         }
@@ -74,9 +71,7 @@ pub fn registration(f: &[(String, String)]) -> Result<Registration, &'static str
     let name = clean(field(f, "name"), 60, false).unwrap_or_default();
     let error = if email.len() > 254
         || email.chars().any(char::is_whitespace)
-        || !email
-            .split_once('@')
-            .is_some_and(|(a, b)| !a.is_empty() && b.contains('.'))
+        || !email.split_once('@').is_some_and(|(a, b)| !a.is_empty() && b.contains('.'))
     {
         Some("Enter a valid email address.")
     } else if password.chars().count() < 10 || password.len() > 200 {

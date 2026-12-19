@@ -42,7 +42,8 @@ def exercise(native, rust, request, fetch, sql, equal, customer, review):
         admin("/admin/orders/1", status=404)
         admin("/admin/orders/1/fulfil", dict(csrf=csrf), 404)
         admin("/admin/orders/1/refund", dict(csrf=csrf, confirm=1), 404)
-        settings = dict(csrf=csrf, name="Ceramics", headline="Fired by hand", published=1, theme="market",
+        admin("/admin/settings", dict(csrf=csrf), 409)
+        settings = dict(csrf=csrf, revision=hidden(admin("/admin/settings")[0], "revision"), name="Ceramics", headline="Fired by hand", published=1, theme="market",
                         accent="clay", shipping="2.00", free_over="50")
         admin("/admin/settings", dict(settings, theme="invalid"), 422)
         admin("/admin/settings", settings)
@@ -74,6 +75,8 @@ def exercise(native, rust, request, fetch, sql, equal, customer, review):
         with ThreadPoolExecutor(max_workers=4) as pool:
             replies = list(pool.map(lambda _: admin(editor, draft, (303,409)), range(8)))
         assert sum(dest == editor + "?m=published" for _, dest, _ in replies) == 1
+        stale = dict(settings, revision=hidden(pages["/admin/settings"], "revision"), shipping="9.00")
+        admin("/admin/settings", stale, 409)
         assert b"Summer sale" in request("/s/ceramics")[0]
         published = admin(editor)[0]
         v0 = admin(editor + "?restore=0")[0]
@@ -100,13 +103,23 @@ def exercise(native, rust, request, fetch, sql, equal, customer, review):
         assert confirm["total"] == "3000"
         pay = request("/s/ceramics/checkout", confirm, visitor=buyer)[1]
         admin(product, edit, 409)
+        current = dict(edit, revision=hidden(admin(product)[0], "revision"))
+        for field in ("vid", "vstock", "vprice", "vname"):
+            admin(product, {k: v for k, v in current.items() if k != field}, 422)
+        for bad in ("", "005", "5x", "-1"):
+            admin(product, dict(current, vid=bad), 422)
+        assert review(request("/s/ceramics/cart", visitor=buyer)[0]) == confirm
+        assert hidden(admin(product)[0], "revision") == current["revision"]
         receipt = request(pay, customer, visitor=buyer)[1]
+        assert b"Clay Bowl" not in request("/s/ceramics/cart", visitor=buyer)[0]
         assert b"Payment received" in request(receipt)[0]
     assert sql("SELECT stock FROM variants WHERE id=5") == 5
     order = "/admin/orders/" + str(sql("SELECT id FROM orders WHERE store=3"))
     refund = order + "/refund"
     with native():
+        admin(order + "/fulfil", dict(tracking="X" * 61, csrf=csrf), 422)
         admin(order + "/fulfil", dict(tracking="Parcel <123>", csrf=csrf))
+        admin(order + "/fulfil", dict(tracking="Wrong parcel", csrf=csrf), 409)
         assert b"Parcel &lt;123&gt;" in admin(order)[0]
         request(order, status=404, visitor=other_cookie)
         admin(refund, dict(csrf=csrf, confirm=0))

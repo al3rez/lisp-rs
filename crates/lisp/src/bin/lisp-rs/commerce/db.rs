@@ -789,7 +789,7 @@ pub fn record_refund(db: &Connection, intent: &str, revision: i64, state: &str, 
     )? == 1)
 }
 transition!(fulfil(store: i64, order: i64, tracking: &str),
-    "UPDATE orders SET fulfillment='fulfilled', tracking=? WHERE id=? AND store=? AND status='paid'",
+    "UPDATE orders SET fulfillment='fulfilled', tracking=? WHERE id=? AND store=? AND status='paid' AND fulfillment='unfulfilled'",
     tracking, order, store);
 transition!(first_event(id: &str), "INSERT OR IGNORE INTO events VALUES(?,?)", id, now());
 

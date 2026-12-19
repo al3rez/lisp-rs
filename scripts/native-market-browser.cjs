@@ -5,7 +5,7 @@ const { chromium } = require('playwright-core')
 const base = process.argv[2]
 assert.match(base, /^https:\/\/localhost:\d+$/)
 async function shop(browser, width, number) {
-  const page = await browser.newPage({ ignoreHTTPSErrors: true, viewport: { width, height: 850 } })
+  const page = await browser.newPage({ viewport: { width, height: 850 } })
   page.setDefaultTimeout(8000)
   const errors = []
   page.on('pageerror', e => errors.push(e.message))
@@ -59,7 +59,9 @@ async function shop(browser, width, number) {
 }
 
 ;(async () => {
-  const browser = await chromium.launch({ channel: 'chrome' })
+  const pin = process.env.BAZAAR_TEST_SPKI
+  assert.match(pin, /^[A-Za-z0-9+/]{43}=$/)
+  const browser = await chromium.launch({ channel: 'chrome', args: ['--ignore-certificate-errors-spki-list=' + pin] })
   try {
     await shop(browser, 1280, 1001)
     await shop(browser, 390, 1002)

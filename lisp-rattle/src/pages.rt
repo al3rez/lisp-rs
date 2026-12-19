@@ -510,7 +510,14 @@ pub fn order_detail(nav: &Nav, flash: Option<&str>, o: &Json) -> String {
     )
 }
 
-pub fn settings(nav: &Nav, themes: &[String], accents: &[String], error: Option<&str>, flash: Option<&str>) -> String {
+pub fn settings(
+    nav: &Nav,
+    revision: &str,
+    themes: &[String],
+    accents: &[String],
+    error: Option<&str>,
+    flash: Option<&str>,
+) -> String {
     let store = nav.store;
     admin(
         nav,
@@ -518,7 +525,7 @@ pub fn settings(nav: &Nav, themes: &[String], accents: &[String], error: Option<
         flash,
         &format!(
             "{}<form method=post action=/admin/settings class=stack>\
-             <input type=hidden name=csrf value={}>\
+             <input type=hidden name=csrf value={}><input type=hidden name=revision value=\"{revision}\">\
              <label>Store name<input name=name required maxlength=60 value=\"{}\"></label>\
              <label>Headline<input name=headline maxlength=120 value=\"{}\"></label>\
              <fieldset><legend>Theme</legend><div class=swatches>{}</div></fieldset>\
@@ -550,29 +557,6 @@ pub fn problem(message: &str) -> String {
         "Something went wrong",
         &format!("<h1>Something went wrong</h1><p>{}</p><p><a href=/>Go home</a></p>", e(message)),
     )
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn money_round_trips_through_the_admin_format() {
-        assert_eq!(money(123456789), "$1,234,567.89");
-        assert_eq!(money(5), "$0.05");
-        assert_eq!(parse_dollars("$1,234.5"), Some(123450));
-        assert_eq!(parse_dollars("18"), Some(1800));
-        assert_eq!(parse_dollars(".99"), Some(99));
-        for bad in ["", "1.234", "-1", "1e3", "abc", "999999999"] {
-            assert_eq!(parse_dollars(bad), None, "{bad}");
-        }
-        assert_eq!(parse_dollars(&dollars(4205)), Some(4205));
-    }
-
-    #[test]
-    fn markup_is_escaped() {
-        assert_eq!(e("<a href='x'>&\""), "&lt;a href=&#39;x&#39;&gt;&amp;&quot;");
-    }
 }
 
 fn options(values: &[String], selected: &str) -> String {
@@ -648,5 +632,28 @@ impl Editor<'_> {
             sample = dollars(self.sample),
             units = self.units
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn money_round_trips_through_the_admin_format() {
+        assert_eq!(money(123456789), "$1,234,567.89");
+        assert_eq!(money(5), "$0.05");
+        assert_eq!(parse_dollars("$1,234.5"), Some(123450));
+        assert_eq!(parse_dollars("18"), Some(1800));
+        assert_eq!(parse_dollars(".99"), Some(99));
+        for bad in ["", "1.234", "-1", "1e3", "abc", "999999999"] {
+            assert_eq!(parse_dollars(bad), None, "{bad}");
+        }
+        assert_eq!(parse_dollars(&dollars(4205)), Some(4205));
+    }
+
+    #[test]
+    fn markup_is_escaped() {
+        assert_eq!(e("<a href='x'>&\""), "&lt;a href=&#39;x&#39;&gt;&amp;&quot;");
     }
 }

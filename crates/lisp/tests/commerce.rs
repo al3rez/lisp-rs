@@ -806,6 +806,17 @@ fn merchant_builds_a_store_and_customers_buy_from_it() {
         shipped.location(),
         format!("/admin/orders/{first}?m=shipped")
     );
+    let repeated = merchant.post(
+        &format!("/admin/orders/{first}/fulfil"),
+        &[("csrf", &csrf), ("tracking", "WRONG")],
+    );
+    assert_eq!(repeated.status, 409);
+    assert!(
+        merchant
+            .get(&format!("/admin/orders/{first}"))
+            .body
+            .contains("1Z999")
+    );
     let unconfirmed = merchant.post(&format!("/admin/orders/{first}/refund"), &[("csrf", &csrf)]);
     assert!(unconfirmed.location().ends_with("m=refund-confirm"));
     assert!(fake.lock().unwrap().refunds.is_empty());
@@ -822,10 +833,12 @@ fn merchant_builds_a_store_and_customers_buy_from_it() {
     assert!(dashboard.body.contains("Stripe test mode"));
 
     // Settings change the theme; another merchant cannot see this store's data.
+    let current = revision(&merchant.get("/admin/settings"));
     let saved = merchant.post(
         "/admin/settings",
         &[
             ("csrf", &csrf),
+            ("revision", &current),
             ("name", "Kiln & Co"),
             ("headline", "Fired this week"),
             ("theme", "atelier"),
@@ -1627,6 +1640,7 @@ fn store_designs_preview_publish_price_and_restore_in_isolation() {
         &[("variant", &variant), ("quantity", "2")],
     );
     assert!(shopper.get("/s/linen/cart").body.contains("$44.98"));
+    let settings_revision = revision(&m.get("/admin/settings"));
     let edit = m.get("/admin/design");
     assert_eq!(edit.status, 200, "{}", edit.body);
     let rev = revision(&edit);
@@ -1691,6 +1705,20 @@ fn store_designs_preview_publish_price_and_restore_in_isolation() {
     assert!(!shopper.get("/s/linen").body.contains("Summer"));
     assert_eq!(post(&mut m, &rev, "publish", code).status, 303);
     assert_eq!(post(&mut m, &rev, "publish", "").status, 409);
+    let stale = m.post(
+        "/admin/settings",
+        &[
+            ("csrf", &csrf),
+            ("revision", &settings_revision),
+            ("name", "Outdated"),
+            ("headline", "Stale"),
+            ("theme", "market"),
+            ("accent", "ink"),
+            ("free_over", "0"),
+            ("shipping", "0"),
+        ],
+    );
+    assert_eq!(stale.status, 409);
     assert_eq!(other.get("/admin/design?restore=1").status, 404);
     assert!(!shopper.get("/s/silk").body.contains("Summer"));
     let live = shopper.get("/s/linen").body;

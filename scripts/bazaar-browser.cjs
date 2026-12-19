@@ -45,7 +45,13 @@ async function noOverflow(page, label) {
 }
 
 (async () => {
-  const browser = await chromium.launch({channel: 'chrome', headless: true});
+  const pin = process.env.BAZAAR_TEST_SPKI;
+  if (pin) {
+    assert.match(base, /^https:\/\/localhost:\d+$/);
+    assert.match(pin, /^[a-zA-Z0-9+/]{43}=$/);
+  }
+  const args = pin ? ['--ignore-certificate-errors-spki-list=' + pin] : [];
+  const browser = await chromium.launch({channel: 'chrome', headless: true, args});
   try {
     // ---- merchant
     const mctx = await browser.newContext({viewport: {width: 1280, height: 860}});
@@ -92,7 +98,7 @@ async function noOverflow(page, label) {
 
     // Only exercise publishing against a fresh, isolated local fixture.
     if (process.env.BAZAAR_TEST_DESIGN === '1') {
-      assert.equal(new URL(base).hostname, '127.0.0.1');
+      assert.equal(new URL(base).hostname, pin ? 'localhost' : '127.0.0.1');
       const visitor = await browser.newPage();
       watch(visitor, 'design-visitor');
       await m.click('nav a[href="/admin/design"]');
@@ -262,6 +268,19 @@ async function noOverflow(page, label) {
     await mp.goto(`${base}/admin`);
     await noOverflow(mp, 'phone admin');
     await shot(mp, '11-admin-phone');
+    if (pin && process.env.BAZAAR_TEST_DESIGN === '1') {
+      const session = (await mctx.cookies()).find(c => c.name === '__Host-bz_session');
+      assert(session && session.httpOnly && session.secure && session.sameSite === 'Lax');
+      await m.goto(base + '/admin/orders');
+      await m.click('table a >> nth=0');
+      await m.check('input[name=confirm]');
+      await m.click('button.danger');
+      await m.waitForURL(/m=refunded/);
+      await m.click('form[action="/logout"] button');
+      await m.waitForURL(base + '/login');
+      await m.goto(base + '/admin');
+      assert.equal(m.url(), base + '/login');
+    }
     assert.deepEqual(problems, [], problems.join('\n'));
     console.log(`ok ${base} screenshots in ${out}`);
   } finally {

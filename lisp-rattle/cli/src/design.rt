@@ -77,8 +77,7 @@ pub fn page(
     let mut source = live.clone();
     let mut publish = false;
     if r.post {
-        let mut revisions = form.iter().filter(|(k, _)| k == "revision");
-        if revisions.next().map(|(_, v)| v) != Some(&revision) || revisions.next().is_some() {
+        if !lisp_rattle::forms::same_revision(form, &revision) {
             return Ok(Response::html(
                 409,
                 pages::admin(

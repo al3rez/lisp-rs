@@ -139,7 +139,7 @@ pub fn page(c: &mut Core, nav: &Nav, r: &Req) -> Result<Resp> {
     let mut publish = false;
     if r.method == "POST" {
         let f = &r.form;
-        if field(f, "revision") != rev {
+        if !super::forms::same_revision(f, &rev) {
             return Ok(Resp::html(
                 409,
                 pages::admin(

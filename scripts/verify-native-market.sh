@@ -18,7 +18,9 @@ trap cleanup EXIT
 umask 077
 port=$(python3 -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0));print(s.getsockname()[1])')
 origin="https://localhost:$port"
-PYTHONPATH=lisp-rattle python3 -B - "$dir" "$origin" "${LISP_RATTLE_HOST:-target/release/lisp-rs}" <<'PY'
+mode=${3:-buyer}
+[[ $mode == buyer || $mode == --merchant ]]
+PYTHONPATH=lisp-rattle python3 -B - "$dir" "$origin" "${LISP_RATTLE_HOST:-target/release/lisp-rs}" "$mode" <<'PY'
 import json, socket, sys
 from pathlib import Path
 from market_test import assets, running, seed
@@ -32,7 +34,8 @@ with socket.socket() as sock:
 with running([sys.argv[3], "bazaar", assets / "theme.lisp", root, str(port)], f"http://127.0.0.1:{port}"):
     pass
 (root / "control.sock").unlink(missing_ok=True)
-seed(root / "bazaar.sqlite3")
+if sys.argv[4] == "buyer":
+    seed(root / "bazaar.sqlite3")
 PY
 docker run --rm --network none --platform linux/amd64 --entrypoint cat \
     caddy:2-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0 /usr/bin/caddy >"$dir/caddy"
@@ -54,7 +57,17 @@ id=$(docker run --rm -d --platform linux/amd64 --read-only --cap-drop ALL \
     /native bazaar /assets /tmp/shop "$ORIGIN" &
     exec /fixture/caddy run --config /fixture/Caddyfile')
 for i in {1..60}; do
-    curl -kfsS --max-time 2 "$origin/s/fieldwork" >/dev/null 2>&1 && break
+    curl -kfsS --max-time 2 "$origin/healthz" >/dev/null 2>&1 && break
     sleep .2
 done
-node scripts/native-market-browser.cjs "$origin"
+# Only trust this short-lived fixture key in the test browser.
+export BAZAAR_TEST_SPKI
+BAZAAR_TEST_SPKI=$(docker exec "$id" openssl x509 -in /tmp/test.crt -pubkey -noout |
+    openssl pkey -pubin -outform der | openssl dgst -sha256 -binary | openssl base64 -A)
+[[ $BAZAAR_TEST_SPKI =~ ^[A-Za-z0-9+/]{43}=$ ]]
+if [[ $mode == --merchant ]]; then
+    BAZAAR_TEST_DESIGN=1 BAZAAR_EMAIL="merchant@example.test" BAZAAR_PASSWORD="$(openssl rand -hex 20)" \
+        node scripts/bazaar-browser.cjs "$origin" "${4:-$dir/screenshots}"
+else
+    node scripts/native-market-browser.cjs "$origin"
+fi

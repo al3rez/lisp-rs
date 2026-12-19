@@ -181,7 +181,7 @@ impl App {
         let version = storage::next_version(self.version, expected)?;
         let candidate = build(code, version, self.image.lookup(STATE), self.interrupt())?;
         self.check_storage()?;
-        storage::publish(&mut self.db, expected, version, code, None).map_err(storage::local)?;
+        storage::publish(&mut self.db, expected, version, code, None, |_| Ok(())).map_err(storage::local)?;
         self.image = candidate;
         self.version = version;
         self.source = code.to_owned();

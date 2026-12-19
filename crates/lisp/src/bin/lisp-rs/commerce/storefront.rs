@@ -145,7 +145,7 @@ fn shop(c: &mut Core, r: &Req, ctx: &Ctx, cookie: Option<&str>, mut saved: Saved
             };
             page(c, 200, "home", data)
         }
-        (false, ["theme.css"]) => Ok(c.release.theme.reply(&r.uri, &r.headers)),
+        (false, ["theme.css"]) => c.release.theme.stylesheet(&c.db, &r.uri, &r.headers),
         (false, ["p", handle]) => match db::product_by_handle(&c.db, id, handle)? {
             Some(mut p) => {
                 saved.mark(&mut p);

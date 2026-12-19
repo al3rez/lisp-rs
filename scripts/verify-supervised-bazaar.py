@@ -31,8 +31,8 @@ SHOP = "/state/private/shop"
 CONFIG = ROOT / "ops/native-bazaar/compose.yaml"
 
 
-def run(*args, env=None, timeout=120, fail=False, contains=None):
-    result = subprocess.run(args, env=env, capture_output=True, text=True, timeout=timeout)
+def run(*args, env=None, timeout=120, fail=False, contains=None, stdin=None):
+    result = subprocess.run(args, input=stdin, env=env, capture_output=True, text=True, timeout=timeout)
     if (result.returncode == 0) == fail or (contains and contains not in result.stderr):
         raise RuntimeError(f"unexpected exit {result.returncode} for {args[:3]}\n{result.stderr[-900:]}")
     return result.stdout.strip()
@@ -44,14 +44,17 @@ def listen_port():
         return s.getsockname()[1]
 
 
-def call(port, path, cookie="", form=None, status=None, origin=ORIGIN, host=HOST):
+def call(port, path, cookie="", form=None, status=None, origin=ORIGIN, host=HOST, cache=None):
     with closing(http.client.HTTPConnection("127.0.0.1", port, timeout=5)) as conn:
         headers = {"Origin": origin, "Host": host, "Cookie": cookie,
                    "Content-Type": "application/x-www-form-urlencoded"}
         conn.request("POST" if form else "GET", path, urlencode(form) if form else None, headers)
         res = conn.getresponse()
         body = res.read()
-        assert res.status == (status or (303 if form else 200)), (path, res.status)
+        expected = status or (303 if form else 200)
+        assert res.status in (expected if isinstance(expected, tuple) else (expected,)), (path, res.status)
+        if cache:
+            assert cache in res.getheader("Cache-Control", ""), (path, res.getheader("Cache-Control"))
         value = res.getheader("Set-Cookie", "")
         if value:
             assert value.startswith("__Host-") and "Secure" in value
@@ -518,7 +521,10 @@ if __name__ == "__main__":
     parser.add_argument("--previous", type=Path)
     parser.add_argument("--hangs", action="store_true")
     parser.add_argument("--launchd", action="store_true", help="bootstrap and unload temporary macOS jobs")
+    parser.add_argument("--buyers", type=int, help="run the concurrent mock checkout and theme swap drill alone")
     args = parser.parse_args()
+    if args.buyers is not None and (not 2 <= args.buyers <= 64 or args.buyers % 2 or args.hangs or args.launchd or args.previous):
+        parser.error("--buyers requires an even count from 2 to 64 and no other flags")
     if not __debug__ or not os.getuid() or not os.getgid():
         parser.error("requires a non-root user and assertions enabled")
     if hashlib.sha256(args.binary.read_bytes()).hexdigest() != args.digest:
@@ -528,5 +534,12 @@ if __name__ == "__main__":
         parser.error("expected a local Docker Unix socket")
     os.umask(0o077)
     with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
-        drill(lambda: Instance(["docker", "--host", endpoint], args.binary.resolve(), args.digest),
-              Path(tmp), args.previous, args.hangs, args.launchd)
+        def factory():
+            return Instance(["docker", "--host", endpoint], args.binary.resolve(), args.digest)
+
+        if args.buyers:
+            from native_shoppers import exercise
+            with factory().volume() as store:
+                exercise(store, Path(tmp), SHOP, args.buyers)
+        else:
+            drill(factory, Path(tmp), args.previous, args.hangs, args.launchd)

@@ -279,8 +279,46 @@ impl Asset {
         );
         url
     }
+    pub fn archive(&self, db: &crate::Database, version: i64, path: &str) -> Fallible<()> {
+        let url = format!("{path}?{}", self.version);
+        db.change(
+            lisp_rattle::theme::SAVE_STYLE,
+            &[
+                &version.to_string(),
+                &url,
+                std::str::from_utf8(&self.bytes)?,
+            ],
+        )
+    }
+
+    pub fn stylesheet(&self, db: &crate::Database, path: &str, r: &Request) -> Fallible<Response> {
+        use lisp_rattle::theme;
+        if r.query == self.version {
+            return Ok(self.reply(r));
+        }
+        let Some(url) = theme::historical_url(path, &r.query) else {
+            return Ok(self.reply(r));
+        };
+        if db.run(theme::HAS_STYLES, &[])?.is_none() {
+            return Ok(self.reply(r));
+        }
+        let Some(body) = db.historical_style(&url)? else {
+            return Ok(self.reply(r));
+        };
+        let version = format!("v={}", &digest::sha256(&body)[..32]);
+        if version != r.query {
+            return Err("corrupt release stylesheet".into());
+        }
+        let old = Asset {
+            version,
+            mime: self.mime,
+            bytes: Arc::new(body.into_bytes()),
+        };
+        Ok(old.reply(r))
+    }
+
     pub fn reply(&self, r: &Request) -> Response {
-        let extra = if r.query == self.version {
+        let extra = if r.query == self.version && !r.path.starts_with("/admin/") {
             format!("ETag: \"{}\"\r\n", self.version)
         } else {
             String::new()

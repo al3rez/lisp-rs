@@ -26,6 +26,31 @@ impl Asset {
         css
     }
 
+    pub fn archive(&self, db: &super::Connection, version: i64) -> super::Result<()> {
+        let body = std::str::from_utf8(&self.plain)?;
+        db.execute(super::theme::SAVE_STYLE, rusqlite::params![version, self.url, body])?;
+        Ok(())
+    }
+
+    pub fn stylesheet(&self, db: &super::Connection, uri: &Uri, headers: &HeaderMap) -> super::Result<Resp> {
+        use super::theme;
+        use rusqlite::OptionalExtension;
+        let (path, current) = self.url.split_once('?').expect("versioned stylesheet");
+        let query = uri.query().unwrap_or_default();
+        if query != current
+            && let Some(url) = theme::historical_url(path, query)
+            && db.prepare(theme::HAS_STYLES)?.exists([])?
+            && let Some(body) = db.query_row(theme::LOAD_STYLE, [&url], |row| row.get::<_, String>(0)).optional()?
+        {
+            let old = Self::css(path, body);
+            if old.url != url {
+                return Err("corrupt release stylesheet".into());
+            }
+            return Ok(old.reply(uri, headers));
+        }
+        Ok(self.reply(uri, headers))
+    }
+
     pub fn reply(&self, uri: &Uri, headers: &HeaderMap) -> Resp {
         let versioned = uri.query() == self.url.split_once('?').map(|(_, v)| v);
         let cache = if self.url.starts_with("/admin/") {

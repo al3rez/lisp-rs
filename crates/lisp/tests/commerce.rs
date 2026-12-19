@@ -937,8 +937,16 @@ fn merchant_builds_a_store_and_customers_buy_from_it() {
     assert!(updated.body.ends_with("<!-- night -->"));
     assert_ne!(theme_url(&updated), theme_url(&store));
     assert!(shopper.get(theme_url(&updated)).body.ends_with("/*night*/"));
+    let retained = shopper.get(theme_url(&store));
+    assert_eq!(retained.body, css.body);
     assert_eq!(
-        shopper.get(theme_url(&store)).header("cache-control"),
+        retained.header("cache-control"),
+        versioned.header("cache-control")
+    );
+    assert_eq!(
+        shopper
+            .get("/s/kiln/theme.css?v=00000000000000000000000000000000")
+            .header("cache-control"),
         Some("no-store")
     );
     assert!(

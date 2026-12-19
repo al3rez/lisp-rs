@@ -79,7 +79,14 @@ pub fn check(db: &Connection, expected: i64) -> DbResult<()> {
 
 // Both services retain the same 32-version release history. Bazaar uses
 // Unix seconds while the application schema defaults to CURRENT_TIMESTAMP.
-pub fn publish(db: &mut Connection, expected: i64, version: i64, source: &str, created: Option<i64>) -> DbResult<()> {
+pub fn publish(
+    db: &mut Connection,
+    expected: i64,
+    version: i64,
+    source: &str,
+    created: Option<i64>,
+    archive: impl FnOnce(&Connection) -> DbResult<()>,
+) -> DbResult<()> {
     let tx = db.transaction()?;
     if let Some(now) = created {
         tx.execute(
@@ -92,6 +99,7 @@ pub fn publish(db: &mut Connection, expected: i64, version: i64, source: &str, c
     if tx.execute("UPDATE live SET version=? WHERE id=1 AND version=?", [version, expected])? != 1 {
         return Err("stale release: externally changed database".into());
     }
+    archive(&tx)?;
     tx.execute("DELETE FROM releases WHERE version <= ?", [version - 32])?;
     tx.commit()?;
     Ok(())

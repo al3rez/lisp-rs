@@ -1,5 +1,7 @@
 """Private native release and crash recovery drills. Disposable mock orders only."""
+import http.client
 import json
+import shutil
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from hashlib import sha256
@@ -43,10 +45,18 @@ def test(folder, binary, host=None):
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
     url = f"http://127.0.0.1:{port}"
+    invalid = folder / "invalid"
+    shutil.copytree(assets, invalid)
+    (invalid / "assets/design.css").write_bytes(bytes([255]))
+    refused = subprocess.run([binary, "init-bazaar", invalid, folder / "refused", url],
+                             capture_output=True, timeout=20)
+    assert refused.returncode == 1 and b"UTF-8 design.css" in refused.stderr, refused.stderr
+    assert not (folder / "refused").exists()
     root = folder / "live"
     subprocess.run([binary, "init-bazaar", assets, root, url], check=True)
     source = (assets / "theme.lisp").read_text()
     changed = source.replace("Add to cart", "Buy today")
+    changed = changed.replace("(str base-css market-css atelier-css)", '(str base-css market-css atelier-css "/* new */")')
     product = shop + "/p/speckled-mug"
     file = root / "bazaar.sqlite3"
     seed(file)
@@ -70,6 +80,7 @@ def test(folder, binary, host=None):
         command(root, "PUBLISH 1\n" + changed, False)
         assert b"Add to cart" in request(root, url, product)[1]
         assert sql("SELECT count(*) FROM releases") == (1,)
+    assert not sql("SELECT 1 FROM sqlite_schema WHERE name='release_styles'")
     sql("DROP TRIGGER fault")
     with start(root):
         assert (root / "control.sock").stat().st_mode & 0o777 == 0o600
@@ -82,10 +93,15 @@ def test(folder, binary, host=None):
             command(root, "PUBLISH 1\n" + bad, False)
         cookie = request(root, url, add, form=dict(variant=1, quantity=2))[0]["Set-Cookie"].split(";")[0]
         confirmation = review(request(root, url, cart, cookie)[1])
+        css = request(root, url, shop + "/theme.css")[1]
+        prior = shop + "/theme.css?v=" + sha256(css).hexdigest()[:32]
         with ThreadPoolExecutor(4) as pool:
             outcomes = list(pool.map(lambda _: command(root, "PUBLISH 1\n" + changed, None), range(4)))
         assert outcomes.count("ok 2\n") == 1 and sum("stale" in out for out in outcomes) == 3, outcomes
         assert b"Buy today" in request(root, url, product)[1]
+        assert request(root, url, shop + "/theme.css")[1] == css + b"/* new */"
+        headers, saved = request(root, url, prior)
+        assert saved == css and "immutable" in headers["Cache-Control"]
         assert cli("rollback","2","1") == "3"
         assert b"Add to cart" in request(root, url, product)[1]
         assert command(root, "ROLLBACK 3 2") == "4"
@@ -127,6 +143,9 @@ def test(folder, binary, host=None):
         assert "lisp_release_failures_total 7" in metrics
         assert "lisp_queue_depth 0" in metrics
         assert sql("SELECT count(*),min(version),max(version) FROM releases") == (32, 6, 37)
+        assert sql("SELECT count(*),min(version),max(version) FROM release_styles") == (62, 6, 36)
+        headers, fallback = request(root, url, prior)
+        assert fallback != css and "no-store" in headers["Cache-Control"]
     with start(root):
         assert json.loads(command(root, "PROBE"))["version"] == 37
         assert cli("publish", "37", assets / "theme.lisp") == "38"
@@ -161,6 +180,7 @@ def test(folder, binary, host=None):
     assert recovered.stat().st_mode & 0o777 == 0o700
     with start(recovered):
         assert b"Buy today" in request(recovered, url, product)[1]
+        assert request(recovered, url, prior)[1] == css
         order = request(recovered, url, pay, cookie, customer)[0]["Location"]
         request(recovered, url, pay, cookie, customer, 410)
         receipt = request(recovered, url, order, cookie)[1]
@@ -173,6 +193,11 @@ def test(folder, binary, host=None):
         with running([host, "bazaar", "-", recovered, str(port)], url):
             assert json.loads(command(recovered, "PROBE"))["version"] == 4
             assert json.loads(command(recovered, "STATUS"))["paid_orders"] == 1
+            with closing(http.client.HTTPConnection("127.0.0.1", port, timeout=8)) as conn:
+                conn.request("GET", prior)
+                response = conn.getresponse()
+                assert response.status == 200 and response.read() == css
+                assert "immutable" in response.getheader("Cache-Control")
     assert sql("SELECT status FROM orders") == ("pending",)
     print("Native trusted restore, refusal cases, single settlement, durable receipt and original isolation passed")
 

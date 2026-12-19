@@ -20,6 +20,7 @@ a Linux amd64 runtime and a native ARM64 Caddy on the Mac.
 ```sh
 LISP_RATTLE_RENDERER="$paired_launcher" python3 -B scripts/verify-supervised-bazaar.py \
   "$STORE_BINARY" "$STORE_DIGEST" --previous "$paired_executable" --hangs
+python3 -B scripts/verify-supervised-bazaar.py "$STORE_BINARY" "$STORE_DIGEST" --buyers 64
 ops/native-bazaar/soak.sh start "$STORE_BINARY" "$STORE_DIGEST"
 ```
 
@@ -27,6 +28,21 @@ Set `paired_launcher` and `paired_executable` to the absolute paths of the
 trusted renderer launcher and host used by the paired service. For a
 development host without an external renderer, omit the environment
 assignment and use `--previous target/release/lisp-rs`.
+
+The separate `--buyers` drill accepts an even number from 2 to 64.
+Each visitor reviews the same item before a release. Half as many units
+are available. Four readers verify public stylesheet hashes throughout
+the publish, rollback and rejected update. The drill requires one paid
+order per unit, explicit stock refusals for everyone else, rejected
+payment replays, a consistent backup and identical receipts after
+restart. Latencies include the local HTTP proxy and exclude TLS.
+
+Both hosts save the outgoing storefront and editor CSS in the publishing
+transaction. The first publish creates the optional `release_styles`
+table. Each subsequent publish retains both styles until the associated
+release ages out of the 32-version history. Pre-upgrade history is not
+backfilled. Missing fingerprints receive current CSS with caching disabled.
+Editor styles require an authenticated session and stay private.
 
 The drill creates and removes its own tagged volumes. Its HTTP client
 only connects to 127.0.0.1 with a synthetic Host header. The soak command

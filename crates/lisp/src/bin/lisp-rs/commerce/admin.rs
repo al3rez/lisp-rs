@@ -37,7 +37,7 @@ pub(super) async fn admin(r: Req, ctx: &Arc<Ctx>) -> Resp {
                 Resp::html(200, pages::dashboard(&nav, m, &home))
             }
             (_, ["design"]) => design::page(c, &nav, &r)?,
-            (false, ["design.css"]) => c.release.design_css.reply(&r.uri, &r.headers),
+            (false, ["design.css"]) => c.release.design_css.stylesheet(&c.db, &r.uri, &r.headers)?,
             (false, ["products"]) => Resp::html(200, pages::product_list(&nav, m, &db::products(&c.db, id, false)?)),
             (_, ["products", target]) => {
                 // Check the exact product and inventory the merchant saw in

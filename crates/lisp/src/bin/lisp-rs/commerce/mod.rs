@@ -258,7 +258,13 @@ impl Core {
                 return Err(format!("release removes {column} \"{missing}\", which is in use").into());
             }
         }
-        storage::publish(&mut self.db, expected, version, source, Some(db::now()))?;
+        storage::publish(&mut self.db, expected, version, source, Some(db::now()), |tx| {
+            tx.execute(theme::CREATE_STYLES, [])?;
+            for css in [&self.release.theme, &self.release.design_css] {
+                css.archive(tx, expected)?;
+            }
+            Ok(())
+        })?;
         self.release = candidate;
         eprintln!("event=publish version={version}");
         Ok(version.to_string())

@@ -92,6 +92,10 @@ pub fn control(store: &Store, site: &mut Market, command: &str) -> Fallible<Stri
     let (theme, files) = site.candidate(&source, version)?;
     store.write(|| {
         check_release(db, expected, &theme)?;
+        db.run(lisp_rattle::theme::CREATE_STYLES, &[])?;
+        for path in ["theme.css", "/admin/design.css"] {
+            site.files[path].archive(db, expected, path)?;
+        }
         db.change(
             "INSERT INTO releases(version,source,created) VALUES(?,?,unixepoch())",
             &[&version.to_string(), &source],

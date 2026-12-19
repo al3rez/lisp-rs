@@ -4,6 +4,23 @@ use crate::{Image, Value, merchant::slug_ok};
 type Result<T> = std::result::Result<T, String>;
 const MAX_PAGE: usize = 2 * 1024 * 1024;
 
+// Created on first Bazaar publish, so existing stores open without migration.
+// Retain exact bytes rather than re-evaluating old code on an HTTP request.
+pub const CREATE_STYLES: &str = "CREATE TABLE IF NOT EXISTS release_styles(
+    version INTEGER NOT NULL REFERENCES releases(version) ON DELETE CASCADE,
+    url TEXT NOT NULL, body TEXT NOT NULL, PRIMARY KEY(url,version)) WITHOUT ROWID";
+pub const SAVE_STYLE: &str = "INSERT INTO release_styles(version,url,body) VALUES(?,?,?)";
+pub const HAS_STYLES: &str = "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='release_styles'";
+pub const LOAD_STYLE: &str = "SELECT body FROM release_styles WHERE url=? ORDER BY version DESC LIMIT 1";
+
+pub fn historical_url(path: &str, query: &str) -> Option<String> {
+    let hash = query.strip_prefix("v=")?;
+    if hash.len() == 32 && hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Some(format!("{path}?{query}"));
+    }
+    None
+}
+
 pub struct Draft {
     image: Image,
     pub css: String,

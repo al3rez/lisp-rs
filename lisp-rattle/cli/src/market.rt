@@ -19,7 +19,7 @@ use std::{collections::BTreeMap, fs, io::Read};
 pub struct Market {
     pub theme: Theme,
     bindings: Image,
-    editor_css: Vec<u8>,
+    editor_css: String,
     pub assets: String,
     pub attempts: crate::identity::Attempts,
     pub version: i64,
@@ -190,7 +190,8 @@ impl Market {
                     .to_owned(),
             )?;
         }
-        let editor_css = read(&format!("{assets}/assets/design.css"), 1024 * 1024)?;
+        let editor_css = String::from_utf8(read(&format!("{assets}/assets/design.css"), 1024 * 1024)?)
+            .map_err(|_| "expected UTF-8 design.css")?;
         let theme = Self::compile(image.clone(), &editor_css, &mut files, source, version)?;
         let sample = String::from_utf8(read(&format!("{assets}/summer.lisp"), 65536)?)?;
         let site = Self {
@@ -210,7 +211,7 @@ impl Market {
 
     fn compile(
         image: Image,
-        editor_css: &[u8],
+        editor_css: &str,
         files: &mut BTreeMap<String, Asset>,
         source: &str,
         version: i64,
@@ -220,7 +221,7 @@ impl Market {
         let css = Asset::install(files, "theme.css", mime, draft.css.as_bytes().to_vec());
         let mut stylesheet = draft.css.as_bytes().to_vec();
         stylesheet.push(b'\n');
-        stylesheet.extend_from_slice(editor_css);
+        stylesheet.extend_from_slice(editor_css.as_bytes());
         let design = Asset::install(files, "/admin/design.css", mime, stylesheet);
         let theme = draft.finish(&css, &design)?;
         Ok(theme)
@@ -295,7 +296,7 @@ impl Market {
         };
         let id = num(&data, "id")?;
         if !r.post && rest == ["theme.css"] && boolean(&data, "published") == Some(true) {
-            return Ok(self.files["theme.css"].reply(r));
+            return self.files["theme.css"].stylesheet(db, "theme.css", r);
         }
         put(&mut data, "release", signed(self.version));
         if !self.designs.contains_key(&id) {

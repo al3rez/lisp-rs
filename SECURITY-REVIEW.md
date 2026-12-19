@@ -380,3 +380,22 @@ new flag, and the export removes its private snapshot after the archive
 sync, before restoring the verification copy. Check for private orphan
 files after interruptions as described in the
 [operator guide](lisp-rattle/README.md#operate-a-native-mock-store).
+
+## Native single-host supervisor, 2026-12-19
+
+A separate local AI reviewer inspected the supervisor, offline export,
+migration tests and structured retry status change. The first pass
+identified a readiness gap. The HTTP liveness path could keep returning
+success when credentials were unusable. The Docker owner check now
+also invokes the private probe. HTTP liveness alone governs automatic
+restarts, so a slow backup cannot restart a responsive writer merely
+by occupying its control socket. The isolated drill exercised this
+distinction by temporarily changing synthetic key permissions.
+
+The reviewer cleared the revised code for private mock rehearsal.
+Export takes the writer lock only while copying the database. It cannot
+prevent the previous service manager from restarting after it exits.
+The [runbook](ops/native-bazaar/README.md) requires explicit fencing
+during a switch. A buffered digest also avoids requiring Python 3.11 on
+the exporting host. The review was local source inspection. It did not
+certify a deployment, external payment integration or the Docker host.

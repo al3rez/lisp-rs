@@ -302,6 +302,9 @@ Bazaar host. Never run both owners against the same data simultaneously.
 
 ## Native mock Bazaar
 
+For container supervision, loopback routing, automatic restarts, recovery
+drills and the 48-hour test, see [the operator guide](../ops/native-bazaar/README.md).
+
 The native binary handles merchant signup, login, sessions, inventory,
 settings, live design previews, publishing, history, carts, checkout,
 fulfillment and full mock refunds. It also serves the Classic exhibit.

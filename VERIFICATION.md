@@ -1051,3 +1051,71 @@ Require a completed process with exit code zero, no OOM kill, a final
 Keep the paired service running until the native deployment has also
 passed supervision, final data synchronization and rollback checks.
 A completed mock run cannot qualify a store for real payments.
+
+## Native single-host recovery, 2026-12-19
+
+Linux Rattle build `9e922e5` produced `classic_store` with SHA-256
+`dde63585e3e9c86b67a58df80f45820dd4ce1a51e80d3599393e36f86b1970bf`.
+SQLite had encoded the nested retry summary as text. The status
+command now returns an object with a count, age and orders array.
+Both empty and populated responses passed on Linux and in the Mac
+preview. Cross-host commerce, Classic, TLS, exhausted-disk, native
+Chrome merchant and recovery checks passed again. The private
+networkless store-copy rehearsal matched all 19 tables including
+row IDs before and after monitored backup and restoration.
+
+[The supervised drill](scripts/verify-supervised-bazaar.py) exercised
+the [deployment](ops/native-bazaar/README.md) on disposable local
+Docker volumes, with `--previous target/release/lisp-rs --hangs`.
+An initial internal-only Docker bridge passed container health while
+missing the host port. The deployment now uses a dedicated bridge and
+an explicit 127.0.0.1 port binding. The drill verifies it from the Mac.
+The native writer had networking disabled. Caddy saw only the request
+socket in the data volume. No actual Tailscale route was moved.
+
+| Injected event | Time to successful loopback health response |
+| --- | ---: |
+| Killed writer during pending checkout | 0.82 s |
+| Killed proxy before payment | 0.47 s |
+| Frozen writer | 27.82 s |
+| Frozen proxy | 20.28 s |
+
+These are individual observations. The first frozen-writer trial took
+60.9 s before the watchdog adjustments. The final drill also refused
+a wrong digest, missing key and second writer. It detected invalid key
+permissions while HTTP remained responsive. A buyer completed payment
+once after both crashes. A full container teardown, removal of the
+initial data volume and fresh restore retained the receipt and merchant
+session. The previous host reopened release 3. Offline export refused
+the active writer and, after shutdown, preserved release 4 published
+by that host. The second migration back to native maintained the same
+sessions, receipt and replay protection.
+
+The supervised workload completed 263 requests, 14 purchases, seven
+refunds, three restarts and five verified backups in 31.32 seconds.
+The direct workload separately completed 280 requests, 15 purchases,
+seven refunds and five verified backups. The default portable workload
+also passed. Logs and 19 browser screenshots are under the ignored
+`target/rt-lab/supervised` directory.
+
+At 08:39:48 Bangkok time on December 19 the 48-hour supervisor run
+started with the new digest and pinned harness `cbdf849`. Its first
+checkpoint included a purchase, a base release and a verified backup.
+The earlier `ded0beb` workload covers a different executable. Check
+the new run from the repository root with
+
+```sh
+ops/native-bazaar/soak.sh check lisp-native-cbdf849-ryIq3JTG \
+  dde63585e3e9c86b67a58df80f45820dd4ce1a51e80d3599393e36f86b1970bf
+```
+
+The gate returned 2 for running. An exit of zero requires final
+success. The networkless workload covers the writer and supervisor.
+Caddy was tested separately in the crash drill. The live service
+stayed on paired release 7. Read-only TLS checks passed for the 34
+Classic product pages and photos, all 11 tabs and six Fieldwork pages.
+The existing worker advanced from 284 to 319 renders without a restart.
+The original 18 tables matched the pre-handoff snapshot. Standalone
+activation, a final fenced data transfer and live post-switch checks
+remain outstanding. Single-host restart protection cannot provide
+automatic failover during host loss.

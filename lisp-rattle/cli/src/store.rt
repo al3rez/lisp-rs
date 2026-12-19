@@ -1,0 +1,435 @@
+#![dialect(Rust)]
+//! Native Classic storefront. One SQLite connection and one Lisp owner.
+//! Only FastCGI framing and socket writes run on the responder threads.
+mod digest;
+mod owner;
+mod sqlite;
+mod storefront;
+mod wire;
+
+use lisp_rattle::{Value, classic::EMPTY};
+use sqlite::Database;
+use std::{
+    fs::{self, File, OpenOptions},
+    io::{self, Read, Write},
+    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
+    sync::mpsc::{SyncSender, sync_channel},
+    thread,
+    time::{Duration, Instant},
+};
+use storefront::{Request, Response, Shop};
+
+type Fallible<T> = Result<T, Box<dyn std::error::Error>>;
+const SOURCE_LIMIT: usize = 1024 * 1024;
+const LIFETIME: i64 = 90 * 86400;
+type Stamp = (u64, u64);
+unsafe extern "C" {
+    safe fn geteuid() -> u32;
+}
+
+fn stamp(file: &str, uid: u32) -> Fallible<Stamp> {
+    let m = fs::symlink_metadata(file)?;
+    if !m.is_file() || m.uid() != uid || m.nlink() != 1 || m.mode() & 0o777 != 0o600 {
+        return Err("expected private regular file".into());
+    }
+    Ok((m.dev(), m.ino()))
+}
+
+struct Store {
+    db: Database,
+    root: std::path::PathBuf,
+    directory: Stamp,
+    name: &'static str,
+    uid: u32,
+    file: Stamp,
+    lock: File,
+}
+
+impl Store {
+    fn open(dir: &str, init: bool) -> Fallible<Self> {
+        if init {
+            fs::DirBuilder::new().mode(0o700).create(dir)?;
+        }
+        let root = fs::symlink_metadata(dir)?;
+        if !root.is_dir() || root.uid() != geteuid() || root.mode() & 0o777 != 0o700 {
+            return Err("expected a private store directory".into());
+        }
+        let absolute = fs::canonicalize(dir)?;
+        std::env::set_current_dir(&absolute)?;
+        let here = fs::metadata(".")?;
+        if (here.dev(), here.ino()) != (root.dev(), root.ino()) {
+            return Err("store moved".into());
+        }
+        let uid = root.uid();
+        let lock = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .custom_flags(if std::env::consts::OS == "macos" {
+                0x104
+            } else {
+                0x20800
+            })
+            .open("owner.lock")?;
+        lock.try_lock().map_err(|_| "store is already running")?;
+        if init {
+            OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open("classic.sqlite3")?;
+        }
+        let name = match (
+            fs::symlink_metadata("classic.sqlite3"),
+            fs::symlink_metadata("bazaar.sqlite3"),
+        ) {
+            (Ok(_), Err(e)) if e.kind() == io::ErrorKind::NotFound => "classic.sqlite3",
+            (Err(e), Ok(_)) if e.kind() == io::ErrorKind::NotFound => "bazaar.sqlite3",
+            _ => return Err("expected exactly one store file".into()),
+        };
+        let file = stamp(name, uid)?;
+        for suffix in ["-wal", "-shm", "-journal"] {
+            let path = format!("{name}{suffix}");
+            match fs::symlink_metadata(&path) {
+                Ok(_) => {
+                    stamp(&path, uid)?;
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+                Err(e) => return Err(e.into()),
+            }
+        }
+        let db = Database::open(name)?;
+        let store = Self {
+            db,
+            root: absolute,
+            directory: (root.dev(), root.ino()),
+            name,
+            uid,
+            file,
+            lock,
+        };
+        store.check()?;
+        let db = &store.db;
+        db.run("PRAGMA trusted_schema=OFF", &[])?;
+        db.run("PRAGMA synchronous=FULL", &[])?;
+        if init {
+            db.run("BEGIN IMMEDIATE", &[])?;
+            db.run("CREATE TABLE classic_sessions(token TEXT PRIMARY KEY,data TEXT NOT NULL,expires INTEGER NOT NULL)",&[])?;
+            db.run(
+                "CREATE INDEX classic_expiry ON classic_sessions(expires)",
+                &[],
+            )?;
+            db.run("PRAGMA user_version=1", &[])?;
+            db.run("COMMIT", &[])?;
+            File::open(".")?.sync_all()?;
+        }
+        let version = db.run("PRAGMA user_version", &[])?;
+        let standalone = name == "classic.sqlite3";
+        if !matches!(
+            (standalone, version.as_deref()),
+            (true, Some("1" | "2")) | (false, Some("3"))
+        ) || db.run("PRAGMA quick_check(1)", &[])?.as_deref() != Some("ok")
+            || db
+                .run(
+                    "SELECT type FROM sqlite_schema WHERE name='classic_sessions'",
+                    &[],
+                )?
+                .as_deref()
+                != Some("table")
+        {
+            return Err("invalid Classic store".into());
+        }
+        db.run(
+            "SELECT data FROM classic_sessions WHERE token=?1 AND expires>unixepoch() LIMIT 0",
+            &[""],
+        )?;
+        // Standalone v1 held visitor data only. Keep releases separate
+        // from Bazaar's own schema, theme and migration history.
+        if standalone && version.as_deref() == Some("1") {
+            db.run("BEGIN IMMEDIATE", &[])?;
+            db.run(
+                "CREATE TABLE IF NOT EXISTS classic_releases(version INTEGER PRIMARY KEY,source TEXT NOT NULL)",
+                &[],
+            )?;
+            db.run(
+                "CREATE TRIGGER IF NOT EXISTS prune AFTER INSERT ON classic_releases BEGIN
+                    DELETE FROM classic_releases WHERE version<=NEW.version-33; END",
+                &[],
+            )?;
+            db.run("PRAGMA user_version=2", &[])?;
+            db.run("COMMIT", &[])?;
+        }
+        if !standalone
+            && db
+                .run(
+                    "SELECT 1 FROM orders WHERE status='pending' OR refund_sync=1 LIMIT 1",
+                    &[],
+                )?
+                .is_some()
+        {
+            return Err("finish payment reconciliation in Bazaar first".into());
+        }
+        Ok(store)
+    }
+
+    fn check(&self) -> Fallible<()> {
+        let dir = fs::symlink_metadata(&self.root)?;
+        if !dir.is_dir()
+            || dir.uid() != self.uid
+            || dir.mode() & 0o777 != 0o700
+            || (dir.dev(), dir.ino()) != self.directory
+        {
+            return Err("store directory changed".into());
+        }
+        let lock = self.lock.metadata()?;
+        if stamp("owner.lock", self.uid)? != (lock.dev(), lock.ino())
+            || stamp(self.name, self.uid)? != self.file
+        {
+            return Err("store changed".into());
+        }
+        Ok(())
+    }
+
+    fn request(&self, shop: &mut Shop, r: &Request) -> Fallible<Response> {
+        self.check()?;
+        if !r.post {
+            return self.visit(shop, r);
+        }
+        self.db.run("BEGIN IMMEDIATE", &[])?;
+        let result = self.visit(shop, r).and_then(|reply| {
+            self.check()?;
+            self.db.run("COMMIT", &[])?;
+            Ok(reply)
+        });
+        if result.is_err() && self.db.run("ROLLBACK", &[]).is_err() {
+            // No further work after an uncertain SQLite outcome.
+            eprintln!("reopen store after transaction failure");
+            std::process::exit(1);
+        }
+        result
+    }
+
+    fn visit(&self, shop: &mut Shop, r: &Request) -> Fallible<Response> {
+        let db = &self.db;
+        let saved = match &r.cookie {
+            Some(key) => db.run(
+                "SELECT data FROM classic_sessions WHERE token=?1 AND expires>unixepoch()",
+                &[&digest::sha256(key)],
+            )?,
+            None => None,
+        };
+        let state = Value::from_json(saved.as_deref().unwrap_or(EMPTY))?;
+        if !r.post {
+            return shop.render(r, &state);
+        }
+        let (dest, next) = match shop.catalog.change(&r.parts(), &r.fields, &state) {
+            Ok(change) => change,
+            Err((code, msg)) => return Ok(Response::error(code, msg)),
+        };
+        if !dest.starts_with("/classic") || dest.bytes().any(|b| b <= 32 || b >= 127) {
+            return Err("invalid redirect".into());
+        }
+        let key = match (&r.cookie, &saved) {
+            (Some(key), Some(_)) => key.clone(),
+            _ => {
+                let mut random = [0u8; 32];
+                File::open("/dev/urandom")?.read_exact(&mut random)?;
+                let mut key = String::new();
+                for byte in random {
+                    key.push_str(&format!("{byte:02x}"));
+                }
+                key
+            }
+        };
+        let data = next.to_json()?;
+        if data.len() > SOURCE_LIMIT {
+            return Err("session too large".into());
+        }
+        db.run(
+            "DELETE FROM classic_sessions WHERE expires<=unixepoch()",
+            &[],
+        )?;
+        let sql = if saved.is_some() {
+            "UPDATE classic_sessions SET data=?2,expires=unixepoch()+?3 WHERE token=?1"
+        } else {
+            "INSERT INTO classic_sessions(token,data,expires) VALUES(?1,?2,unixepoch()+?3)"
+        };
+        db.run(sql, &[&digest::sha256(&key), &data, &LIFETIME.to_string()])?;
+        if !db.changed_one() {
+            return Err("session write failed".into());
+        }
+        Ok(Response::redirect(dest, key, r.secure))
+    }
+}
+
+enum Job {
+    Request(Request, Instant, SyncSender<Response>),
+    Control(String, SyncSender<Result<String, String>>),
+}
+
+fn control(store: &Store, shop: &mut Shop, command: &str) -> Fallible<String> {
+    store.check()?;
+    if command.trim() == "status" {
+        return Ok(shop.version.to_string());
+    }
+    let (line, body) = command.split_once('\n').unwrap_or((command, ""));
+    let (op, expected) = line.split_once(' ').ok_or("expected version")?;
+    if expected.parse::<i64>()? != shop.version {
+        return Err("release changed".into());
+    }
+    let source = match op {
+        "publish" if !body.is_empty() => body.to_owned(),
+        "rollback" if body.is_empty() => store
+            .db
+            .run(
+                "SELECT source FROM classic_releases ORDER BY version DESC LIMIT 1 OFFSET 1",
+                &[],
+            )?
+            .ok_or("no previous release")?,
+        _ => return Err("expected status, publish or rollback".into()),
+    };
+    let candidate = shop.compile(&source)?;
+    store.check()?;
+    let next = shop.version.checked_add(1).ok_or("version exhausted")?;
+    // One SQLite statement commits both the new release and the rollback
+    // window via the pruning trigger. An error leaves the running image alone.
+    store.db.run("INSERT INTO classic_releases(version,source)
+                  SELECT ?1,?2 WHERE (SELECT max(version) FROM classic_releases)=CAST(?3 AS INTEGER)",
+                  &[&next.to_string(),&source,&expected])?;
+    if !store.db.changed_one() {
+        return Err("release changed".into());
+    }
+    shop.image = candidate;
+    shop.version = next;
+    Ok(next.to_string())
+}
+
+fn serve(mut shop: Shop, store: Store, origin: &str) -> Fallible<()> {
+    let socket = owner::bind("classic.sock")?;
+    let (send, jobs) = sync_channel::<Job>(5);
+    if store.name == "classic.sqlite3" {
+        let socket = owner::bind("classic-control.sock")?;
+        let queue = send.clone();
+        thread::Builder::new().spawn(move || {
+            let _ = owner::listen(socket, |command| {
+                let (tx, rx) = sync_channel(1);
+                queue
+                    .send(Job::Control(command.to_owned(), tx))
+                    .map_err(|_| "owner stopped")?;
+                Ok(rx.recv().map_err(|_| "outcome unknown")??)
+            });
+            std::process::exit(1)
+        })?;
+    }
+    for _ in 0..4 {
+        let listener = socket.try_clone()?;
+        let queue = send.clone();
+        let origin = origin.to_owned();
+        thread::Builder::new().spawn(move || {
+            while let Ok(mut peer) = owner::accept(&listener) {
+                let Ok((id, fields, body)) = wire::receive(&mut peer) else {
+                    continue;
+                };
+                let head = wire::params(&fields).is_some_and(|p| p.method == Some("HEAD"));
+                let response = match storefront::admit(&fields, &body, &origin) {
+                    Ok(r) => {
+                        let (reply, rx) = sync_channel(1);
+                        if queue
+                            .try_send(Job::Request(r, Instant::now(), reply))
+                            .is_err()
+                        {
+                            Response::busy()
+                        } else {
+                            rx.recv().unwrap_or_else(|_| Response::busy())
+                        }
+                    }
+                    Err(e) => e,
+                };
+                let _ = wire::send(
+                    &mut peer,
+                    id,
+                    &response.headers(),
+                    if head { &[] } else { &response.body },
+                );
+            }
+            std::process::exit(1);
+        })?;
+    }
+    drop(send);
+    println!("ready");
+    io::stdout().flush()?;
+    while let Ok(job) = jobs.recv() {
+        let (request, start, reply) = match job {
+            Job::Request(r, t, tx) => (r, t, tx),
+            Job::Control(cmd, tx) => {
+                let _ = tx.send(control(&store, &mut shop, &cmd).map_err(|e| e.to_string()));
+                continue;
+            }
+        };
+        let response = if start.elapsed() > Duration::from_secs(3) {
+            Response::busy()
+        } else if let Some(asset) = shop.asset(&request) {
+            asset
+        } else {
+            store.request(&mut shop, &request).unwrap_or_else(|e| {
+                eprintln!("store error: {e}");
+                Response::busy()
+            })
+        };
+        let _ = reply.send(response);
+    }
+    Err("responders stopped".into())
+}
+
+fn run() -> Fallible<()> {
+    let args: Vec<_> = std::env::args().skip(1).collect();
+    match args.as_slice() {
+        [op, dir] if op == "init" => {
+            Store::open(dir, true)?;
+            Ok(())
+        }
+        [op, assets, dir, origin] if op == "serve" && storefront::valid_origin(origin) => {
+            let assets = fs::canonicalize(assets)?;
+            let assets = assets.to_str().ok_or("expected UTF-8 asset path")?;
+            let store = Store::open(dir, false)?;
+            let active = if store.name == "classic.sqlite3" {
+                let db = &store.db;
+                match db.run(
+                    "SELECT version FROM classic_releases ORDER BY version DESC LIMIT 1",
+                    &[],
+                )? {
+                    Some(version) => Some((
+                        version.parse()?,
+                        db.run(
+                            "SELECT source FROM classic_releases WHERE version=?1",
+                            &[&version],
+                        )?
+                        .ok_or("missing active release")?,
+                    )),
+                    None => None,
+                }
+            } else {
+                None
+            };
+            let seed = active.is_none() && store.name == "classic.sqlite3";
+            let (shop, source) = Shop::load(assets, active)?;
+            if seed {
+                store
+                    .db
+                    .run("INSERT INTO classic_releases VALUES(1,?1)", &[&source])?;
+            }
+            serve(shop, store, origin)
+        }
+        _ => {
+            Err("usage: classic_store init NEW_DIR | serve CLASSIC_ASSETS STORE_DIR ORIGIN".into())
+        }
+    }
+}
+
+fn main() {
+    if let Err(e) = run() {
+        eprintln!("{e}");
+        std::process::exit(1);
+    }
+}

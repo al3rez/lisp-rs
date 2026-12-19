@@ -11,6 +11,7 @@ mod owner;
 mod renderer;
 mod session;
 mod web;
+mod wire;
 
 use console::{Fallible, SOURCE_LIMIT, repl, source};
 use lisp_rattle::{Image, Value};

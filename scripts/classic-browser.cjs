@@ -59,6 +59,8 @@ async function exercise(browser) {
   }
   console.log(links.length + ' distinct homepage destinations passed')
   async function checkTab(dept) {
+    // A click can finish while the new document still has zero loaded stylesheets.
+    await page.waitForLoadState('load')
     const selected = page.locator('.tabs [aria-current=page], .booktabs [aria-current=page]')
     assert.equal(await selected.count(), 1, dept)
     assert.equal(await selected.getAttribute('href'), '/classic/search?dept=' + dept)

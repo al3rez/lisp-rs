@@ -51,11 +51,15 @@ fn block(state: &mut [u32; 8], bytes: &[u8]) {
 }
 
 pub fn sha256(text: &str) -> String {
+    bytes_sha256(text.as_bytes())
+}
+
+pub fn bytes_sha256(input: &[u8]) -> String {
     let mut state = [
         0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
         0x5be0cd19,
     ];
-    let mut chunks = text.as_bytes().chunks_exact(64);
+    let mut chunks = input.chunks_exact(64);
     for bytes in &mut chunks {
         block(&mut state, bytes);
     }
@@ -64,7 +68,7 @@ pub fn sha256(text: &str) -> String {
     let end = if tail.len() < 56 { 64 } else { 128 };
     padding[..tail.len()].copy_from_slice(tail);
     padding[tail.len()] = 128;
-    padding[end - 8..end].copy_from_slice(&((text.len() as u64) * 8).to_be_bytes());
+    padding[end - 8..end].copy_from_slice(&((input.len() as u64) * 8).to_be_bytes());
     for bytes in padding[..end].chunks_exact(64) {
         block(&mut state, bytes);
     }

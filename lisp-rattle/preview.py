@@ -7,6 +7,7 @@ import argparse
 from pathlib import Path
 import re
 import shutil
+import sys
 import subprocess
 import tempfile
 
@@ -24,7 +25,7 @@ def translate(folder, dest):
         (dest / src.with_suffix(".rs").name).write_text(text)
 
 
-def build(test):
+def build(test, store):
     OUT.mkdir(exist_ok=True, parents=True)
     with tempfile.TemporaryDirectory() as tmp:
         work = Path(tmp)
@@ -36,6 +37,13 @@ def build(test):
                                    work / "engine/lib.rs", "-o", lib], check=True)
         binary = OUT / "lisp-rattle-preview"
         subprocess.run(compiler + ["--extern", f"lisp_rattle={lib}", work / "cli/main.rs", "-o", binary], check=True)
+        if store:
+            standalone = OUT / "classic-store-preview"
+            subprocess.run(compiler + ["--extern", f"lisp_rattle={lib}", work / "cli/store.rs",
+                                       "-l", "sqlite3", "-o", standalone], check=True)
+            if test:
+                subprocess.run([sys.executable, "-B", ROOT / "store_test.py", standalone], check=True)
+            print(standalone)
         if test:
             project = ROOT.parent / "crates/lisp"
             for name in ("lib", "runtime", "image", "limits", "corpus"):
@@ -51,4 +59,6 @@ def build(test):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--test", action="store_true")
-    build(parser.parse_args().test)
+    parser.add_argument("--store", action="store_true", help="also link standalone Classic with local SQLite")
+    args = parser.parse_args()
+    build(args.test, args.store)

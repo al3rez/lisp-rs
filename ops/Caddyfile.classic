@@ -1,0 +1,32 @@
+{
+	admin off
+	auto_https off
+	servers {
+		timeouts {
+			read_header 5s
+			read_body 10s
+			write 15s
+			idle 1m
+		}
+	}
+}
+
+https://{$STORE_HOST}:{$STORE_PORT:8443} {
+	bind 127.0.0.1
+	tls {$STORE_CERT} {$STORE_KEY}
+	request_body {
+		max_size 64KiB
+	}
+	encode gzip
+	@classic path / /classic /classic/*
+	handle @classic {
+		reverse_proxy unix/{$STORE_SOCKET} {
+			transport fastcgi {
+				dial_timeout 1s
+				read_timeout 8s
+				write_timeout 4s
+			}
+		}
+	}
+	respond 404
+}

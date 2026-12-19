@@ -1,8 +1,29 @@
+load("@rules_cc//cc:cc_library.bzl", "cc_library")
 load("@rattle//bazel:rules.bzl", "rattle_binary")
 
 rattle_binary(
     name = "lisp_rattle_cli",
     o3 = True,
     const_eval = True,
+    deps = ["//:lisp_rattle", "@rattle//library/std"],
+)
+
+# Keep the SQLite dependency out of the general image and its verdict.
+cc_library(
+    name = "sqlite",
+    srcs = ["sqlite3.c"],
+    copts = ["-O2", "-DSQLITE_OMIT_LOAD_EXTENSION", "-DSQLITE_DQS=0", "-DSQLITE_TRUSTED_SCHEMA=0"],
+    tags = ["manual"],
+)
+
+rattle_binary(
+    name = "classic_store",
+    root = "src/store.rt",
+    cc_deps = [":sqlite"],
+    proved = False,
+    foreign_stack = 1048576,
+    const_eval = True,
+    o3 = True,
+    tags = ["manual"],
     deps = ["//:lisp_rattle", "@rattle//library/std"],
 )

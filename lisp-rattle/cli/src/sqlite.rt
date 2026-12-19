@@ -1,0 +1,120 @@
+//! Narrow, single-owner SQLite binding. Callers supply fixed SQL and bind
+//! text values. No statement, SQLite buffer or callback escapes a call.
+use crate::Fallible;
+use std::ptr::{null, null_mut};
+
+type Handle = *mut u8;
+unsafe extern "C" {
+    fn sqlite3_open_v2(path: *const u8, db: *mut Handle, flags: i32, vfs: *const u8) -> i32;
+    fn sqlite3_close(db: Handle) -> i32;
+    fn sqlite3_prepare_v2(
+        db: Handle,
+        sql: *const u8,
+        n: i32,
+        stmt: *mut Handle,
+        tail: *mut *const u8,
+    ) -> i32;
+    fn sqlite3_bind_text(
+        stmt: Handle,
+        i: i32,
+        text: *const u8,
+        n: i32,
+        free: Option<extern "C" fn(Handle)>,
+    ) -> i32;
+    fn sqlite3_step(stmt: Handle) -> i32;
+    fn sqlite3_column_text(stmt: Handle, i: i32) -> *const u8;
+    fn sqlite3_column_bytes(stmt: Handle, i: i32) -> i32;
+    fn sqlite3_finalize(stmt: Handle) -> i32;
+    fn sqlite3_changes(db: Handle) -> i32;
+}
+
+pub struct Database(Handle);
+struct Statement(Handle);
+
+impl Drop for Database {
+    fn drop(&mut self) {
+        unsafe {
+            sqlite3_close(self.0);
+        }
+    }
+}
+impl Drop for Statement {
+    fn drop(&mut self) {
+        unsafe {
+            sqlite3_finalize(self.0);
+        }
+    }
+}
+
+impl Database {
+    // The owner pre-opens and checks the file. Never create a missing store.
+    pub fn open(file: &str) -> Fallible<Self> {
+        let name = match file {
+            "classic.sqlite3" => b"classic.sqlite3\0".as_slice(),
+            "bazaar.sqlite3" => b"bazaar.sqlite3\0".as_slice(),
+            _ => return Err("invalid database name".into()),
+        };
+        let mut raw = null_mut();
+        // READWRITE | NOFOLLOW. The name is fixed and NUL terminated.
+        let status = unsafe { sqlite3_open_v2(name.as_ptr(), &mut raw, 2 | 0x01000000, null()) };
+        let db = Self(raw);
+        if status != 0 || raw.is_null() {
+            return Err("cannot open store".into());
+        }
+        Ok(db)
+    }
+
+    pub fn run(&self, sql: &'static str, args: &[&str]) -> Fallible<Option<String>> {
+        let mut raw = null_mut();
+        // SQLite copies the SQL and borrows the bound text until finalize.
+        // All arguments outlive stmt, including on early return.
+        unsafe {
+            if sqlite3_prepare_v2(
+                self.0,
+                sql.as_ptr(),
+                i32::try_from(sql.len())?,
+                &mut raw,
+                null_mut(),
+            ) != 0
+                || raw.is_null()
+            {
+                return Err("cannot prepare store statement".into());
+            }
+            let stmt = Statement(raw);
+            for (i, arg) in args.iter().enumerate() {
+                if sqlite3_bind_text(
+                    stmt.0,
+                    i32::try_from(i + 1)?,
+                    arg.as_ptr(),
+                    i32::try_from(arg.len())?,
+                    None,
+                ) != 0
+                {
+                    return Err("cannot bind store argument".into());
+                }
+            }
+            match sqlite3_step(stmt.0) {
+                101 => Ok(None),
+                100 => {
+                    let data = sqlite3_column_text(stmt.0, 0);
+                    let len = usize::try_from(sqlite3_column_bytes(stmt.0, 0))?;
+                    if data.is_null() || len > 1024 * 1024 {
+                        return Err("invalid store result".into());
+                    }
+                    // Copy before stepping again or releasing the statement.
+                    let value =
+                        std::str::from_utf8(std::slice::from_raw_parts(data, len))?.to_owned();
+                    if sqlite3_step(stmt.0) != 101 {
+                        return Err("expected one store result".into());
+                    }
+                    Ok(Some(value))
+                }
+                _ => Err("store statement failed".into()),
+            }
+        }
+    }
+
+    pub fn changed_one(&self) -> bool {
+        unsafe { sqlite3_changes(self.0) == 1 }
+    }
+}

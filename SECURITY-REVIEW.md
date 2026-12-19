@@ -250,3 +250,23 @@ Each mismatch left the order count, next order number and available stock
 unchanged. The readiness probe also rejected an incorrect reservation.
 Native and Cargo builds share planning logic. Agreement checks are useful
 for transport and execution errors but cannot rule out a shared logic error.
+
+## Mock checkout recovery review, 2026-12-19
+
+A separate local AI reviewer found two upgrade defects in `83f9772`.
+A provider session saved by the older host just before a crash could
+prevent expiry without ever being reconciled. A downgrade could also
+expire a reservation and leave an obsolete handoff marker behind.
+
+The reviewer rechecked `e26ccb8` and cleared both findings for private
+mock use. Startup reattaches a pending legacy session only after matching
+its idempotency key, order, store, amounts, currency, intent, state, URLs
+and expiry. Conflicting histories roll back the repair. A rollback marker
+can be discarded without another stock adjustment only when the order
+already expired without a session or matching ledger entry.
+
+The [interruption fixture](lisp-rattle/handoff_test.py) exercises both
+states, a wrong total, a failed final insert and a missing redirect. A
+separate local run used the previous binary to perform the expiry. The
+review covered local source. External payment operation, whole-system
+security and third-party certification remain outside this evidence.

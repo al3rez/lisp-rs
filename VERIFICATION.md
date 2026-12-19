@@ -778,3 +778,47 @@ applies the approved reservation atomically.
   `target/rt-lab/reserve/long.log` for a final pass with build `64fcc70`
   and the test launcher digest recorded in `smoke.json`, and require zero
   in `long.exit`. Earlier runs use different binaries.
+
+## Native mock checkout recovery
+
+2026-12-19, private Bazaar, host and worker source `e26ccb8`, Lisp release 7.
+The pair requires `payments/2`. Rust still owns HTTP, authentication, SQLite,
+provider transport and the mock ledger. This rollout keeps payments in mock
+mode. The native verdict checks the declared resource contract. It provides
+no proof of payment correctness or security of the complete application.
+
+| Artifact | SHA-256 |
+| --- | --- |
+| macOS host | `511a0a8f7dcdcf461d8c93d144f101fab0c0753e9b632b9849d5d43e599c1db9` |
+| Native Linux worker and verdict output | `e0ce626a73ffc453ebf7d016efc9275d39875d262ff6b67bfd57a45f8ea0776c` |
+| Installed launcher | `2ac5fa61f82678283bb27d1435fad7fc1f70d9271626131c1b06b74d8faee03f` |
+| Test launcher | `27e9b59342e792c9c88d6bdd8558602c1c9e3c9f3c50c57cd596eb88eee72463` |
+
+- The native engine and external fixtures passed. macOS passed 42 minimal,
+  103 debug and 103 release tests, formatting, Clippy, audit and 16,000
+  catalog requests with 800 publications. Linux passed 103 release tests,
+  TLS and full-disk recovery. All nine commerce tests passed again with the
+  native worker on Linux.
+- The [handoff suite](lisp-rattle/handoff_test.py) passed against the installed
+  launcher on disposable data. It interrupted creation before commit, injected
+  a wrong total and an insert failure, lost a committed redirect, restored
+  the original link and completed a single payment. It also rejected a legacy
+  ledger mismatch and exercised both [review findings](SECURITY-REVIEW.md#mock-checkout-recovery-review-2026-12-19).
+  A separate disposable run rolled back to `64fcc70` with an outstanding
+  marker, advanced the expiry fixture, and returned to `e26ccb8` with exactly
+  one stock restoration. The database test covers early recovery eligibility
+  at 29 and 30 seconds and protects external and already claimed orders.
+- Chrome covered 50 destinations, all 11 departments, eight viewport widths
+  and two mock purchases. A 70.56-second run passed with 2,112 requests,
+  62 mock purchases, 62 worker kills and 31 host restarts.
+- The previous host reopened a pre-upgrade copy. The live switch started
+  with zero pending orders or unresolved events. All 18 existing tables
+  matched the verified snapshot, including the published theme. The added
+  `mock_handoffs` table was empty. All 31 sampled pages matched byte for byte.
+  HTTPS checks covered all 34 photos, 11 tabs and six Fieldwork products.
+  The running worker executable matched the native digest. Eight concurrent
+  clients made 32 searches in eight worker calls. No live purchase was made.
+- At 07:09 Bangkok time a new 48-hour test began on synthetic data with
+  this exact host and worker. Completion requires a final pass in
+  `target/rt-lab/handoff/long.log` for this build and test launcher with
+  zero in `long.exit`. Earlier tests cover other releases.

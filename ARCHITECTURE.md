@@ -128,12 +128,20 @@ and quantity. The product editor independently checks its displayed stock
 and product revision in the save transaction. A stale edit cannot replenish
 a reservation or undo a cancellation.
 
+Local mock checkout uses two commits. The stock reservation includes a
+digest of the exact provider request in `mock_handoffs`. On the authenticated
+loopback call, the owner verifies that request, checks the opening session
+with the native worker when configured, and atomically attaches the order,
+writes the provider ledger and consumes the digest. Recovery can release
+an unclaimed reservation or resume an attached checkout. A late creator
+cannot claim released stock. The external provider has no shared transaction.
+
 For an attached checkout the host finds the pending order by session ID.
 Shared Rattle rules classify authenticated events and project the provider
 record into amounts, status fields and two validity flags. The worker and
 host must agree on the outcome and amount before recording payment or
-releasing the reservation. An unattached reservation still expires locally
-at its deadline. Refund refreshes use the complete provider history for
+releasing the reservation. An unattached external reservation stays held until
+its deadline. Refund refreshes use the complete provider history for
 one payment. The host checks record identities before stripping them and
 guards the final write by refund revision. A disagreement leaves the
 refresh pending. The mock processor has its own durable ledger, so a

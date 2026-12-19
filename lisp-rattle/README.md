@@ -254,7 +254,7 @@ page data over a private socket pair, including the data needed to display
 orders. It receives no inherited environment or database credentials.
 
 Each release loads its catalog once. The host requires matching
-`classic/2`, `merchant/1`, `search/1`, `payments/1`, `cart/2` and `checkout/1` capabilities,
+`classic/2`, `merchant/1`, `search/1`, `payments/2`, `cart/2` and `checkout/1` capabilities,
 stylesheet and theme options before switching.
 Deploy the host and worker as a pair. Earlier workers fail the handshake.
 
@@ -341,6 +341,29 @@ removed and re-added units before the upgrade, old records cannot distinguish
 them. Drain pending checkouts before upgrading or rolling back to an older
 host that does not read deductions. Keep a verified snapshot of the previous
 store alongside its original host and worker.
+
+For a new local mock checkout the host fingerprints the encoded request in
+the reservation transaction. The authenticated mock API asks the image
+owner to check the request against that pending order. The `payment/start`
+command checks an open, unpaid USD session against its expected total.
+The host records the session and attaches it to the order in one SQLite
+transaction. `start_checks` counts matching worker decisions, including a
+decision followed by a failed database commit. The fixed readiness example
+does not increment it.
+
+A shopper who missed the redirect can retry checkout from the same cart
+and follow **Resume checkout** while the session remains open. A provider
+failure before attachment releases the reservation. If the caller disappears,
+the first eligible reconciliation sweep after 30 seconds can release it.
+Restart also recovers unclaimed requests. This early release depends on
+the local ledger and never applies to an external provider. Drain pending
+orders before downgrading to an older host.
+
+Run the interruption and migration fixtures on disposable local data with
+
+```sh
+python3 -B lisp-rattle/handoff_test.py "$host" "$LISP_RATTLE_RENDERER"
+```
 
 The host authenticates checkout responses, identifies the pending order
 and checks that the refund history is complete and belongs to the original

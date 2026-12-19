@@ -903,6 +903,10 @@ See the [reproduction steps](lisp-rattle/README.md#native-mock-bazaar).
   a two-unit purchase discounted to $25.50, decline, retry, receipt reload
   and secure cookies. The separate Classic TLS, full-volume, forced stop,
   replay and 40-publication tests also passed on this binary.
+- The separate native CLI and its verdict executable both had SHA-256
+  `4af9eb084bc9747f99e36c151c5dadbb9d5fa23bc431d446117b9da2884b325f`.
+  Its 18 native engine tests, five external CLI tests, session, durability
+  and FastCGI suites passed. This verdict does not cover the SQLite host.
 - The portable preview passed 60 tests. The Cargo gate passed 42 minimal,
   103 debug and 103 release tests, the 16,000-request catalog workload,
   formatting, Clippy and dependency audit. These are separate workloads

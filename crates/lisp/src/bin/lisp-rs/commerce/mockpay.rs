@@ -31,6 +31,16 @@ pub struct Mock {
 pub(super) fn validate(db: &Connection) -> Result<()> {
     fail_if!(
         db.prepare(
+            "SELECT 1 FROM mock_handoffs h LEFT JOIN orders o ON o.id=h.order_id
+             LEFT JOIN mock_sessions s ON s.idem='bazaar-checkout-' || o.token
+             WHERE o.id IS NULL OR o.status!='pending' OR o.session IS NOT NULL OR s.id IS NOT NULL
+                OR NOT EXISTS(SELECT 1 FROM mock_config WHERE id=1)"
+        )?
+        .exists([])?,
+        "mock request conflicts with payment history"
+    );
+    fail_if!(
+        db.prepare(
             "SELECT 1 FROM orders o LEFT JOIN mock_sessions s ON s.id=o.session
         WHERE o.session GLOB 'cs_test_mock_*' AND (s.id IS NULL OR
         json_extract(s.body,'$.metadata.order') IS NOT o.token OR
@@ -107,6 +117,15 @@ impl Mock {
             tx.execute("INSERT INTO mock_config VALUES(1,?)", [binding])?;
             validate(&tx)?;
             tx.commit()?;
+        }
+        // No previous worker is still running while the directory lock is
+        // held and listeners have not opened yet. An unconsumed request
+        // never reached a committed mock session.
+        while let Some(order) =
+            db.query_row("SELECT order_id FROM mock_handoffs LIMIT 1", [], |r| r.get::<_, i64>(0)).optional()?
+        {
+            fail_if!(!super::db::abandon_mock(&mut db, order)?, "ambiguous mock checkout on restart");
+            eprintln!("event=checkout_recovered order={order}");
         }
         Ok(Arc::new(Self {
             db: Mutex::new(db),
@@ -194,10 +213,77 @@ impl Mock {
 
     // ------------------------------------------------------------ API
 
-    pub fn api(self: &Arc<Self>, r: &Req, rest: &[&str]) -> Resp {
+    // This request enters through the authenticated loopback API, after
+    // checkout has left the image owner. The owner can now verify the
+    // proposed session with Rattle and serialize it with cart operations.
+    fn create_session(&self, core: &mut super::Core, raw: &[u8], idem: Option<String>) -> Result<Resp> {
+        let tx = core.db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        if let Some(key) = &idem {
+            let existing: Option<String> =
+                tx.query_row("SELECT body FROM mock_sessions WHERE idem=?", [key], |r| r.get(0)).optional()?;
+            if let Some(body) = existing {
+                return Ok(Resp::json(200, serde_json::from_str(&body)?));
+            }
+        }
+        let id = format!("cs_test_mock_{}", &random_token()?[..32]);
+        let form = form_urlencoded::parse(raw).into_owned().collect::<Vec<_>>();
+        let session = match checkout::create(&form, &id, &self.pay_prefix(), now()) {
+            Ok(session) => session,
+            Err(message) => return Ok(error(400, message)),
+        };
+        if let Some(token) = idem.as_deref().and_then(|s| s.strip_prefix("bazaar-checkout-")) {
+            let request_hash = super::sha256(std::str::from_utf8(raw)?);
+            let saved: Option<(i64, i64, i64)> = tx
+                .query_row(
+                    "SELECT o.id,o.total,o.expires FROM mock_handoffs h JOIN orders o ON o.id=h.order_id
+                 WHERE o.token=? AND h.request_hash=? AND o.session IS NULL AND o.status='pending'",
+                    params![token, request_hash],
+                    |r| r.try_into(),
+                )
+                .optional()?;
+            let Some((order, total, expires)) = saved else {
+                return Ok(error(409, "Unknown or changed checkout request"));
+            };
+            fail_if!(
+                session["metadata"]["order"] != token
+                    || session["expires_at"] != expires
+                    || session["client_reference_id"].as_str().and_then(|v| v.parse::<i64>().ok()) != Some(order),
+                "wrong checkout identity"
+            );
+            let facts = super::payments::session_facts(&session)?;
+            let expected = super::payments::decide("payment/start", total, &facts)?;
+            if let Some(worker) = core.release.renderer.as_mut() {
+                let request = serde_json::to_string(&("payment/start", (total, facts)))?;
+                worker.verify_start(&request, &json!(expected))?;
+            }
+            if !super::db::attach_session(&tx, order, &id)? {
+                return Ok(error(409, "Checkout expired"));
+            }
+            let removed = tx.execute("DELETE FROM mock_handoffs WHERE order_id=?", [order])?;
+            fail_if!(removed != 1, "missing checkout request");
+        }
+        tx.execute("INSERT INTO mock_sessions(id,idem,body) VALUES(?,?,?)", params![id, idem, session.to_string()])?;
+        tx.commit()?;
+        Ok(Resp::json(200, session))
+    }
+
+    pub async fn api(self: &Arc<Self>, r: &Req, rest: &[&str], ctx: &Arc<super::Ctx>) -> Resp {
         let auth = r.header("authorization").unwrap_or("");
         if !super::same(auth, &format!("Bearer {}", self.key)) {
             return error(401, "Invalid API key provided");
+        }
+        if r.method == "POST" && rest == ["v1", "checkout", "sessions"] {
+            let mock = self.clone();
+            let raw = r.body.clone();
+            let idem = r.header("idempotency-key").map(String::from);
+            return match ctx.owner.run(move |c| mock.create_session(c, &raw, idem)).await {
+                Some(Ok(reply)) => reply,
+                Some(Err(e)) => {
+                    eprintln!("event=mock_error error={e}");
+                    error(500, "mock failure")
+                }
+                None => error(503, "checkout unavailable"),
+            };
         }
         let mut events = Vec::new();
         let result = self.api_inner(r, rest, &mut events);
@@ -216,26 +302,6 @@ impl Mock {
         let get = |k: &str| field(&form, k).to_owned();
         let idem = r.header("idempotency-key").map(String::from);
         Ok(match (r.method.as_str(), rest) {
-            ("POST", ["v1", "checkout", "sessions"]) => {
-                let db = self.lock()?;
-                if let Some(key) = &idem {
-                    let existing: Option<String> =
-                        db.query_row("SELECT body FROM mock_sessions WHERE idem=?", [key], |r| r.get(0)).optional()?;
-                    if let Some(body) = existing {
-                        return Ok(Resp::json(200, serde_json::from_str(&body)?));
-                    }
-                }
-                let id = format!("cs_test_mock_{}", &random_token()?[..32]);
-                let session = match checkout::create(&form, &id, &self.pay_prefix(), now()) {
-                    Ok(session) => session,
-                    Err(message) => return Ok(error(400, message)),
-                };
-                db.execute(
-                    "INSERT INTO mock_sessions(id, idem, body) VALUES(?,?,?)",
-                    params![id, idem, session.to_string()],
-                )?;
-                Resp::json(200, session)
-            }
             ("GET", ["v1", "checkout", "sessions", id]) => match self.change(id, Change::Read, events)? {
                 Some((s, _)) => Resp::json(200, s),
                 None => error(404, "No such checkout.session"),

@@ -124,7 +124,7 @@ fn build(source: &str, version: i64) -> Result<Release> {
             "classic/2",
             "merchant/1",
             "search/1",
-            "payments/1",
+            "payments/2",
             "cart/2",
             "checkout/1"
         ]);
@@ -481,7 +481,7 @@ async fn route(r: Req, ctx: &Arc<Ctx>) -> Resp {
     if let (Some(mock), Some(rest)) = (&ctx.mock, r.uri.path().strip_prefix("/mock-stripe/")) {
         let rest: Vec<_> = rest.split('/').collect();
         if rest.first() == Some(&"v1") {
-            return mock.api(&r, &rest);
+            return mock.api(&r, &rest, ctx).await;
         }
     }
     if post && r.uri.path() != "/webhooks/stripe" && r.header("origin") != Some(ctx.origin()) {

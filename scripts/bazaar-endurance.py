@@ -93,7 +93,7 @@ def exercise(work, args):
             assert renderer["classic_views"] > 0 and renderer["search_requests"] > 0
             if event == "checkpoint":
                 assert renderer["classic_changes"] == 2 and renderer["payment_checks"] >= 1
-                assert renderer["cart_checks"] == 4 and renderer["checkout_checks"] == 1
+                assert renderer["cart_checks"] == 4 and renderer["checkout_checks"] == renderer["start_checks"] == 1
                 assert renderer["merchant_views"] > 0 and renderer["merchant_checks"] > 0
             pids.append(renderer["pid"])
         else:

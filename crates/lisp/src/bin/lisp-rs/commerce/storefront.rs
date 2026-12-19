@@ -174,6 +174,13 @@ fn shop(c: &mut Core, r: &Req, ctx: &Ctx, cookie: Option<&str>, mut saved: Saved
     }
 }
 
+fn pending_page(c: &Core, key: &str, store: &Json, mock: bool) -> Result<Option<Resp>> {
+    let Some((token, attached, id)) = db::pending_cart(&c.db, key)? else { return Ok(None) };
+    let slug = store["slug"].as_str().ok_or("missing store slug")?;
+    let resume = id.as_deref().filter(|id| mock && stripe::valid_id(id, "cs_test_mock_"));
+    Ok(Some(Resp::html(409, super::pages::pending_checkout(slug, &token, attached, resume))))
+}
+
 async fn checkout(slug: String, cookie: Option<String>, review: super::checkout::Review, ctx: &Arc<Ctx>) -> Resp {
     let Some(cookie) = cookie else {
         return Resp::redirect(format!("/s/{slug}/cart"));
@@ -182,7 +189,9 @@ async fn checkout(slug: String, cookie: Option<String>, review: super::checkout:
         return Resp::busy();
     };
     let payments = ctx.stripe.is_some();
-    let (slug2, cookie2) = (slug.clone(), cookie.clone());
+    let mock = ctx.mock.is_some();
+    let public = ctx.config.public.clone();
+    let (slug2, cookie2) = (slug, cookie.clone());
     // Step 1: reserve stock and record a pending order.
     let started = on_owner!(ctx, "checkout", move |c| -> Result<_> {
         let Some(store) = db::store_by_slug(&c.db, &slug2)? else {
@@ -201,9 +210,8 @@ async fn checkout(slug: String, cookie: Option<String>, review: super::checkout:
             None => {
                 // The image owner serializes the check and reservation. Keep the
                 // cart claimed even while awaiting the provider's first response.
-                if let Some((existing, attached)) = db::pending_cart(&c.db, &key)? {
-                    let page = super::pages::pending_checkout(&slug2, &existing, attached);
-                    return Ok(Err(Resp::html(409, page)));
+                if let Some(response) = pending_page(c, &key, &store, mock)? {
+                    return Ok(Err(response));
                 }
                 let program = c.programs.get(&c.db, store["id"].as_i64().ok_or("missing store")?)?;
                 db::begin_checkout(
@@ -213,6 +221,7 @@ async fn checkout(slug: String, cookie: Option<String>, review: super::checkout:
                     &token,
                     |lines| merchant::plan(c.release.renderer.as_mut(), program, &store, lines, review.total),
                     review.basket.as_deref(),
+                    &public,
                 )?
             }
         };
@@ -229,30 +238,39 @@ async fn checkout(slug: String, cookie: Option<String>, review: super::checkout:
         Err(response) => return response,
     };
     let stripe = ctx.stripe.as_ref().expect("checked above");
-    let public = &ctx.config.public;
-    let name = store["name"].as_str().unwrap_or("Store");
-    let token = &pending.token;
-    let body =
-        form_urlencoded::Serializer::new(String::new()).extend_pairs(pending.fields(public, &slug, name)).finish();
-    let created = stripe.create_session(body, &format!("bazaar-checkout-{token}")).await;
+    let created = stripe.create_session(pending.body, &format!("bazaar-checkout-{}", pending.token)).await;
     let order = pending.order;
     match created {
         Ok(session)
             if session["id"].as_str().is_some_and(|id| stripe::valid_id(id, "cs_"))
-                && session["url"].as_str().is_some_and(|u| {
-                    u.starts_with("https://checkout.stripe.com/")
-                        || ctx.mock.as_ref().is_some_and(|m| u.starts_with(&m.pay_prefix()))
+                && session["url"].as_str().is_some_and(|u| match &ctx.mock {
+                    Some(m) => u == format!("{}{}", m.pay_prefix(), session["id"].as_str().unwrap_or_default()),
+                    None => u.starts_with("https://checkout.stripe.com/"),
                 }) =>
         {
             let id = session["id"].as_str().unwrap_or("").to_owned();
             let url = session["url"].as_str().unwrap_or("").to_owned();
             let session_id = id.clone();
-            if let Some(Ok(true)) = ctx.owner.run(move |c| db::attach_session(&c.db, order, &session_id)).await {
+            let confirmed = ctx
+                .owner
+                .run(move |c| {
+                    if mock {
+                        return Ok(c
+                            .db
+                            .prepare(
+                                "SELECT 1 FROM orders WHERE id=? AND session=? AND status='pending' AND expires>?",
+                            )?
+                            .exists(rusqlite::params![order, session_id, db::now()])?);
+                    }
+                    db::attach_session(&c.db, order, &session_id)
+                })
+                .await;
+            if let Some(Ok(true)) = confirmed {
                 eprintln!("event=checkout order={order}");
                 return Resp::redirect(url);
             }
             // The URL must never leave the server unless this order owns it.
-            if stripe.expire(&id).await.is_err() {
+            if !mock && stripe.expire(&id).await.is_err() {
                 eprintln!("event=unattached_session order={order}");
             }
             Resp::text(503, "Checkout unavailable. Please review your cart.")
@@ -261,7 +279,8 @@ async fn checkout(slug: String, cookie: Option<String>, review: super::checkout:
             if let Err(e) = &other {
                 eprintln!("event=checkout_failed order={order} error={e}");
             }
-            if let Ok(session) = other
+            if !mock
+                && let Ok(session) = other
                 && let Some(id) = session["id"].as_str()
             {
                 let _ = stripe.expire(id).await;
@@ -269,6 +288,12 @@ async fn checkout(slug: String, cookie: Option<String>, review: super::checkout:
             // A timeout can hide an accepted request. Its fixed deadline also
             // bounds the lifetime of a session lost during process shutdown.
             ctx.with("checkout-release", move |c| {
+                if mock && !db::abandon_mock(&mut c.db, order)? {
+                    let key = cart_key(&cookie, store["id"].as_i64().ok_or("missing store")?);
+                    if let Some(response) = pending_page(c, &key, &store, mock)? {
+                        return Ok(response);
+                    }
+                }
                 let data = cart_view(c, &store, Some(&cookie), Some("We couldn't start checkout. Please try again."))?;
                 c.render(502, "cart", &store, data, Some(&cookie))
             })
@@ -472,8 +497,14 @@ async fn reconcile_one(ctx: Arc<Ctx>, (order, session, expires, refund): db::Due
     } else if let Some(session) = session {
         sync(&ctx, session, db::now() >= expires).await
     } else {
+        let mock = ctx.mock.is_some();
         ctx.owner
-            .run(move |c| db::expire(&mut c.db, order, None).map(|_| ()))
+            .run(move |c| {
+                if mock && db::abandon_mock(&mut c.db, order)? {
+                    return Ok(());
+                }
+                db::expire(&mut c.db, order, None).map(|_| ())
+            })
             .await
             .unwrap_or_else(|| Err("owner unavailable".into()))
     };

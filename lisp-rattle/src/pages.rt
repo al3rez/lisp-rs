@@ -88,9 +88,11 @@ pub fn public(title: &str, body: &str) -> String {
     )
 }
 
-pub fn pending_checkout(slug: &str, token: &str, attached: bool) -> String {
+pub fn pending_checkout(slug: &str, token: &str, attached: bool, resume: Option<&str>) -> String {
     let slug = e(slug);
     let token = e(token);
+    let resume =
+        resume.map(|id| format!("<p><a href='/mock-stripe/pay/{}'>Resume checkout</a></p>", e(id))).unwrap_or_default();
     let action = if attached {
         format!("<a href='/s/{slug}/cancelled/{token}'>Review cancellation</a>")
     } else {
@@ -101,7 +103,7 @@ pub fn pending_checkout(slug: &str, token: &str, attached: bool) -> String {
         &format!(
             "<h1>Checkout in progress</h1><p>This cart already has an open checkout.</p>\
              <p><a href='/s/{slug}/order/{token}'>Check order status</a></p>\
-             <p>{action}</p><a href='/s/{slug}/cart'>Back to cart</a>"
+             {resume}<p>{action}</p><a href='/s/{slug}/cart'>Back to cart</a>"
         ),
     )
 }

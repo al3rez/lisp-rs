@@ -47,7 +47,7 @@ fn load(input: &Value) -> Fallible<((Theme, Catalog), String)> {
         Value::string("classic/2"),
         Value::string("merchant/1"),
         Value::string("search/1"),
-        Value::string("payments/1"),
+        Value::string("payments/2"),
         Value::string("cart/2"),
         Value::string("checkout/1"),
     ])
@@ -332,7 +332,7 @@ pub fn serve() -> Fallible<()> {
                 .to_json()?
             }
             ("probe", 0) => "\"ready\"".to_owned(),
-            ("payment/session" | "payment/refunds", 2) => {
+            ("payment/start" | "payment/session" | "payment/refunds", 2) => {
                 let total = args[0].as_int().ok_or("expected order total")?;
                 let (state, amount) = payments::decide(name, total, &args[1])?;
                 Value::list(vec![Value::string(state), Value::int(amount)]).to_json()?

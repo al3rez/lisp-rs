@@ -126,6 +126,17 @@ pub fn refund_facts(history: &Json, intent: &str) -> Result<Json> {
 pub fn decide(kind: &str, total: i64, facts: &Json) -> Result<(&'static str, i64)> {
     fail_if!(total < 0, "invalid order total");
     match kind {
+        "payment/start" => {
+            fail_if!(
+                text(facts, "status") != Some("open")
+                    || text(facts, "payment") != Some("unpaid")
+                    || number(facts, "amount") != Some(total)
+                    || boolean(facts, "usd") != Some(true)
+                    || boolean(facts, "intent") != Some(false),
+                "invalid opening session"
+            );
+            Ok(("attach", total))
+        }
         "payment/session" => match (text(facts, "status"), text(facts, "payment")) {
             (Some("open"), Some("unpaid" | "")) | (Some("complete"), Some("unpaid")) => Ok(("pending", 0)),
             (Some("expired"), Some("unpaid")) => {

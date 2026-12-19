@@ -170,7 +170,10 @@ pub fn upgrade(db: &mut Connection) -> Result<()> {
     if (1..=SCHEMA).contains(&version) {
         let tx = db.transaction()?;
         tx.execute_batch(
-            "CREATE TABLE IF NOT EXISTS cart_deductions(
+            "CREATE TABLE IF NOT EXISTS mock_handoffs(
+            order_id INTEGER PRIMARY KEY REFERENCES orders(id) ON DELETE CASCADE,
+            request_hash TEXT NOT NULL CHECK(length(request_hash)=64));
+            CREATE TABLE IF NOT EXISTS cart_deductions(
             order_id INTEGER NOT NULL REFERENCES orders(id) ON DELETE CASCADE,
             variant INTEGER NOT NULL REFERENCES variants(id) ON DELETE CASCADE,
             units INTEGER NOT NULL CHECK(units BETWEEN 0 AND 99),
@@ -546,9 +549,20 @@ read!(cart_count(db, token: &str, store: i64) -> i64,
 
 use super::checkout::Pending;
 
-read!(pending_cart(db, cart: &str) -> Option<(String, bool)>,
-    optional "SELECT token, session IS NOT NULL FROM orders WHERE status='pending' AND cart=? LIMIT 1",
+read!(pending_cart(db, cart: &str) -> Option<(String, bool, Option<String>)>,
+    optional "SELECT o.token,o.session IS NOT NULL,
+              CASE WHEN o.expires>unixepoch() AND json_extract(s.body,'$.status')='open'
+                AND json_extract(s.body,'$.metadata.order')=o.token
+              THEN s.id END
+              FROM orders o LEFT JOIN mock_sessions s ON s.id=o.session
+              WHERE o.status='pending' AND o.cart=? LIMIT 1",
     |r| r.try_into());
+
+pub struct Prepared {
+    pub order: i64,
+    pub token: String,
+    pub body: String,
+}
 
 /// Reserve stock and create a pending order atomically. Returns a customer
 /// facing message when the cart cannot be bought as it stands.
@@ -559,7 +573,8 @@ pub fn begin_checkout(
     order_token: &str,
     plan: impl FnOnce(&mut [Line]) -> Result<super::checkout::Plan>,
     reviewed: Option<&str>,
-) -> Result<std::result::Result<Pending, String>> {
+    public: &str,
+) -> Result<std::result::Result<Prepared, String>> {
     let store_id = store["id"].as_i64().ok_or("missing store")?;
     // Read the lines and reserve against one SQLite snapshot. An intervening
     // writer must cause the transaction to fail instead of buying a new cart.
@@ -612,8 +627,22 @@ pub fn begin_checkout(
             params![order, l.variant, l.title, l.price, l.quantity, reserved],
         )?;
     }
+    let pending =
+        Pending { expires: created + CHECKOUT_SECONDS, order, number, token: order_token.into(), lines, shipping };
+    let fields = pending.fields(
+        public,
+        store["slug"].as_str().ok_or("missing store slug")?,
+        store["name"].as_str().unwrap_or("Store"),
+    );
+    let body = form_urlencoded::Serializer::new(String::new()).extend_pairs(fields).finish();
+    // Only the local simulator shares this transaction and can prove that
+    // no provider accepted a request. Never infer this for an external order.
+    tx.execute(
+        "INSERT INTO mock_handoffs SELECT ?,? WHERE EXISTS(SELECT 1 FROM mock_config WHERE id=1)",
+        params![order, super::sha256(&body)],
+    )?;
     tx.commit()?;
-    Ok(Ok(Pending { expires: created + CHECKOUT_SECONDS, order, number, token: order_token.into(), lines, shipping }))
+    Ok(Ok(Prepared { order, token: pending.token, body }))
 }
 
 pub fn attach_session(db: &Connection, order: i64, session: &str) -> Result<bool> {
@@ -629,12 +658,20 @@ pub fn expire(db: &mut Connection, order: i64, session: Option<&str>) -> Result<
     let tx = db.transaction()?;
     if tx.execute(
         "UPDATE orders SET status='expired' WHERE id=?1 AND status='pending'
-          AND session IS ?2 AND (?2 IS NOT NULL OR expires<=?3)",
+          AND session IS ?2 AND (?2 IS NOT NULL OR (expires<=?3
+          AND NOT EXISTS(SELECT 1 FROM mock_handoffs h WHERE h.order_id=orders.id)
+          AND NOT EXISTS(SELECT 1 FROM mock_sessions s WHERE s.idem='bazaar-checkout-' || orders.token)))",
         params![order, session, now()],
     )? != 1
     {
         return Ok(false);
     }
+    release_inventory(&tx, order)?;
+    tx.commit()?;
+    Ok(true)
+}
+
+fn release_inventory(tx: &Transaction, order: i64) -> Result<()> {
     tx.execute(
         "UPDATE variants SET stock = stock + (
              SELECT SUM(reserved) FROM order_items i WHERE i.order_id=? AND i.variant=variants.id)
@@ -643,6 +680,29 @@ pub fn expire(db: &mut Connection, order: i64, session: Option<&str>) -> Result<
         params![order, order],
     )?;
     tx.execute("DELETE FROM cart_deductions WHERE order_id=?", [order])?;
+    tx.execute("DELETE FROM mock_handoffs WHERE order_id=?", [order])?;
+    Ok(())
+}
+
+// The simulator must consume the marker and commit the session together.
+// This transaction also fences off a late request after the caller timed out.
+pub fn abandon_mock(db: &mut Connection, order: i64) -> Result<bool> {
+    let tx = db.transaction()?;
+    let changed = tx.execute(
+        "UPDATE orders SET status='expired' WHERE id=? AND session IS NULL AND status='pending'
+         AND EXISTS(SELECT 1 FROM mock_handoffs h WHERE h.order_id=orders.id)
+         AND EXISTS(SELECT 1 FROM mock_config WHERE id=1)
+         AND NOT EXISTS(SELECT 1 FROM mock_sessions s WHERE s.idem='bazaar-checkout-' || orders.token)",
+        [order],
+    )?;
+    if changed == 0 {
+        fail_if!(
+            tx.prepare("SELECT 1 FROM mock_handoffs WHERE order_id=?")?.exists([order])?,
+            "mock request conflicts with payment history"
+        );
+        return Ok(false);
+    }
+    release_inventory(&tx, order)?;
     tx.commit()?;
     Ok(true)
 }
@@ -772,11 +832,15 @@ read!(orders(db, store: i64, limit: i64) -> Vec<Json>,
 // Keyset pagination advances even when old sessions stay open indefinitely.
 pub type Due = (i64, Option<String>, i64, Option<String>);
 read!(last_order(db) -> i64, one "SELECT COALESCE(MAX(id),0) FROM orders", |r| r.get(0));
+// A dropped shopper request can strand a local reservation before dispatch.
+// Allow 30 seconds for the loopback call, then fence late creation on the owner.
 read!(due(db, after: i64, cutoff: i64, at: i64, through: i64) -> Vec<Due>,
     many "SELECT id,session,expires,CASE WHEN refund_sync=1 THEN payment_intent END
           FROM orders WHERE id>?1 AND id<=?4 AND retry_after<=?3
           AND (status='pending' OR refund_sync=1)
-          AND (refund_sync=1 OR (created<=?2 AND (session IS NOT NULL OR expires<=?3)))
+          AND (refund_sync=1 OR (created<=?2 AND (session IS NOT NULL OR expires<=?3))
+               OR (session IS NULL AND created<=?3-30
+                    AND EXISTS(SELECT 1 FROM mock_handoffs h WHERE h.order_id=orders.id)))
           ORDER BY id LIMIT 50", |r| r.try_into());
 
 pub fn retry(db: &Connection, order: i64, failed: bool) -> Result<()> {
@@ -853,6 +917,32 @@ mod tests {
             .unwrap();
         }
         db
+    }
+
+    #[test]
+    fn only_unclaimed_mock_requests_can_be_reaped_early() {
+        let mut db = pending(4);
+        db.execute_batch(
+            "INSERT INTO mock_config VALUES(1,'mock');
+             INSERT INTO mock_handoffs SELECT id,hex(zeroblob(32)) FROM orders WHERE id IN(1,3);
+             UPDATE orders SET session='attached' WHERE id=4;",
+        )
+        .unwrap();
+        assert!(due(&db, 0, -1, 29, 4).unwrap().is_empty());
+        let ids: Vec<_> = due(&db, 0, -1, 30, 4).unwrap().iter().map(|row| row.0).collect();
+        assert_eq!(ids, [1, 3]);
+        assert!(abandon_mock(&mut db, 1).unwrap());
+        assert!(!abandon_mock(&mut db, 1).unwrap());
+        assert!(!abandon_mock(&mut db, 2).unwrap());
+        assert!(!abandon_mock(&mut db, 4).unwrap());
+        db.execute_batch(
+            "UPDATE orders SET expires=0 WHERE id IN(2,3);
+             INSERT INTO mock_sessions(id,idem,body) VALUES('existing','bazaar-checkout-3','{}');",
+        )
+        .unwrap();
+        assert!(abandon_mock(&mut db, 3).is_err());
+        assert!(!expire(&mut db, 3, None).unwrap());
+        assert!(expire(&mut db, 2, None).unwrap());
     }
 
     #[test]

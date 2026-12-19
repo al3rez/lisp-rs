@@ -185,7 +185,7 @@ for i in range(3, len(rows)):
     if rows[i] != ["error"]:
         assert rows[i][0] == requests[i][0]
         rows[i] = rows[i][1]
-assert rows[2][0] == 9 and len(rows[2][1]) > 100 and rows[2][-6:] == ["classic/2", "merchant/1", "search/1", "payments/1", "cart/2", "checkout/1"] and rows[3] == "ready"
+assert rows[2][0] == 9 and len(rows[2][1]) > 100 and rows[2][-6:] == ["classic/2", "merchant/1", "search/1", "payments/2", "cart/2", "checkout/1"] and rows[3] == "ready"
 assert rows[4] == home.rstrip("\n") and rows[5] == [200, "search keeps its release"], result.stderr
 assert rows[6:8] == [["error"], ["error"]] and rows[8] == rows[4]
 assert rows[9] == rows[10] == [303, "/classic/cart", basket]
@@ -331,3 +331,13 @@ assert replies[:6] == [
 assert replies[6:14] == [["error"]] * 8, replies[6:14]
 assert replies[14:] == [[15, [2, 0, 500, [1, 1], ["short", 2]]], [16, replies[0][1]]]
 print("Checkout stock, unlimited inventory, exact units, stale price and invalid baskets passed")
+
+opening = dict(status="open", payment="unpaid", amount=123, usd=True, intent=False)
+proposals = [opening, dict(opening, amount=124), dict(opening, usd=False), dict(opening, intent=True),
+             dict(opening, status="expired"), dict(opening, payment="paid"), {}, opening]
+messages = [setup] + [[i, ["payment/start", [123, facts]]] for i, facts in enumerate(proposals, 1)]
+result = subprocess.run([binary, "renderer"], input="".join(json.dumps(c) + "\n" for c in messages),
+                        capture_output=True, text=True, timeout=30, check=True)
+replies = [json.loads(line) for line in result.stdout.splitlines()][1:]
+assert replies == [[1, ["attach", 123]]] + [["error"]] * 6 + [[8, ["attach", 123]]], replies
+print("Mock provider opening status, currency and amount verification passed")

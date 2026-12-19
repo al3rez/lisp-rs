@@ -223,6 +223,79 @@ export PATH="$HOME/.cargo/bin:$PATH"
 
 The native gate builds the CLI with proofs enabled, runs the Rattle tests and feeds the resulting binary to the external client tests. It fails if the compiler is absent. The HTTP test client itself is built with rustc. Bazel analysis alone (`--nobuild`) checks dependencies and target definitions only. Do not treat a preview pass or grammar acceptance as a native build or proof.
 
+## Standalone Classic
+
+The `classic_store` target owns the Classic mock exhibit, including the
+catalog, product photos, bids, shopping sessions, receipts and live Lisp.
+Caddy terminates HTTPS and sends FastCGI to a private socket. This binary
+links SQLite through [a small C binding](cli/src/sqlite.rt) and uses the
+system runtime. Its Bazel target explicitly disables proofs. The separate
+CLI verdict cannot establish properties of this executable.
+
+After [bootstrapping](#build-and-check-with-rattle) on Linux, run from the
+repository root with a fresh directory name for the instance.
+
+```sh
+export PATH="$HOME/.cargo/bin:$PATH"
+cargo fetch --locked
+./lisp-rattle/native-store.sh
+store="$PWD/lisp-rattle/bazel-bin/cli/classic_store"
+cli="$PWD/lisp-rattle/bazel-bin/cli/lisp_rattle_cli"
+dir="$PWD/instance/classic"
+mkdir -p instance
+"$store" init "$dir"
+"$store" serve examples/bazaar/classic "$dir" https://classic.test:8443
+```
+
+The build script verifies the SHA-256 of the SQLite amalgamation from
+`libsqlite3-sys` 0.41.0 before use. You can supply the same file through
+`SQLITE_AMALGAMATION` on an offline builder. The ignored copy is
+`lisp-rattle/cli/sqlite3.c`. An unexpected file stops the build.
+`python3 -B lisp-rattle/preview.py --store --test` exercises the portable
+preview with the system SQLite library on development machines.
+
+Use [the loopback Caddy configuration](../ops/Caddyfile.classic) under the
+same user. Set `STORE_SOCKET` to the absolute path of `$dir/classic.sock`,
+`STORE_HOST=classic.test`, `STORE_PORT=8443`, and `STORE_CERT` and
+`STORE_KEY` to the TLS certificate and key paths. The browser's origin
+must exactly match the final argument to `serve`. The only supported
+cleartext origin is an explicit port on 127.0.0.1. The [isolated TLS
+test](../scripts/verify-native-classic.sh) takes the binary path and its
+expected SHA-256 and supplies temporary credentials.
+
+### Publish a Classic release
+
+Use the CLI on the same machine with the same `cli` and `dir` variables.
+Only a trusted operator may access `classic-control.sock`. Keep this socket
+out of the proxy configuration. On first serve, the store seeds release 1
+from `store.lisp`. Thereafter SQLite selects the source on restart.
+
+```sh
+control="$dir/classic-control.sock"
+printf 'status' | "$cli" send "$control"
+{ printf 'publish 1\n'; cat examples/bazaar/classic/store.lisp; } | "$cli" send "$control"
+printf 'rollback 2' | "$cli" send "$control"
+```
+
+The numbers are the expected current version. A stale publisher fails.
+Rollback publishes the previous source as a new version. Up to 33 versions
+remain available in the database. Check status after a lost response before
+retrying a write. Publication replaces the Lisp source only. Static fragments,
+CSS, photos and the fixed catalog are operator-supplied assets loaded at
+startup. Changing the catalog requires a cart migration.
+
+### Check interoperability
+
+Set `LISP_RATTLE_HOST` to a compatible Cargo-built executable before
+running `native-store.sh` to exercise both hosts in sequence. The fixture
+creates its own mock data. The native store can serve Classic from an
+offline, private Bazaar v3 directory with its original `bazaar.sqlite3`.
+It takes the exclusive `owner.lock` and refuses pending orders or refund
+synchronization. Use a disposable copy for rehearsals. This mode leaves
+Bazaar's release tables alone and has no Classic control socket. Merchant
+pages, administrative tools, webhooks and reconciliation require the
+Bazaar host. Never run both owners against the same data simultaneously.
+
 ## Parser checks on other architectures
 
 The upstream AnTT syntax grammar can run independently of the Rattle backend. After running `source.sh`, use

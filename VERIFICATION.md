@@ -822,3 +822,47 @@ no proof of payment correctness or security of the complete application.
   this exact host and worker. Completion requires a final pass in
   `target/rt-lab/handoff/long.log` for this build and test launcher with
   zero in `long.exit`. Earlier tests cover other releases.
+
+## Standalone Classic, 2026-12-19
+
+The [native store build](lisp-rattle/native-store.sh) ran on x86-64 Linux
+with the pinned Rattle compiler and the SQLite amalgamation from the locked
+Cargo dependency. The executable from `e18d7ee` has SHA-256
+`286354df24ba6efd122c449f0530a14173653780a0c793597563763ec8b9fd8f`.
+It serves Classic through Caddy and SQLite without the Cargo application
+host. Its foreign-linked target has proofs disabled. The independent CLI
+gate passed the engine, editor, storage, session and FastCGI suites. Its
+CLI and verdict output both had digest
+`373eaa4b464a628cbd05bdfdc7aff2a443a43b6991d7263903e73859c3ceb145`.
+The portable suite passed 60 compiled tests and the external fixtures.
+
+- The [store tests](lisp-rattle/store_test.py) ran natively on Linux, with
+  the Linux binary under local emulation and with the macOS preview. They
+  cover asset digests, owner exclusion, directory drift, catalog drift,
+  expired visitors, a failed session update, a read lock blocking commit,
+  and 12 concurrent submissions of one reviewed basket. One received a
+  receipt, 11 received conflicts, and exactly one order survived restart.
+- Four readers checked 480 cart pages during 40 live publications.
+  A rollback created version 42. Versions 10 through 42 and the shopper's
+  item persisted across forced restart. A separate exercise used the native
+  CLI's `send` command to perform the same publications.
+- On disposable stores, the previous Cargo host created a basket, Rattle
+  placed the order and Cargo reopened the receipt. The home page, basket,
+  search results, item and receipt matched byte for byte. Pending merchant
+  work prevented a subsequent handoff. Standalone v1 migration kept a
+  visitor basket and advanced the schema to v2.
+- [The TLS drill](scripts/verify-native-classic.sh) used an isolated 4 MiB
+  store volume. With the volume full, the previous candidate exited and
+  returned 502. The corrected executable returned 503 without redirecting,
+  served the intact cart and accepted the retry without a restart. After
+  a forced stop, another submission returned 409 and the receipt remained
+  available. Hostname verification, origin checks and secure cookies passed.
+- Chrome through Caddy exercised 50 homepage links, 11 departments on
+  desktop and mobile, 34 product photos, eight widths and mock checkout.
+  The general CLI also passed the separate HTTPS editor, full-disk,
+  publication, crash recovery and rollback drill.
+
+The [review scope](SECURITY-REVIEW.md#standalone-classic-review-2026-12-19)
+is private mock use. This executable has not replaced the live paired
+Bazaar deployment. The existing 48-hour run covers the paired binaries,
+not this standalone store.

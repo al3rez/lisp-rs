@@ -270,3 +270,27 @@ states, a wrong total, a failed final insert and a missing redirect. A
 separate local run used the previous binary to perform the expiry. The
 review covered local source. External payment operation, whole-system
 security and third-party certification remain outside this evidence.
+
+## Standalone Classic review, 2026-12-19
+
+The separate local AI reviewer cleared the native Classic executable for
+private mock evaluation after fixes. The owner requires a private directory
+belonging to the effective service UID. It checks its canonical identity,
+lock and database before storage operations. The fixed catalog digest
+prevents a replacement catalog from silently repricing an old cart. The
+compatibility path refuses pending orders and refund work. It cannot run
+alongside a Bazaar owner. These checks assume trusted assets, application
+code and a private service account.
+
+The reviewer also rechecked the standalone v1 migration and rollback logic.
+After a statement failure before COMMIT, SQLite can already have rolled
+back the transaction. The host checks autocommit before trying another
+rollback. A failed COMMIT with no active transaction leaves the result
+uncertain. The process exits and requires reopening in that case. Tests
+cover a full volume before COMMIT and a blocked COMMIT with an active
+transaction. They do not simulate an ambiguous storage-device failure
+after the commit record reaches disk.
+
+SQLite, the C ABI and the serving process remain outside the standalone
+compiler proof. The review was local source inspection. Private mock
+evaluation does not establish readiness for public orders or real money.

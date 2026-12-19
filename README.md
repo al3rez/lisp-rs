@@ -11,6 +11,11 @@ inventory writes, storage, provider communication and the mock processor.
 See the [native store verification](VERIFICATION.md#native-mock-checkout-recovery)
 for the tested configuration and limits.
 
+[Standalone Classic](lisp-rattle/README.md#standalone-classic) runs the
+mock exhibit directly in Rattle with Caddy and SQLite. It can publish Lisp
+while shoppers keep their baskets. The private Bazaar still uses the paired
+deployment above to serve both Classic and merchant stores.
+
 The storefront is an executable example of [Graham's Viaweb idea](https://paulgraham.com/avg.html).
 Merchants edit a catalog in a browser. Developers extend the routing language and
 templates in Lisp, test a complete release and swap it under live traffic.

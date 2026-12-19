@@ -127,6 +127,17 @@ def test(root):
         with closing(sqlite3.connect(file)) as db, db:
             assert db.execute("SELECT data FROM classic_sessions").fetchone() == (before,)
             db.execute("DROP TRIGGER fault")
+        # A reader in rollback-journal mode permits BEGIN IMMEDIATE and
+        # the small update but prevents promotion to an exclusive COMMIT.
+        with closing(sqlite3.connect(file)) as reader:
+            assert reader.execute("PRAGMA journal_mode").fetchone() == ("delete",)
+            reader.execute("BEGIN")
+            assert reader.execute("SELECT data FROM classic_sessions").fetchone() == (before,)
+            head, _ = request(root, "/classic/place", b"revision=1", cookie, 503)
+            assert "Location" not in head and "Set-Cookie" not in head
+            reader.rollback()
+            assert reader.execute("SELECT data FROM classic_sessions").fetchone() == (before,)
+
         def pay(_):
             return request(root, "/classic/place", b"revision=1", cookie, (303, 409))[0].get("Location")
         with ThreadPoolExecutor(max_workers=4) as pool:

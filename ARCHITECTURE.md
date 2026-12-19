@@ -100,6 +100,26 @@ Snapshots copy one committed pair and return a digest for the operator to
 keep independently. These records serve a single trusted process on local
 storage. They provide no distributed consensus or replication.
 
+The [standalone Classic server](lisp-rattle/README.md#standalone-classic)
+is a separate Rattle executable with a narrow SQLite C binding. It shares
+the editor's FastCGI framing. Four responders pass admitted requests to one
+image owner. That owner reads and updates visitor sessions in a transaction
+and emits redirects only after commit. All database filenames are fixed.
+Only the hash of a visitor token reaches SQLite. The catalog digest is
+pinned because a session revision does not capture independent price changes.
+
+In a standalone directory a fifth caller may propose a Lisp release over
+the private control socket. The owner compiles from clean asset bindings,
+exercises representative pages and conditionally inserts the next source
+against the expected version. A trigger bounds history to 33 rows. The
+owner swaps images only after the insert succeeds. Restart uses the greatest
+committed version. Rollback appends a new copy of the preceding source.
+
+For compatibility tests the same executable can take the exclusive lock
+on a quiescent Bazaar v3 copy and update only Classic sessions. The Cargo
+host must be stopped. This mode does not migrate Bazaar or run merchant
+services. The private storefront continues to use the paired deployment.
+
 For durable Bazaar stores the host can select a native worker for one
 immutable release. A sequence number binds each response to its request.
 A worker restart reloads the release and retries a pure computation once.

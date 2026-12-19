@@ -294,3 +294,28 @@ after the commit record reaches disk.
 SQLite, the C ABI and the serving process remain outside the standalone
 compiler proof. The review was local source inspection. Private mock
 evaluation does not establish readiness for public orders or real money.
+
+## Native mock Bazaar buyer review, 2026-12-19
+
+A separate local AI reviewer inspected the source at `2e048ad` and
+rechecked the corrections at `07222f7`. Two findings affected this mode.
+
+- A nonempty form containing only separators became an empty legacy
+  checkout. Admission now returns 415 before any reservation.
+- A restored order could reference a different merchant's variant even
+  with valid foreign keys. Startup now rejects inconsistent ownership,
+  foreign keys, reservation quantities and pending session identifiers
+  before automatic expiry can credit inventory.
+
+The [cross-host tests](lisp-rattle/market_test.py) exercise both failures
+with disposable data. A cancellation POST without confirmation returns
+400. A configured trailing slash or default port can match the canonical
+origin used for mock credential binding. HTTPS IPv6 literals and legacy
+POSTs without a form content type remain outside this mode.
+
+The reviewer cleared private mock buyer testing. A merchant cutover still
+requires the administrative and recovery paths in the paired deployment.
+These checks assume trusted local configuration, a private service account
+and an authentic v3 database. The native server and SQLite binding are
+outside the compiler proof. No external audit or payment certification
+was performed.

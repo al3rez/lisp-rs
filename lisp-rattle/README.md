@@ -288,13 +288,57 @@ startup. Changing the catalog requires a cart migration.
 
 Set `LISP_RATTLE_HOST` to a compatible Cargo-built executable before
 running `native-store.sh` to exercise both hosts in sequence. The fixture
-creates its own mock data. The native store can serve Classic from an
+creates its own mock data. The `serve` command can serve Classic from an
 offline, private Bazaar v3 directory with its original `bazaar.sqlite3`.
 It takes the exclusive `owner.lock` and refuses pending orders or refund
 synchronization. Use a disposable copy for rehearsals. This mode leaves
 Bazaar's release tables alone and has no Classic control socket. Merchant
 pages, administrative tools, webhooks and reconciliation require the
 Bazaar host. Never run both owners against the same data simultaneously.
+
+## Native mock Bazaar
+
+The separate `bazaar` command runs the buyer experience in Rattle. It
+requires a private, stopped, disposable Bazaar v3 instance initialized
+with mock payments by the Cargo host. It supports Classic, the merchant
+catalog and theme, product options, saved products, persistent carts,
+promotions, stock holds, cancellation, simulated payment and order pages.
+The root lists published shops. The original host is still needed for
+sign-in, merchant editing, publication, fulfillment, refunds and webhooks.
+
+For an isolated rehearsal on Linux with a compatible Cargo host and the
+native toolchain, run from the repository root.
+
+```sh
+cargo build --locked --release
+export LISP_RATTLE_HOST="$PWD/target/release/lisp-rs"
+./lisp-rattle/native-store.sh
+store="$PWD/lisp-rattle/bazel-bin/cli/classic_store"
+python3 -B lisp-rattle/market_test.py "$store" "$LISP_RATTLE_HOST" --endurance 60
+```
+
+The test creates its own shops and sends mock orders in both directions
+across forced stops. The optional duration in seconds adds an idle expiry
+check and a continuous workload. Require exit code zero after reopening
+the last receipt with the Cargo host. Expect two injected statement
+failures during the rollback tests. For browser coverage install Chrome
+and make `playwright-core` available to Node, then run
+`scripts/verify-native-market.sh "$store" "$sha256"` with the digest from
+the native build. The script creates a disposable certificate and accepts
+it only in test browser contexts on loopback. The separate
+`scripts/verify-native-classic.sh` checks certificate and hostname trust.
+
+To open an existing **test copy**, use
+`"$store" bazaar examples/bazaar "$copy" "$origin"`. Use a canonical
+origin matching the configured mock URL, such as
+`https://shop.test:8443`. Use the [Caddy configuration](../ops/Caddyfile.classic)
+with `STORE_SOCKET` pointing to the absolute path of `$copy/classic.sock`.
+Keep the original mock key, webhook secret and database together in the
+private directory. Never open a live database with a second host. Take
+a consistent offline backup first. Startup can release expired inventory.
+To switch back, stop the native owner completely and run
+`"$LISP_RATTLE_HOST" bazaar - "$copy" "$port"` with the same configuration.
+Use the reconciler in that host if native startup refuses pending work.
 
 ## Parser checks on other architectures
 

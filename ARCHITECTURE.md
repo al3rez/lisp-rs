@@ -105,7 +105,7 @@ is a separate Rattle executable with a narrow SQLite C binding. It shares
 the editor's FastCGI framing. Four responders pass admitted requests to one
 image owner. That owner reads and updates visitor sessions in a transaction
 and emits redirects only after commit. All database filenames are fixed.
-Only the hash of a visitor token reaches SQLite. The catalog digest is
+Classic stores the hash of the visitor token. The catalog digest is
 pinned because a session revision does not capture independent price changes.
 
 In a standalone directory a fifth caller may propose a Lisp release over
@@ -119,6 +119,22 @@ For compatibility tests the same executable can take the exclusive lock
 on a quiescent Bazaar v3 copy and update only Classic sessions. The Cargo
 host must be stopped. This mode does not migrate Bazaar or run merchant
 services. The private storefront continues to use the paired deployment.
+
+The separate `bazaar` command serves Classic and the buyer side of a
+mock v3 store. It verifies the configured origin and credential binding,
+checks relationships and attached sessions, then expires overdue holds.
+It keeps Bazaar's existing cart and receipt tokens so a buyer can cross a
+host change. It loads the published Lisp release at startup. Shop queries
+select the tenant before applying catalog and price rules. JSON aggregates
+are explicitly decoded as arrays across SQLite subqueries.
+
+One owner serializes POSTs and expiration batches with BEGIN IMMEDIATE.
+Opening checkout writes stock, order, items and the local mock session
+together. Payment commits the intent, receipt and remaining cart together.
+Expiry restores reserved stock once. A bounded sweep handles up to 32
+expired holds every five seconds. No external payment call occurs. An
+unresolved handoff must return to the paired host for reconciliation.
+This command has no merchant login, publication or refund endpoint.
 
 For durable Bazaar stores the host can select a native worker for one
 immutable release. A sequence number binds each response to its request.

@@ -866,3 +866,57 @@ The [review scope](SECURITY-REVIEW.md#standalone-classic-review-2026-12-19)
 is private mock use. This executable has not replaced the live paired
 Bazaar deployment. The existing 48-hour run covers the paired binaries,
 not this standalone store.
+
+## Native mock Bazaar buyers, 2026-12-19
+
+The Linux x86-64 Rattle build of `07222f7` produced `classic_store`
+with SHA-256
+`4fb29c2c62d5b1873f2a8d8215043417a7156c77c3dc115e4f4c76441c39421f`.
+The build ran on the AVX2 builder. The cross-host and browser tests used
+that executable under Docker on the Mac with disposable databases.
+See the [reproduction steps](lisp-rattle/README.md#native-mock-bazaar).
+
+- The [cross-host suite](lisp-rattle/market_test.py) compared catalog,
+  search, two product pages, promotion, cart review, CSS, images, checkout
+  and receipts. A native-only failure originally showed a single option as
+  68 characters. Explicit JSON conversion around the aggregate fixed the
+  result on both SQLite builds.
+- Twelve competing checkout POSTs produced one redirect and eleven 409
+  responses with a link to the same open session. Twelve payment attempts
+  produced one success and eleven 410 responses. An injected session
+  insert failure left stock, order numbering and the ledger unchanged.
+  An injected settlement failure left payment open for a successful retry.
+- A different basket with the same total required a fresh review.
+  Reducing and re-adding a quantity during checkout preserved the new unit
+  after settlement. Draft products and another merchant's variants and
+  receipt were inaccessible. Confirmed cancellation and expiry each
+  returned stock once. A separate idle check observed the timer release a
+  reservation without an HTTP request.
+- The Cargo and native processes took exclusive turns on the same v3
+  fixture. Each could finish a checkout started by the other, and the
+  original receipt survived process termination. Foreign key and integrity
+  checks passed. Invalid mock configuration, changed credentials,
+  mismatched historical amounts, cross-merchant references and invalid
+  reservation counts prevented startup.
+- [Chrome with Caddy](scripts/verify-native-market.sh) passed at 1280 and
+  390 pixels. It checked style sheets and image decoding, saved products,
+  a two-unit purchase discounted to $25.50, decline, retry, receipt reload
+  and secure cookies. The separate Classic TLS, full-volume, forced stop,
+  replay and 40-publication tests also passed on this binary.
+- The portable preview passed 60 tests. The Cargo gate passed 42 minimal,
+  103 debug and 103 release tests, the 16,000-request catalog workload,
+  formatting, Clippy and dependency audit. These are separate workloads
+  and do not measure native checkout throughput.
+
+The [independent local review](SECURITY-REVIEW.md#native-mock-bazaar-buyer-review-2026-12-19)
+covers private mock testing. A 48-hour isolated workload started on this
+binary with the `de30b31` harness. A checkpoint is partial evidence. Require
+the final report, successful Cargo reopening and zero exit status. The
+existing paired-host endurance run has a different binary and workload.
+
+The private Tailscale store remained on release 7 with the paired host
+`e26ccb8`. Read-only verification matched 34 JPEGs and their product
+pages, 11 active department tabs and six Fieldwork products. Uncached
+queries advanced the native worker's render count from 179 to 214 with
+the same PID and zero restarts. The 18 pre-existing database tables
+matched the pre-activation snapshot. No standalone cutover occurred.

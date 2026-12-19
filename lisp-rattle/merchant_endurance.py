@@ -63,7 +63,7 @@ def supervised(origin, fingerprint, version):
             app.wait(timeout=10)
 
 
-def exercise(root, binary, duration, interval, restart, operations=False, supervisor=False):
+def exercise(root, binary, duration, interval, restart, operations=False, supervisor=False, orders=None):
     origin = "https://merchant.test"
     fingerprint = sha256(binary.read_bytes()).hexdigest()
     subprocess.run([binary, "init-bazaar", assets, root, origin], check=True, timeout=25)
@@ -85,6 +85,11 @@ def exercise(root, binary, duration, interval, restart, operations=False, superv
     session = buyer = last_receipt = ""
     start = time.monotonic()
     until = start + duration
+
+    def finished():
+        if orders is not None:
+            return cycles >= orders
+        return cycles > 0 and time.monotonic() >= until
 
     def request(path, cookie="", form=None, status=None):
         nonlocal requests
@@ -113,7 +118,7 @@ def exercise(root, binary, duration, interval, restart, operations=False, superv
                               requests=requests, cycles=cycles, restarts=restarts, refunds=refunded,
                               base_version=version, backups=backups, supervised=supervisor)), flush=True)
 
-    while time.monotonic() < until or cycles == 0:
+    while not finished():
         assert sha256(binary.read_bytes()).hexdigest() == fingerprint
         with launch() as app:
             if not session:
@@ -128,7 +133,7 @@ def exercise(root, binary, duration, interval, restart, operations=False, superv
                 assert hidden(request("/admin", session)[0], "csrf") == csrf
                 assert b"Dinner plate" in request(last_receipt, buyer)[0]
             for _ in range(restart):
-                if time.monotonic() >= until and cycles:
+                if finished():
                     break
                 next_cycle = min(until, time.monotonic() + interval)
                 _, _, new_cookie = request(cart + "/add", buyer, dict(variant=1))
@@ -169,7 +174,7 @@ def exercise(root, binary, duration, interval, restart, operations=False, superv
                     maintenance(root, binary, origin, version, cycles)
                     backups += 1
                 verify("checkpoint")
-                while time.monotonic() < next_cycle:
+                while orders is None and time.monotonic() < next_cycle:
                     assert app.poll() is None
                     assert b"Dinner plate" in request(shop)[0]
                     assert b"Dinner plate" in request(last_receipt, buyer)[0]
@@ -187,7 +192,9 @@ def exercise(root, binary, duration, interval, restart, operations=False, superv
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
-    parser.add_argument("--seconds", type=int, default=60)
+    limit = parser.add_mutually_exclusive_group()
+    limit.add_argument("--seconds", type=int, default=60)
+    limit.add_argument("--orders", type=int, help="run this many orders back-to-back without idle reads")
     parser.add_argument("--interval", type=int, default=5)
     parser.add_argument("--restart-every", type=int, default=4)
     parser.add_argument("--operations", action="store_true", help="publish base themes, collect metrics and restore backups")
@@ -195,6 +202,8 @@ if __name__ == "__main__":
     args = parser.parse_args()
     if not __debug__ or min(args.seconds, args.interval, args.restart_every) < 1:
         parser.error("positive parameters and assertions required")
+    if args.orders is not None and not 1 <= args.orders <= 10000:
+        parser.error("order count must fit the 10,000 units of test inventory")
     binary = args.binary.resolve(strict=True)
     if args.supervised:
         state = Path("/state")
@@ -203,7 +212,8 @@ if __name__ == "__main__":
             parser.error("requires /native, the fixture assets and a new empty /state mount")
         for name in ("private", "edge"):
             (state / name).mkdir(mode=0o700)
-        exercise(state / "private/shop", binary, args.seconds, args.interval, args.restart_every, True, True)
+        exercise(state / "private/shop", binary, args.seconds, args.interval, args.restart_every, True, True, args.orders)
     else:
         with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
-            exercise(Path(tmp) / "shop", binary, args.seconds, args.interval, args.restart_every, args.operations)
+            exercise(Path(tmp) / "shop", binary, args.seconds, args.interval, args.restart_every,
+                     args.operations, orders=args.orders)

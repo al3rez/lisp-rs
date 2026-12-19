@@ -235,6 +235,32 @@ temporary labels, waits for a second monitor sample and a backup,
 then unloads both. It does not install jobs in the login directory.
 The default drill invokes the same argument lists directly.
 
+## Compare the running mock store
+
+With Python 3.11+ including SQLite serialization, use the trusted local
+Docker engine and the exact HTTPS Tailscale origin from the paired mock
+configuration. Run from a trusted checkout. Wait for pending orders to
+settle and avoid publishing or editing products during the comparison.
+
+```sh
+python3 -IB scripts/compare-native-store.py "$STORE_BINARY" "$STORE_DIGEST" \
+  "$old_instance" "$STORE_ORIGIN"
+```
+
+The command opens SQLite read-only, takes an in-memory backup and
+fetches anonymous public pages over TLS. It passes the snapshot, mock
+credentials and expected body hashes over stdin to a disposable
+networkless container. Only the comparison script, FastCGI client,
+assets and candidate binary are mounted, all read-only. The candidate
+restores into tmpfs and checks the existing rows before and after serving
+the same GETs. Customer records and keys stay on the local machine.
+
+The comparison covers Classic, each published store with active products,
+its stylesheet and those product pages. It accepts up to 200 products and
+a 32 MiB snapshot. A mismatch can indicate a concurrent change. Check the
+release and rerun on a stable catalog. This rehearsal leaves the live
+writer in place. It produces no retirement receipt or recovery backup.
+
 ## Final move from the paired host
 
 Require a successful 48-hour report for the chosen native build and

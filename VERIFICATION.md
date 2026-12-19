@@ -1270,3 +1270,91 @@ render count advanced from 389 to 424 without a restart. The original
 18 tables matched. The pinned `cbdf849` supervised run passed the
 2,100-second checkpoint with 6,357 requests and eight orders. Its
 result remains pending. Evidence is in ignored `target/rt-lab/gate`.
+
+## Concurrent checkouts and retained CSS, 2026-12-19
+
+The previous standalone host returned a new stylesheet for a page
+loaded just before publication. In an isolated mock instance the same
+versioned URL returned different bytes with status 200 after publication.
+Commit `d56814f` archives both outgoing CSS files with each Bazaar
+release. The change applies to both hosts on upgrade. History starts
+at the first successful publish using the new code.
+
+The Linux x86-64 builder produced these SHA-256 digests.
+
+| Artifact | SHA-256 |
+| --- | --- |
+| Native Rattle store | `f40a0798a4cd941eb02a614e85d24862d9c2158124a72158a6478e655800e7a7` |
+| Rattle CLI | `8712e1af17e14e25c1b275efda1fff7c74eff0848a05da0a9d2f9de56797173d` |
+
+The CLI passed its compiler checks, 18 engine tests, five external
+client tests, and the session, durability and FastCGI fixtures.
+The SQLite-linked store uses `proved = False`. Its native tests passed
+aborted transactions, pruning, invalid editor CSS rejection, snapshot
+restore, mock settlement and restart. Portable preview tests passed
+bidirectional handoffs with the rebuilt Cargo host, including retrieval
+of the old CSS from a restored native snapshot. The independent local
+source review raised the invalid editor encoding issue before the final
+build. The native loader now rejects it during initialization.
+
+`scripts/verify.sh` passed. The regular default and release Cargo runs
+each passed 103 tests and skipped the separately run catalog workload.
+That workload passed 4,000 HTTP requests and 200 publications. The
+dependency audit completed with 202 locked dependencies.
+
+The [native HTTP drill](ops/native-bazaar/README.md#rehearse-before-switching)
+used 64 independent carts, 32 units and four background readers.
+The drill exercised a publish, rollback and rejected malformed source.
+32 shoppers paid once and 32 received a stock warning. The backup showed
+zero remaining units, 32 distinct paid intents and no integrity errors.
+All receipts survived restart.
+
+| Local operation | Samples | Median | p95 | p99 |
+| --- | ---: | ---: | ---: | ---: |
+| Product page and linked CSS | 398 | 2.8 ms | 11.3 ms | 60.5 ms |
+| Checkout including stock refusals | 64 | 67.1 ms | 74.9 ms | 76.5 ms |
+| Mock payment | 32 | 42.3 ms | 72.6 ms | 74.3 ms |
+
+These are one run on the Mac through loopback Caddy and Docker with no
+TLS. A separate TLS browser run passed the 390 and 1280 pixel shopper
+flows. Chrome reported ERR_NETWORK_CHANGED at the merchant orders page
+during the first run. A fresh merchant run passed including design edits,
+shipment, refund and logout.
+
+The complete two-way drill passed with the installed paired host and
+renderer. Killing the native owner and edge recovered in 1.08 s and
+0.43 s respectively. Stopping their execution recovered in 27.85 s and
+20.11 s. Temporary launchd monitoring and backup jobs passed. The
+accelerated run passed 576 purchases, 288 refunds, 47 restarts, 50
+backups and 7,011 requests in 88.77 s.
+
+The [read-only comparison](ops/native-bazaar/README.md#compare-the-running-mock-store)
+restored the private paired release 7 in a networkless container. All
+19 source tables matched before and after serving 88 requests. The body
+hashes matched the paired site over authenticated TLS, including 34
+Classic product pages and photos, 11 departments, six Fieldwork products,
+the two home pages and Fieldwork CSS. The live site still uses its
+original Rust host and Rattle rendering process.
+
+Three local tests in `scripts/test_compare_native_store.py` cover a
+legacy configuration, read-only snapshot integrity, refusal of unsafe
+keys or a wrong origin, and rejection of live redirects. The independent
+AI source reviewer identified the legacy config and redirect cases.
+The final comparison required HTTP 200 on both sides. It compared public
+response bodies. TLS termination, headers and private account pages
+were outside this comparison.
+
+The pinned workload `lisp-native-d56814f-uVfuWupJ` started at
+2026-12-19 02:28:53 UTC with networking disabled. The earliest 48-hour
+decision is December 21 at 09:29 Bangkok time, after final verification
+and a clean exit. Check the exact build with the following command.
+
+```sh
+ops/native-bazaar/soak.sh check lisp-native-d56814f-uVfuWupJ \
+  f40a0798a4cd941eb02a614e85d24862d9c2158124a72158a6478e655800e7a7
+```
+
+The initial result was exit 2 (running). Older workloads use different
+executables and cannot establish endurance for this build. The logs for
+these rehearsals are under ignored `target/rt-lab/concurrent`. No live
+cutover, public deployment, real payments or third-party audit occurred.

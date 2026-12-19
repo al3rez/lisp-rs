@@ -20,8 +20,9 @@ pub struct Market {
     pub theme: Theme,
     pub attempts: crate::identity::Attempts,
     pub version: i64,
-    files: BTreeMap<String, Asset>,
-    designs: BTreeMap<i64, Option<Program>>,
+    pub files: BTreeMap<String, Asset>,
+    pub sample: String,
+    pub designs: BTreeMap<i64, Option<Program>>,
     pub origin: String,
 }
 
@@ -115,16 +116,29 @@ impl Market {
             );
         }
         let mime = "text/css; charset=utf-8";
-        install_checkout_css(Asset::install(
-            &mut files,
-            "/assets/admin.css",
-            mime,
-            read(&format!("{assets}/assets/admin.css"), 1024 * 1024)?,
-        ))?;
+        install_checkout_css(
+            Asset::install(
+                &mut files,
+                "/assets/admin.css",
+                mime,
+                read(&format!("{assets}/assets/admin.css"), 1024 * 1024)?,
+            ),
+            image
+                .lookup("assets/hero")
+                .and_then(Value::as_str)
+                .ok_or("missing hero")?
+                .to_owned(),
+        )?;
         let draft = Draft::compile(image, &source, version)?;
         let css = Asset::install(&mut files, "theme.css", mime, draft.css.as_bytes().to_vec());
-        let theme = draft.finish(&css, "/assets/admin.css")?;
+        let mut stylesheet = draft.css.as_bytes().to_vec();
+        stylesheet.push(b'\n');
+        stylesheet.extend(read(&format!("{assets}/assets/design.css"), 1024 * 1024)?);
+        let design = Asset::install(&mut files, "/admin/design.css", mime, stylesheet);
+        let theme = draft.finish(&css, &design)?;
+        let sample = String::from_utf8(read(&format!("{assets}/summer.lisp"), 65536)?)?;
         let site = Self {
+            sample,
             attempts: Default::default(),
             theme,
             version,

@@ -5,6 +5,7 @@ mod admin;
 mod auth;
 mod identity;
 use lisp_rattle::{forms::clean, merchant::slug_ok, pages::field};
+mod design;
 mod digest;
 mod market;
 mod owner;

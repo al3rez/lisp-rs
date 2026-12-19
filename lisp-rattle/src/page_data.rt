@@ -1,13 +1,17 @@
 //! Immutable Lisp page data for standalone rendering.
 pub use crate::{Value as Json, escape_html};
 
+static HERO: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
 static CHECKOUT_CSS: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 
-pub fn install_checkout_css(url: String) -> Result<(), &'static str> {
+pub fn install_checkout_css(url: String, hero:String) -> Result<(), &'static str> {
+    HERO.set(hero).map_err(|_| "hero already installed")?;
     CHECKOUT_CSS.set(url).map_err(|_| "checkout assets already installed")
 }
 
 pub fn asset_url(path: &str) -> &str {
+    if path == "/assets/fieldwork.webp" {return HERO.get().map(String::as_str).unwrap_or(path)}
     if path == "/assets/admin.css" {
         return CHECKOUT_CSS.get().map(String::as_str).unwrap_or(path);
     }

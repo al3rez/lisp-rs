@@ -64,6 +64,8 @@ pub fn route(site: &mut Market, db: &Database, r: &Request) -> Fallible<Response
     };
     let flash = forms::flash(field(&query, "m"));
     let html = match (r.post, parts.as_slice()) {
+        (_, ["design"]) => return crate::design::page(site, db, &nav, r, &query),
+        (false, ["design.css"]) => return Ok(site.files["/admin/design.css"].reply(r)),
         (false, []) => {
             let data=Value::from_json(&db.one("SELECT json_object('orders',count(*),'revenue',coalesce(sum(total-refunded_amount),0),
              'shipping',count(*) FILTER(WHERE fulfillment='unfulfilled'),'products',(SELECT count(*) FROM products WHERE store=?1 AND status!='archived'))

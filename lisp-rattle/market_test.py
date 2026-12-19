@@ -83,10 +83,10 @@ def test(root, binary, host, endurance=0):
     def native():
         return running(args, "ready")
 
-    def fetch(path, form=None):
+    def fetch(path, form=None, visitor=None):
         with closing(http.client.HTTPConnection("127.0.0.1", port, timeout=8)) as conn:
             conn.request("POST" if form else "GET", path, body=urlencode(form) if form else None, headers={
-                "Origin": url, "Cookie": cookie, "Content-Type": "application/x-www-form-urlencoded"})
+                "Origin": url, "Cookie": cookie if visitor is None else visitor, "Content-Type": "application/x-www-form-urlencoded"})
             res = conn.getresponse()
             assert res.status == (303 if form else 200), (path, res.status, res.read()[:150])
             return res.read(), res.getheader("Set-Cookie", "").split(";")[0], res.getheader("Location", "").removeprefix(url)
@@ -295,6 +295,8 @@ def test(root, binary, host, endurance=0):
         with rust():
             assert b"Payment received" in fetch(order)[0]
 
+    from admin_test import exercise
+    exercise(native, rust, request, fetch, sql, equal, customer, review)
     cfg = root / "bazaar.json"
     cfg.write_text(json.dumps(dict(public_url=url, payments="stripe")))
     refused()

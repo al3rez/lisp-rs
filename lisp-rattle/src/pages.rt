@@ -574,3 +574,79 @@ mod tests {
         assert_eq!(e("<a href='x'>&\""), "&lt;a href=&#39;x&#39;&gt;&amp;&quot;");
     }
 }
+
+fn options(values: &[String], selected: &str) -> String {
+    values
+        .iter()
+        .map(|v| {
+            format!("<option value=\"{}\"{}>{}</option>", e(v), if selected == v { " selected" } else { "" }, e(v))
+        })
+        .collect()
+}
+
+pub struct Editor<'a> {
+    pub csrf: &'a str,
+    pub revision: &'a str,
+    pub version: i64,
+    pub message: &'a str,
+    pub error: Option<String>,
+    pub sample: i64,
+    pub units: i64,
+    pub testing: bool,
+}
+
+impl Editor<'_> {
+    pub fn markup(
+        &self,
+        store: &Json,
+        source: &str,
+        themes: &[String],
+        accents: &[String],
+        versions: &[(i64, String)],
+        preview: &str,
+    ) -> String {
+        let mut history = String::new();
+        for (n, title) in versions {
+            let _ = write!(history, "<li><a href=/admin/design?restore={n}>Load v{n}</a> {}</li>", e(title));
+        }
+        if history.is_empty() {
+            history = "<li>Publish to save your first version.</li>".into();
+        }
+        let status = if let Some(err) = &self.error {
+            format!("<p class=issue role=alert>{}</p>", e(err))
+        } else {
+            format!("<p role=status>{}</p>", e(self.message))
+        };
+        let open = if self.error.is_some() || self.testing { " open" } else { "" };
+        format!(
+            r#"<div class=tools>
+          <input type=hidden name=csrf value="{csrf}"><input type=hidden name=revision value="{rev}">
+          <div class=bar><a href=/admin>← Dashboard</a><strong>Design · v{version}</strong>
+          <label>Layout<select name=theme>{themes}</select></label>
+          <label>Colour<select name=accent>{accents}</select></label>
+          <button class=secondary name=action value=preview>Preview</button>
+          <button class=primary name=action value=publish>Publish</button></div>
+          {status}
+          <a href="/admin/design?sample=summer">Preview a summer sale</a> · Loads sample code in place of this draft.
+          <details{open}><summary>Store code and promotion preview</summary>
+          <div class=workbench>
+          <label>Store Lisp<textarea spellcheck=false rows=14 name=source maxlength=4096>{source}</textarea></label>
+          <div><p>Prices are in cents. Preview refreshes the page below and tests your offer without saving.</p>
+          <label>Sample subtotal in dollars<input type=number min=0 max=999999 step=0.01 name=sample value="{sample}"></label>
+          <label>Items<input type=number min=1 max=4950 name=units value={units}></label>
+          <p><strong>{preview}</strong></p>
+          <button class=secondary name=action value=test>Test changes</button></div></div></details>
+          <details><summary>Version history</summary><p>Load a version to preview it. Publish to restore it.</p><ol>{history}</ol></details>
+          <div class=tips>Edit the name and headline below. Select a product to open its editor in a new tab. <a href=/admin/products/new target=_blank rel=noopener>Add product ↗</a></div>
+        </div>"#,
+            csrf = e(self.csrf),
+            rev = self.revision,
+            version = self.version,
+            themes = options(themes, text(store, "theme").unwrap_or_default()),
+            accents = options(accents, text(store, "accent").unwrap_or_default()),
+            source = e(source),
+            sample = dollars(self.sample),
+            units = self.units
+        )
+    }
+}

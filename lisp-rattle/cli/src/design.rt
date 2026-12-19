@@ -1,0 +1,264 @@
+//! Private drafts become visible only after a successful customer render
+//! and the surrounding write transaction. Eviction is safe even on rollback.
+use crate::{
+    Database, Fallible, digest,
+    market::{Market, get, num, products},
+    storefront::{Request, Response},
+};
+use lisp_rattle::{
+    Value, catalog,
+    forms::clean,
+    merchant::{Program, STARTER},
+    page_data::*,
+    pages::{self, Editor, Nav, field},
+    payments,
+};
+
+fn record(db: &Database, store: &Value, source: &str, version: i64) -> Fallible<()> {
+    db.change(
+        "INSERT INTO designs(store,version,name,headline,theme,accent,source,created)
+        VALUES(?,?,?,?,?,?,?,unixepoch())",
+        &[
+            &num(store, "id")?.to_string(),
+            &version.to_string(),
+            get(store, "name")?,
+            get(store, "headline")?,
+            get(store, "theme")?,
+            get(store, "accent")?,
+            source,
+        ],
+    )
+}
+
+pub fn page(
+    site: &mut Market,
+    db: &Database,
+    nav: &Nav<'_>,
+    r: &Request,
+    query: &[(String, String)],
+) -> Fallible<Response> {
+    if !site.theme.design {
+        return Ok(Response::error(
+            409,
+            "Publish a theme that supports the visual editor first.",
+        ));
+    }
+    let id = num(nav.store, "id")?;
+    let key = id.to_string();
+    let history=db.values("SELECT json_object('version',version,'headline',headline) FROM designs WHERE store=? ORDER BY version DESC LIMIT 30",&[&key],30)?;
+    let versions = history
+        .iter()
+        .map(|row| Ok((num(row, "version")?, get(row, "headline")?.to_owned())))
+        .collect::<Fallible<Vec<_>>>()?;
+    let version = versions.first().map_or(0, |v| v.0);
+    let live = db
+        .run(
+            "SELECT source FROM designs WHERE store=? AND version=?",
+            &[&key, &version.to_string()],
+        )?
+        .unwrap_or_else(|| STARTER.to_owned());
+    let revision = digest::sha256(&format!(
+        "{version}:{}:{}",
+        site.version,
+        nav.store.to_json()?
+    ));
+    let form = &r.fields;
+    let mut editor = Editor {
+        csrf: nav.csrf,
+        revision: &revision,
+        version,
+        message: "Preview changes here before publishing.",
+        error: None,
+        sample: 10000,
+        units: 1,
+        testing: r.post && field(form, "action") == "test",
+    };
+    let mut draft = nav.store.clone();
+    let mut source = live.clone();
+    let mut publish = false;
+    if r.post {
+        let mut revisions = form.iter().filter(|(k, _)| k == "revision");
+        if revisions.next().map(|(_, v)| v) != Some(&revision) || revisions.next().is_some() {
+            return Ok(Response::html(
+                409,
+                pages::admin(
+                    nav,
+                    "Design changed",
+                    None,
+                    "<p>Another edit was saved. Go back to copy your draft or <a href=/admin/design>load the latest version</a>.</p>",
+                ),
+            ));
+        }
+        publish = match field(form, "action") {
+            "publish" => true,
+            "test" | "preview" => false,
+            _ => return Ok(Response::error(400, "unknown design action")),
+        };
+        let name = clean(field(form, "name"), 60, false).filter(|s| !s.is_empty());
+        let headline = clean(field(form, "headline"), 120, false);
+        let (Some(name), Some(headline)) = (name, headline) else {
+            return Ok(Response::error(
+                422,
+                "Enter a store name up to 60 characters and a single-line headline up to 120 characters.",
+            ));
+        };
+        put(&mut draft, "name", string(&name));
+        put(&mut draft, "headline", string(&headline));
+        for k in ["theme", "accent"] {
+            put(&mut draft, k, string(field(form, k)))
+        }
+        source = field(form, "source").replace("\r\n", "\n");
+        editor.sample = pages::parse_dollars(field(form, "sample"))
+            .filter(|v| *v <= 99_999_900)
+            .unwrap_or(10000);
+        editor.units = field(form, "units")
+            .parse::<i64>()
+            .unwrap_or(1)
+            .clamp(1, 4950);
+        editor.message = "Private preview. Your customers still see the published store.";
+    } else if field(query, "sample") == "summer" {
+        source = site.sample.clone();
+        editor.message = "Sample preview only. Publish to replace your store code or return to the dashboard to discard.";
+        editor.sample = 4000;
+        editor.testing = true;
+    } else if !field(query, "restore").is_empty() {
+        let restore = field(query, "restore").parse::<i64>().unwrap_or(-1);
+        let Some(row)=db.run("SELECT json_object('name',name,'headline',headline,'theme',theme,'accent',accent,'source',source)
+            FROM designs WHERE store=? AND version=?",&[&key,&restore.to_string()])? else{return Ok(Response::error(404,"Not found"))};
+        let old = Value::from_json(&row)?;
+        for k in ["name", "headline", "theme", "accent"] {
+            put(&mut draft, k, string(get(&old, k)?))
+        }
+        source = get(&old, "source")?.to_owned();
+        editor.message = "Earlier design loaded privately. Publish to restore it as a new version.";
+    } else if field(query, "m") == "published" {
+        editor.message = "Published. Your store is up to date."
+    }
+    let raw = object([("products", list(products(db, id, "buyer", "", "")?))]);
+    let mut data = raw.clone();
+    put(&mut draft, "release", signed(site.version));
+    put(&mut draft, "cart_count", signed(0));
+    let theme = &mut site.theme;
+    let checked = (|| -> Fallible<_> {
+        if !theme
+            .themes
+            .iter()
+            .any(|v| text(&draft, "theme") == Some(v.as_str()))
+            || !theme
+                .accents
+                .iter()
+                .any(|v| text(&draft, "accent") == Some(v.as_str()))
+        {
+            return Err("Choose a current layout and colour.".into());
+        }
+        let mut program = Program::compile(&source)?;
+        catalog::catalog(Some(&mut program), &draft, &mut data)?;
+        Ok(program.offer(editor.sample, editor.units)?)
+    })();
+    let preview = match checked {
+        Ok(offer) => {
+            let shipping = if offer.free_shipping {
+                0
+            } else {
+                payments::shipping_for(&draft, editor.sample)
+            };
+            format!(
+                "{}% off · {} shipping",
+                offer.percent,
+                pages::money(shipping)
+            )
+        }
+        Err(e) => {
+            editor.error = Some(e.to_string());
+            data = raw;
+            catalog::catalog(None, &draft, &mut data)?;
+            for k in ["theme", "accent"] {
+                put(&mut draft, k, string(get(nav.store, k)?))
+            }
+            "Fix the error above and preview again.".to_owned()
+        }
+    };
+    put(
+        &mut draft,
+        "banner_html",
+        child(&data, "banner_html")
+            .cloned()
+            .unwrap_or_else(Value::nil),
+    );
+    let unavailable = |mut editor: Editor<'_>,
+                       theme: &lisp_rattle::theme::Theme,
+                       store: &Value|
+     -> Fallible<Response> {
+        editor.error =
+            Some("Preview unavailable. Nothing was published. Retry your draft below.".into());
+        let controls = editor.markup(
+            store,
+            &source,
+            &theme.themes,
+            &theme.accents,
+            &versions,
+            "Preview unavailable",
+        );
+        let form = format!(
+            r#"<form method=post action=/admin/design>{controls}
+            <label>Store name<input name=name required maxlength=60 value="{}"></label>
+            <label>Headline<input name=headline maxlength=120 value="{}"></label></form>"#,
+            pages::e(get(store, "name")?),
+            pages::e(get(store, "headline")?)
+        );
+        Ok(Response::html(
+            503,
+            pages::admin(nav, "Design preview", None, &form),
+        ))
+    };
+    if editor.error.is_none() {
+        if theme
+            .render(
+                "user/render",
+                &[string("home"), draft.clone(), data.clone()],
+            )
+            .is_err()
+        {
+            return unavailable(editor, theme, &draft);
+        }
+        if publish {
+            if version == 0 {
+                record(db, nav.store, &live, 0)?;
+            }
+            record(
+                db,
+                &draft,
+                &source,
+                version.checked_add(1).ok_or("design version exhausted")?,
+            )?;
+            db.change(
+                "UPDATE stores SET name=?,headline=?,theme=?,accent=? WHERE id=?",
+                &[
+                    get(&draft, "name")?,
+                    get(&draft, "headline")?,
+                    get(&draft, "theme")?,
+                    get(&draft, "accent")?,
+                    &key,
+                ],
+            )?;
+            site.designs.remove(&id);
+            return Response::location("/admin/design?m=published");
+        }
+    }
+    let controls = editor.markup(
+        &draft,
+        &source,
+        &theme.themes,
+        &theme.accents,
+        &versions,
+        &preview,
+    );
+    put(&mut draft, "controls", string(&controls));
+    match theme.render("user/render", &[string("home"), draft.clone(), data]) {
+        Ok(html) => Ok(Response::html(
+            if editor.error.is_some() { 422 } else { 200 },
+            html,
+        )),
+        Err(_) => unavailable(editor, theme, &draft),
+    }
+}

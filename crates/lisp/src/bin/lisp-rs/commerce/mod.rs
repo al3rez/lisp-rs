@@ -110,7 +110,10 @@ fn build(source: &str, version: i64) -> Result<Release> {
     let external = std::env::var_os("LISP_RATTLE_RENDERER").map(|path| (path, image.clone()));
     let draft = theme::Draft::compile(image, source, version)?;
     let theme = assets::Asset::css("theme.css", draft.css.clone());
-    let design_css = assets::Asset::css("/admin/design.css", format!("{}\n{}", draft.css, include_str!("design.css")));
+    let design_css = assets::Asset::css(
+        "/admin/design.css",
+        format!("{}\n{}", draft.css, include_str!("../../../../../../examples/bazaar/assets/design.css")),
+    );
     let stylesheet = external.as_ref().map(|_| draft.css.clone());
     let program = draft.finish(&theme.url, &design_css.url)?;
     let renderer = if let Some((path, bindings)) = external {

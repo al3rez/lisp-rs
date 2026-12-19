@@ -85,25 +85,7 @@ impl Draft {
     }
 }
 
-fn options(values: &[String], selected: &Json) -> String {
-    values
-        .iter()
-        .map(|v| {
-            format!("<option value=\"{}\"{}>{}</option>", e(v), if selected == v { " selected" } else { "" }, e(v))
-        })
-        .collect()
-}
-
-struct Editor<'a> {
-    csrf: &'a str,
-    revision: &'a str,
-    version: i64,
-    message: &'a str,
-    error: Option<String>,
-    sample: i64,
-    units: i64,
-    testing: bool,
-}
+use pages::Editor;
 
 impl Editor<'_> {
     // The retry form must work even when no rendering worker is available.
@@ -125,50 +107,10 @@ impl Editor<'_> {
         let store = &draft.store;
         let mut q =
             c.db.prepare("SELECT version,headline FROM designs WHERE store=? ORDER BY version DESC LIMIT 30")?;
-        let mut history = String::new();
-        for row in q.query_map([store["id"].as_i64()], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)))? {
-            let (n, title) = row?;
-            history += &format!("<li><a href=/admin/design?restore={n}>Load v{n}</a> {}</li>", e(&title));
-        }
-        if history.is_empty() {
-            history = "<li>Publish to save your first version.</li>".into();
-        }
-        let status = if let Some(err) = &self.error {
-            format!("<p class=issue role=alert>{}</p>", e(err))
-        } else {
-            format!("<p role=status>{}</p>", e(self.message))
-        };
-        let open = if self.error.is_some() || self.testing { " open" } else { "" };
-        Ok(format!(
-            r#"<div class=tools>
-          <input type=hidden name=csrf value="{csrf}"><input type=hidden name=revision value="{rev}">
-          <div class=bar><a href=/admin>← Dashboard</a><strong>Design · v{version}</strong>
-          <label>Layout<select name=theme>{themes}</select></label>
-          <label>Colour<select name=accent>{accents}</select></label>
-          <button class=secondary name=action value=preview>Preview</button>
-          <button class=primary name=action value=publish>Publish</button></div>
-          {status}
-          <a href="/admin/design?sample=summer">Preview a summer sale</a> · Loads sample code in place of this draft.
-          <details{open}><summary>Store code and promotion preview</summary>
-          <div class=workbench>
-          <label>Store Lisp<textarea spellcheck=false rows=14 name=source maxlength=4096>{source}</textarea></label>
-          <div><p>Prices are in cents. Preview refreshes the page below and tests your offer without saving.</p>
-          <label>Sample subtotal in dollars<input type=number min=0 max=999999 step=0.01 name=sample value="{sample}"></label>
-          <label>Items<input type=number min=1 max=4950 name=units value={units}></label>
-          <p><strong>{preview}</strong></p>
-          <button class=secondary name=action value=test>Test changes</button></div></div></details>
-          <details><summary>Version history</summary><p>Load a version to preview it. Publish to restore it.</p><ol>{history}</ol></details>
-          <div class=tips>Edit the name and headline below. Select a product to open its editor in a new tab. <a href=/admin/products/new target=_blank rel=noopener>Add product ↗</a></div>
-        </div>"#,
-            csrf = e(self.csrf),
-            rev = self.revision,
-            version = self.version,
-            themes = options(&c.release.program.themes, &store["theme"]),
-            accents = options(&c.release.program.accents, &store["accent"]),
-            source = e(&draft.source),
-            sample = pages::dollars(self.sample),
-            units = self.units
-        ))
+        let history = q
+            .query_map([store["id"].as_i64()], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(self.markup(store, &draft.source, &c.release.program.themes, &c.release.program.accents, &history, preview))
     }
 }
 

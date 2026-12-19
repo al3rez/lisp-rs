@@ -38,12 +38,12 @@ def write_metrics(path, contents):
             tmp.unlink(missing_ok=True)
 
 
-def monitor(instance, collector):
+def monitor(instance, collector, invoke=call):
     ready = 0
     samples = ""
     try:
-        samples = call("metrics", instance)
-        if json.loads(call("probe", instance))["ready"] is not True:
+        samples = invoke("metrics", instance)
+        if json.loads(invoke("probe", instance))["ready"] is not True:
             raise RuntimeError("image is not ready")
         ready = 1
     finally:
@@ -111,6 +111,12 @@ def backup(instance, collector, destination, bazaar=None):
             os.fsync(fd)
         finally:
             os.close(fd)
+    backup_metrics(collector, receipt)
+    # Keep this digest in a separate trusted log for later verification.
+    print(json.dumps({"archive": str(archive), **receipt}, sort_keys=True))
+
+
+def backup_metrics(collector, receipt):
     write_metrics(
         collector / "lisp_backup.prom",
         "# HELP lisp_backup_last_success_timestamp_seconds Unix timestamp of the last verified export.\n# TYPE lisp_backup_last_success_timestamp_seconds gauge\n"
@@ -118,8 +124,6 @@ def backup(instance, collector, destination, bazaar=None):
         + "# HELP lisp_backup_release_version Release contained in the last verified export.\n# TYPE lisp_backup_release_version gauge\n"
         + f'lisp_backup_release_version {receipt["version"]}\n',
     )
-    # Keep this digest in a separate trusted log for later verification.
-    print(json.dumps({"archive": str(archive), **receipt}, sort_keys=True))
 
 
 if __name__ == "__main__":

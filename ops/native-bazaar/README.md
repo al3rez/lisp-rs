@@ -109,6 +109,84 @@ docker compose run --rm -T --no-deps -v "$credentials:/credentials:ro" \
   -v "$archive:/input:ro" owner restore "$trusted_sha256"
 ```
 
+## Scheduled checks and backups on macOS
+
+Run the following after provisioning the external volume and starting
+the native store. Use the same exported project and store settings as
+above. Keep the release directory and Python and Docker paths stable.
+Create a private archive directory on separately protected storage and
+choose a new, private report path outside the archive tree. Keep the
+recovery credentials from the export procedure separately. The backup
+needs those credentials to restore.
+
+```sh
+mkdir -m 700 "$archives"
+jobs="$PWD/ops/native-bazaar/jobs.py"
+python3 -EB "$jobs" prepare "$reports" "$archives"
+python3 -EB "$jobs" monitor "$reports"
+python3 -EB "$jobs" backup "$reports"
+```
+
+Preparation saves the local Docker endpoint, project, service settings,
+volume creation time and archive directory identity. Replacing a volume
+or remounting a different backup disk requires inspection and a fresh
+configuration. Check `lisp.prom`, `lisp_backup.prom` and the matching
+`export-*.json` in the report directory. Each JSON record names an
+absolute snapshot path. Its parent is the `$archive` used for restore.
+Preserve these receipts independently. Each backup container sees only
+a new empty archive directory. The Mac compares the receipt and hashes
+the stored bytes before advancing the last-success timestamp. A failed
+attempt can leave partial output. Never restore from an unverified batch.
+
+For a logged-in Mac user, load the two prepared jobs once per project.
+Use an account with access to the local Docker engine. Keep the job
+files under the same operator. Stop on error and inspect existing jobs
+before installing replacements.
+
+```sh
+set -eu
+domain="gui/$(id -u)"
+for task in monitor backup; do
+  label="local.lisp-rattle.$COMPOSE_PROJECT_NAME.$task"
+  agent="$HOME/Library/LaunchAgents/$label.plist"
+  test ! -e "$agent"
+  install -m 600 "$reports/$task.plist" "$agent"
+  launchctl bootstrap "$domain" "$agent"
+  launchctl print "$domain/$label"
+done
+```
+
+Both run on load. The monitor repeats every 30 seconds and the backup
+every hour. The monitor checks the private probe, expected project,
+volume, loopback mapping and HTTP health. Inspect the two job logs
+and the timestamps after restarts. GUI agents depend on a logged-in,
+awake user session and a running engine. The schedule does not cover
+host loss. Run a separate client check over the private TLS URL.
+
+Use a private textfile collector under the same account for the two
+`.prom` files. Configure [the rules](../alerts.yml) for one store per
+target. A stale collector or overdue backup must alert even when the
+last recorded probe succeeded. Connect alert delivery separately.
+Monitor capacity and rotate logs and verified archives according to the
+recovery policy. These jobs never delete old backups.
+
+Before retirement or replacement, unload both jobs, check for a
+backup still in progress and move their installed plists out of
+`~/Library/LaunchAgents`. Preserve the original report directory.
+
+```sh
+for task in monitor backup; do
+  label="local.lisp-rattle.$COMPOSE_PROJECT_NAME.$task"
+  launchctl bootout "gui/$(id -u)/$label"
+  mv "$HOME/Library/LaunchAgents/$label.plist" "$reports/$task.disabled.plist"
+done
+```
+
+To rehearse, add `--launchd` to the supervised drill on macOS. It loads
+temporary labels, waits for a second monitor sample and a backup,
+then unloads both. It does not install jobs in the login directory.
+The default drill invokes the same argument lists directly.
+
 ## Final move from the paired host
 
 Require a successful 48-hour report for the chosen native build and

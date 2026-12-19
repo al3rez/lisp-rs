@@ -432,3 +432,19 @@ failure under the single-operator assumptions. Recompute the fingerprint
 on the Mac for each resume or return, including the fallback directory
 for a return. Never reuse a fingerprint after modifying transfer files.
 The digest checks content consistency. It does not authenticate a user.
+
+## Scheduled native jobs, 2026-12-19
+
+The separate local AI reviewer found two ways the first monitor could
+report success incorrectly. A healthy endpoint from another store could
+satisfy the HTTP check. Invalid configuration could prevent a failed
+probe from clearing the previous success. The scheduler now checks the
+running Compose project's owner, volume identity, edge mount and exact
+loopback binding. Configuration loading occurs inside the probe failure
+handler. The reviewer confirmed both fixes by source inspection.
+
+The [scheduled jobs](ops/native-bazaar/README.md#scheduled-checks-and-backups-on-macos)
+require a trusted local operator, Docker engine and private directories.
+No container receives the Docker socket. Preserve backup receipts and
+mock credentials independently. A GUI agent cannot cover logout or host
+loss. No external notification or independent audit was performed.

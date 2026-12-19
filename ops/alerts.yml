@@ -2,7 +2,7 @@ groups:
   - name: lisp-store
     rules:
       - alert: LispImageUnavailable
-        expr: lisp_ready == 0 or time() - lisp_collected_timestamp_seconds > 120 or absent(lisp_ready)
+        expr: lisp_ready == 0 or time() - lisp_collected_timestamp_seconds > 120 or absent(lisp_ready) or absent(lisp_collected_timestamp_seconds)
         for: 1m
         labels: { severity: critical }
         annotations:

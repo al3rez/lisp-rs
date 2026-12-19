@@ -1187,3 +1187,43 @@ accepted the old view of the marker. The host fingerprint rejected it.
 The unchanged transfer subsequently resumed successfully. The complete
 crash, hang and two-way transfer drill also passed with fingerprinting.
 See `proof-cycle.log` and `proof.log` in the local handover directory.
+
+## Scheduled native recovery, 2026-12-19
+
+The [supervised drill](scripts/verify-supervised-bazaar.py) passed with
+`--launchd --hangs`, the previous paired executable and renderer, the
+pinned standalone binary and the local Prometheus image from
+`scripts/verify-ops.sh`. On a temporary Compose project, macOS loaded
+both agents. The monitoring timestamp advanced after 31 seconds. The
+hourly backup job ran on load. The Mac independently checked the receipt
+and stored bytes before recording success. The original volume was removed.
+The new volume restored the buyer receipt and merchant session. The
+subsequent two-way migration with new orders also passed.
+
+* Malformed configuration, another healthy store's port, a stopped proxy
+  and a stopped owner produced readiness zero. The restored proxy returned
+  readiness to one. Replacing the archive directory or stopping the owner
+  prevented backup success and preserved the last verified timestamp.
+* A separate local check ran three simultaneous backup and monitor pairs.
+  All three produced distinct verified archives. Host checks rejected
+  changed snapshot bytes, a rewritten receipt, unsafe archive names,
+  permissive file modes and a symbolic link.
+* Promtool accepted the exported samples and all five rules. Alert tests
+  included a green probe missing its collection time. The original
+  recovery suite passed its isolated restore and 12 interrupted edit and
+  publication pairs.
+
+The temporary jobs were unloaded and the rehearsal volumes removed.
+No login agents were installed for the active store. A login restart,
+an actual hour between scheduled backups, independent storage failure
+and external alert delivery remain unverified. The local evidence is
+under ignored `target/rt-lab/job-check`.
+
+The live paired store remained on release 7. TLS checks matched all
+34 product photos, their pages, 11 tabs and six Fieldwork products.
+The native render count advanced from 354 to 389 without a restart.
+All 18 earlier tables matched. The supervised workload passed its
+1,800-second checkpoint with 5,450 requests, seven purchases, three
+refunds and one backup. The 48-hour check still returned 2 for running.
+Its pinned harness predates the host scheduler. The scheduler was
+exercised separately against the same native executable.

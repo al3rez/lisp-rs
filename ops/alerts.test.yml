@@ -82,3 +82,21 @@ tests:
           - exp_labels: { severity: warning, class: 5xx }
             exp_annotations:
               summary: The server returned an error response
+  - name: A green probe without freshness or backup evidence
+    interval: 1m
+    input_series:
+      - series: lisp_ready
+        values: '1+0x6'
+    alert_rule_test:
+      - eval_time: 2m
+        alertname: LispImageUnavailable
+        exp_alerts:
+          - exp_labels: { severity: critical }
+            exp_annotations:
+              summary: The Lisp writer or its metrics collector is unavailable
+      - eval_time: 6m
+        alertname: LispBackupOverdue
+        exp_alerts:
+          - exp_labels: { severity: critical }
+            exp_annotations:
+              summary: No recently verified Lisp backup

@@ -6,6 +6,8 @@ import hashlib
 import http.client
 import json
 import os
+import plistlib
+import re
 from pathlib import Path
 import secrets
 import shutil
@@ -147,13 +149,105 @@ os.kill(pid, getattr(signal, 'SIG'+sys.argv[1]))"""
             time.sleep(.25)
         raise AssertionError(f"{service} failed to recover")
 
-    def backup(self, destination):
-        destination.mkdir(mode=0o700)
-        receipt = json.loads(self.job("backup", mounts=[f"{destination}:/archives"]))
-        archive = destination / Path(receipt.pop("archive")).parent.name
+    def scheduled_backup(self, folder, launchd):
+        archives, reports = folder / "archives", folder / "reports"
+        archives.mkdir(mode=0o700)
+        cli = [sys.executable, "-EB", CONFIG.parent / "jobs.py"]
+        run(*cli, "prepare", reports, archives, env=dict(self.env, COMPOSE_PROJECT_NAME=self.name))
+        for action, interval in (("monitor", 30), ("backup", 3600)):
+            path = reports / f"{action}.plist"
+            agent = plistlib.loads(path.read_bytes())
+            assert agent["RunAtLoad"] and agent["StartInterval"] == interval
+            assert agent["Label"] == f"local.lisp-rattle.{self.name}.{action}"
+            if launchd:
+                run_agent(path, agent["Label"])
+            else:
+                run(*agent["ProgramArguments"])
+
+        health = reports / "lisp.prom"
+        backup = reports / "lisp_backup.prom"
+        assert "lisp_ready 1" in health.read_text().splitlines()
+        assert "lisp_release_version 3" in health.read_text().splitlines()
+        assert "lisp_backup_release_version 3" in backup.read_text().splitlines()
+        if image := os.getenv("LISP_CHECK_PROMETHEUS"):
+            subprocess.run([*self.docker, "run", "--pull", "never", "--rm", "-i", "--network", "none",
+                            "--platform", "linux/amd64", "--entrypoint", "/bin/promtool", image, "check", "metrics"],
+                           input=health.read_bytes() + backup.read_bytes(), timeout=30, check=True)
+        last = backup.read_bytes()
+        record, = reports.glob("export-*.json")
+        receipt = json.loads(record.read_bytes())
+        archive = Path(receipt.pop("archive")).parent
+        assert archive.parent.parent.samefile(archives) and record.stem == archive.parent.name
         assert receipt == json.loads((archive / "receipt.json").read_text())
         assert receipt["sha256"] == hashlib.sha256((archive / "image.sqlite3").read_bytes()).hexdigest()
+        config = reports / "config.json"
+        with corrupt(config):
+            config.write_text("{")
+            run(*cli, "monitor", reports, fail=True)
+            assert "lisp_ready 0" in health.read_text().splitlines()
+        run(*cli, "monitor", reports)
+        assert "lisp_ready 1" in health.read_text().splitlines()
+        with Instance(self.docker, self.env["STORE_BINARY"], self.env["STORE_DIGEST"]).volume() as other:
+            other.job("create")
+            other.start()
+            settings = json.loads(config.read_bytes())
+            settings["env"]["STORE_PORT"] = str(other.port)
+            with corrupt(config):
+                config.write_text(json.dumps(settings))
+                assert other.request("/healthz")[0] == b"ok"
+                run(*cli, "monitor", reports, fail=True, contains="running edge differs")
+                assert "lisp_ready 0" in health.read_text().splitlines()
+        print("Readiness refused malformed settings and a healthy edge belonging to a different shop.")
+
+        archives.rename(folder / "saved")
+        archives.mkdir(mode=0o700)
+        run(*cli, "backup", reports, fail=True, contains="archive directory changed")
+        assert not any(archives.iterdir()) and backup.read_bytes() == last
+        archives.rmdir()
+        (folder / "saved").rename(archives)
+        self.compose("stop", "edge")
+        assert self.ctl("probe") == {"ready":True, "version":3}
+        run(*cli, "monitor", reports, fail=True)
+        assert "lisp_ready 0" in health.read_text().splitlines()
+        self.start()
+        run(*cli, "monitor", reports)
+        assert "lisp_ready 1" in health.read_text().splitlines()
+        self.compose("stop", "owner")
+        run(*cli, "monitor", reports, fail=True)
+        run(*cli, "backup", reports, fail=True)
+        assert "lisp_ready 0" in health.read_text().splitlines()
+        assert backup.read_bytes() == last and list(reports.glob("export-*.json")) == [record]
+        print("Monitor detected unavailable edge and owner. Failed backups left the last success intact.")
         return archive, receipt["sha256"]
+
+
+def run_agent(path, label):
+    domain = f"gui/{os.getuid()}"
+    run("plutil", "-lint", path)
+    run("launchctl", "bootstrap", domain, path)
+    try:
+        first = None
+        until = time.monotonic() + 90
+        while time.monotonic() < until:
+            status = run("launchctl", "print", f"{domain}/{label}")
+            code = re.search(r"last exit code = (\d+)", status)
+            if code and code[1] == "0":
+                if path.stem == "monitor":
+                    health = (path.parent / "lisp.prom").read_text()
+                    stamp = int(re.search(r"^lisp_collected_timestamp_seconds (\d+)$", health, re.M)[1])
+                    first = first or stamp
+                    if "state = not running" not in status or stamp <= first:
+                        time.sleep(1)
+                        continue
+                    print("Collector refreshed after", stamp - first, "seconds")
+                print("Temporary launchd job passed", path.name)
+                return
+            if code:
+                raise RuntimeError(f"launchd exit {code[1]}\n" + path.with_suffix(".log").read_text()[-800:])
+            time.sleep(0.25)
+        raise RuntimeError("temporary launchd job timed out")
+    finally:
+        run("launchctl", "bootout", f"{domain}/{label}")
 
 
 def reserved(store):
@@ -283,7 +377,7 @@ def transfer_back(store, folder, stale_digest):
     return old
 
 
-def drill(factory, folder, previous, hangs):
+def drill(factory, folder, previous, hangs, launchd):
     creds = folder / "credentials"
     creds.mkdir(mode=0o700)
     with factory().volume() as first:
@@ -327,7 +421,7 @@ def drill(factory, folder, previous, hangs):
             first.crash("edge", "STOP")
         assert first.request(receipt, buyer)[0] == page
         assert first.ctl("rollback", "2", "1") == 3
-        archive, digest = first.backup(folder / "archives")
+        archive, digest = first.scheduled_backup(folder, launchd)
     with factory().volume() as second:
         mounts = [f"{creds}:/credentials:ro", f"{archive}:/input:ro"]
         second.job("restore", digest, mounts=mounts)
@@ -423,6 +517,7 @@ if __name__ == "__main__":
     parser.add_argument("digest")
     parser.add_argument("--previous", type=Path)
     parser.add_argument("--hangs", action="store_true")
+    parser.add_argument("--launchd", action="store_true", help="bootstrap and unload temporary macOS jobs")
     args = parser.parse_args()
     if not __debug__ or not os.getuid() or not os.getgid():
         parser.error("requires a non-root user and assertions enabled")
@@ -434,4 +529,4 @@ if __name__ == "__main__":
     os.umask(0o077)
     with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
         drill(lambda: Instance(["docker", "--host", endpoint], args.binary.resolve(), args.digest),
-              Path(tmp), args.previous, args.hangs)
+              Path(tmp), args.previous, args.hangs, args.launchd)

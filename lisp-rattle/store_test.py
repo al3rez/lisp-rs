@@ -11,6 +11,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+from threading import Barrier
 
 from fastcgi_client import connect, exchange
 
@@ -161,6 +162,45 @@ def test(root):
     print("Classic assets, HTTP policy, directory checks, publication race, rollback, aborted write, 12 checkouts, restart and expiry passed")
 
 
+def live_reload(root):
+    """Check whole pages, retained sessions and bounded history during publication."""
+    source = (assets / "store.lisp").read_text()
+    alternate = source.replace("Mock shopping only", "New mock offer")
+    barrier = Barrier(5, timeout=15)
+
+    def read_basket():
+        page = request(root, "/classic/cart", cookie=cookie)[1]
+        assert b"Hearts in Atlantis" in page
+        assert (b"Mock shopping only" in page) != (b"New mock offer" in page)
+        return b"New mock offer" in page
+
+    def reader():
+        barrier.wait()
+        for _ in range(120):
+            read_basket()
+
+    subprocess.run([binary, "init", root], check=True)
+    with running(root):
+        head, _ = request(root, "/classic/add", b"id=hearts", status=303)
+        cookie = head["Set-Cookie"].split(";")[0]
+        with ThreadPoolExecutor(max_workers=4) as clients:
+            futures = [clients.submit(reader) for _ in range(4)]
+            barrier.wait()
+            for version in range(1, 41):
+                next_source = alternate if version % 2 else source
+                assert command(root, f"publish {version}\n" + next_source) == f"ok {version + 1}"
+                assert read_basket() == bool(version % 2)
+            for future in futures:
+                future.result()
+        assert command(root, "rollback 41") == "ok 42"
+    with running(root):
+        assert command(root, "status") == "ok 42" and read_basket()
+    with closing(sqlite3.connect(root / "classic.sqlite3")) as db:
+        assert db.execute("SELECT min(version),max(version),count(*) FROM classic_releases").fetchone() == (10, 42, 33)
+        assert db.execute("PRAGMA integrity_check").fetchone() == ("ok",)
+    print("480 cart reads across 40 publications, rollback, forced restart and 33-release retention passed")
+
+
 def switch(root, host):
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
@@ -215,5 +255,6 @@ if __name__ == "__main__":
         raise SystemExit("requires assertions")
     with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
         test(Path(tmp) / "classic")
+        live_reload(Path(tmp) / "publishing")
         if len(sys.argv) > 2:
             switch(Path(tmp) / "bazaar", Path(sys.argv[2]).resolve(strict=True))

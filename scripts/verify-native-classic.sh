@@ -12,6 +12,7 @@ docker run --rm --network none --platform linux/amd64 --entrypoint cat \
 chmod 555 "$dir/caddy"
 docker run --rm -i --network none --platform linux/amd64 --read-only --cap-drop ALL \
     --security-opt no-new-privileges --memory=512m --memory-swap=512m --ulimit core=0 \
+    --tmpfs /pressure:rw,nosuid,nodev,noexec,size=4m,mode=1777 \
     --tmpfs /tmp:rw,nosuid,nodev,noexec,size=64m,mode=1777 --user "$(id -u):$(id -g)" \
     -v "$bin:/store:ro" -v "$dir/caddy:/caddy:ro" -v "$PWD/examples/bazaar/classic:/assets:ro" \
     -v "$PWD/ops/Caddyfile.classic:/config:ro" --entrypoint /bin/sh \
@@ -19,13 +20,13 @@ docker run --rm -i --network none --platform linux/amd64 --read-only --cap-drop 
 umask 077
 cd /tmp
 export HOME=/tmp STORE_HOST=classic.test STORE_PORT=8443 STORE_CERT=/tmp/test.crt STORE_KEY=/tmp/test.key
-export STORE_SOCKET=/tmp/shop/classic.sock
+export STORE_SOCKET=/pressure/shop/classic.sock
 origin=https://classic.test:8443
 openssl req -x509 -newkey rsa:2048 -nodes -days 1 -keyout "$STORE_KEY" -out "$STORE_CERT" \
     -subj "/CN=$STORE_HOST" -addext "subjectAltName=DNS:$STORE_HOST" 2>/dev/null
 /caddy validate --config /config --adapter caddyfile
-/store init shop
-/store serve /assets shop "$origin" >service.log 2>&1 &
+/store init /pressure/shop
+/store serve /assets /pressure/shop "$origin" >service.log 2>&1 &
 app=$!
 /caddy run --config /config --adapter caddyfile >proxy.log 2>&1 &
 proxy=$!
@@ -62,16 +63,29 @@ cookie=$(sed -n 's/^Set-Cookie: \([^;]*\);.*/\1/p' reply)
 test -n "$cookie"
 fetch GET /classic/cart
 grep -q 'Hearts in Atlantis' reply
+# Fill only the isolated store volume. A full rollback journal must never
+# produce a receipt redirect. Retry on the same process with the original cookie.
+if dd if=/dev/zero of=/pressure/full bs=4096 count=1200 2>fill.log; then exit 1; fi
+grep -q 'No space left' fill.log
+fetch POST /classic/place revision=1
+grep -q '^HTTP/1.1 503' reply
+if grep -iq '^location:' reply; then exit 1; fi
+kill -0 "$app"
+fetch GET /classic/cart
+grep -q 'Hearts in Atlantis' reply
+rm /pressure/full
+fetch GET /classic/cart
+grep -q 'Hearts in Atlantis' reply
 fetch POST /classic/place revision=1
 grep -iq '^location: /classic/order/1002' reply
 kill -9 "$app"
 wait "$app" 2>/dev/null || true
-/store serve /assets shop "$origin" >service.log 2>&1 &
+/store serve /assets /pressure/shop "$origin" >service.log 2>&1 &
 app=$!
 wait_ready
 fetch POST /classic/place revision=1
 grep -q '^HTTP/1.1 409' reply
 fetch GET /classic/order/1002
 grep -q 'Hearts in Atlantis' reply
-echo "Native TLS, origin rejection, secure visitor cookie, checkout, forced restart and replay passed"
+echo "Native TLS, origin rejection, secure visitor cookie, disk exhaustion, checkout, forced restart and replay passed"
 SH

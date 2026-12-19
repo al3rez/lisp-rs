@@ -197,15 +197,26 @@ impl Store {
             return self.visit(shop, r);
         }
         self.db.run("BEGIN IMMEDIATE", &[])?;
+        let mut committing = false;
         let result = self.visit(shop, r).and_then(|reply| {
             self.check()?;
+            committing = true;
             self.db.run("COMMIT", &[])?;
             Ok(reply)
         });
-        if result.is_err() && self.db.run("ROLLBACK", &[]).is_err() {
-            // No further work after an uncertain SQLite outcome.
-            eprintln!("reopen store after transaction failure");
-            std::process::exit(1);
+        if result.is_err() {
+            // SQLITE_FULL can roll back a statement's entire transaction.
+            // Before COMMIT, autocommit means no write survived. After a
+            // failed COMMIT it can be ambiguous, so require a reopen.
+            let uncertain = if self.db.in_transaction() {
+                self.db.run("ROLLBACK", &[]).is_err() || self.db.in_transaction()
+            } else {
+                committing
+            };
+            if uncertain {
+                eprintln!("reopen store after transaction failure");
+                std::process::exit(1);
+            }
         }
         result
     }

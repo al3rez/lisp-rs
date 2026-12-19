@@ -25,6 +25,7 @@ unsafe extern "C" {
     fn sqlite3_column_text(stmt: Handle, i: i32) -> *const u8;
     fn sqlite3_column_bytes(stmt: Handle, i: i32) -> i32;
     fn sqlite3_finalize(stmt: Handle) -> i32;
+    fn sqlite3_get_autocommit(db: Handle) -> i32;
     fn sqlite3_changes(db: Handle) -> i32;
 }
 
@@ -112,6 +113,11 @@ impl Database {
                 _ => Err("store statement failed".into()),
             }
         }
+    }
+
+    pub fn in_transaction(&self) -> bool {
+        // The image owner is the only caller on this connection.
+        unsafe { sqlite3_get_autocommit(self.0) == 0 }
     }
 
     pub fn changed_one(&self) -> bool {

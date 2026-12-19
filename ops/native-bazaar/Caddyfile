@@ -1,0 +1,35 @@
+{
+	admin off
+	auto_https off
+	servers {
+		timeouts {
+			read_header 5s
+			read_body 10s
+			write 15s
+			idle 1m
+		}
+	}
+}
+
+http://{$STORE_HOST}:8080 {
+	request_body {
+		max_size 64KiB
+	}
+	encode gzip
+	@classic path / /classic /classic/* /s/* /mock-stripe/pay/* /assets/* /login /signup /logout /admin /admin/* /healthz /favicon.ico
+	handle @classic {
+		reverse_proxy unix//edge/store.sock {
+			transport fastcgi {
+				dial_timeout 1s
+				read_timeout 8s
+				write_timeout 4s
+			}
+		}
+	}
+	respond 404
+}
+
+http://127.0.0.1:8081 {
+	bind 127.0.0.1
+	respond "ready" 200
+}

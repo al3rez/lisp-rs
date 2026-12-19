@@ -1,4 +1,4 @@
-"""FastCGI client shared by native application and store fixtures."""
+"""Private FastCGI client for native application checks and fixtures."""
 import socket
 import struct
 
@@ -24,27 +24,31 @@ def encode(fields, body):
     return record(1, struct.pack(">HB5x", 1, 0)) + stream(4, params, 23) + stream(5, body, 16384)
 
 
-def connect(root, name="web.sock"):
+def connect(root, name="web.sock", timeout=10):
     peer = socket.socket(socket.AF_UNIX)
-    peer.settimeout(10)
+    peer.settimeout(timeout)
     peer.connect(str(root / name))
     return peer
 
 
-def exchange(root, name, fields, body):
-    with connect(root,name) as peer:
+def exchange(root, name, fields, body, timeout=10):
+    with connect(root, name, timeout) as peer:
         peer.sendall(encode(fields, body))
         parts = []
         with peer.makefile("rb") as file:
             while True:
                 version, kind, ident, n, pad, _ = struct.unpack(">BBHHBB", file.read(8))
-                assert version == 1 and ident == 27
+                if version != 1 or ident != 27:
+                    raise ValueError("invalid FastCGI response")
                 data = file.read(n)
-                assert len(data) == n and len(file.read(pad)) == pad
+                if len(data) != n or len(file.read(pad)) != pad:
+                    raise ValueError("incomplete FastCGI response")
                 if kind == 3:
-                    assert data == bytes(8) and parts[-1] == b""
+                    if data != bytes(8) or not parts or parts[-1] != b"":
+                        raise ValueError("incomplete FastCGI exchange")
                     break
-                assert kind == 6
+                if kind != 6:
+                    raise ValueError("unexpected FastCGI record")
                 parts.append(data)
     head, body = b"".join(parts).split(b"\r\n\r\n", 1)
     headers = dict(row.split(": ", 1) for row in head.decode().split("\r\n"))

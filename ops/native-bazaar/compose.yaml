@@ -1,0 +1,105 @@
+# Tailscale Serve terminates TLS on the Mac. Only the edge has a network.
+# The operator must provision the data volume explicitly, even for a demo.
+x-restrictions: &restricted
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: [no-new-privileges:true]
+  user: "${STORE_USER:?numeric uid and gid required}"
+  pull_policy: never
+  init: true
+  restart: unless-stopped
+  stop_grace_period: 15s
+  pids_limit: 96
+  ulimits:
+    core: 0
+  logging:
+    driver: local
+    options:
+      max-size: 5m
+      max-file: "4"
+
+services:
+  owner:
+    <<: *restricted
+    image: python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016
+    platform: linux/amd64
+    network_mode: none
+    mem_limit: 1g
+    memswap_limit: 1g
+    cpus: 2
+    tmpfs: ["/tmp:rw,nosuid,nodev,noexec,size=64m,mode=1777"]
+    environment:
+      STORE_ORIGIN: "${STORE_ORIGIN:?HTTPS origin required}"
+      STORE_DIGEST: "${STORE_DIGEST:?trusted native binary digest required}"
+      STORE_USER: "${STORE_USER}"
+      STORE_HOST: "${STORE_HOST:?public hostname required}"
+      LISP_BIN: /native
+    volumes:
+      - state:/state
+      - type: bind
+        source: "${STORE_BINARY:?path to native classic_store required}"
+        target: /native
+        read_only: true
+        bind:
+          create_host_path: false
+      - ../../examples/bazaar:/assets:ro
+      - ./service.py:/app/service.py:ro
+      - ../../lisp-rattle/fastcgi_client.py:/app/fastcgi_client.py:ro
+      - ../maintain.py:/app/maintain.py:ro
+    entrypoint: [python3, -Bu, /app/service.py]
+    command: [serve]
+    healthcheck:
+      test: [CMD, python3, -B, /app/service.py, check]
+      interval: 10s
+      start_interval: 1s
+      start_period: 15s
+      timeout: 14s
+      retries: 3
+
+  edge:
+    <<: *restricted
+    image: caddy:2-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0
+    depends_on:
+      owner:
+        condition: service_healthy
+    networks: [loopback]
+    ports:
+      - target: 8080
+        published: "${STORE_PORT:?dedicated local port required}"
+        host_ip: 127.0.0.1
+    mem_limit: 192m
+    memswap_limit: 192m
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,noexec,size=16m,mode=1777
+      - /config:ro,nosuid,nodev,noexec,size=1m
+      - /data:ro,nosuid,nodev,noexec,size=1m
+    environment:
+      XDG_CONFIG_HOME: /tmp/config
+      XDG_DATA_HOME: /tmp/data
+      STORE_HOST: "${STORE_HOST:?public hostname required}"
+    entrypoint: [caddy, run, --config, /etc/caddy/Caddyfile]
+    volumes:
+      - type: volume
+        source: state
+        target: /edge
+        read_only: true
+        volume:
+          nocopy: true
+          subpath: edge
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - ./edge-health.sh:/health.sh:ro
+    healthcheck:
+      test: [CMD, sh, /health.sh]
+      interval: 5s
+      start_interval: 1s
+      start_period: 15s
+      timeout: 8s
+      retries: 3
+
+networks:
+  loopback:
+    driver: bridge
+volumes:
+  state:
+    external: true
+    name: "${STORE_VOLUME:?dedicated volume name required}"

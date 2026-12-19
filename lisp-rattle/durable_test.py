@@ -363,6 +363,17 @@ def clients(tmp):
         assert "<mark>" not in client(endpoint, ["GET", "/", None])[2]
         assert len(json.loads(client(endpoint, ["GET", "/products", None])[2])) == 21
         assert json.loads(client(endpoint, ["GET", "/products", None])[2])["p1"]["cents"] == 407
+        # Pause across multiple Darwin receive timeouts before finishing a
+        # fragmented command. Only EOF can authorize a complete frame.
+        with socket.socket(socket.AF_UNIX) as slow:
+            slow.settimeout(8)
+            slow.connect(str(endpoint))
+            slow.sendall(b"LISP/1 STA")
+            assert not select.select([slow], [], [], 0.2)[0]
+            slow.sendall(b"TUS")
+            slow.shutdown(socket.SHUT_WR)
+            with slow.makefile("rb") as reply:
+                assert json.loads(reply.read().removeprefix(b"ok ")) == ["ready", 3]
         with socket.socket(socket.AF_UNIX) as stalled:
             stalled.settimeout(8)
             stalled.connect(str(endpoint))

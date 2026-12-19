@@ -1,6 +1,6 @@
 //! Private demonstration host. Only the owner thread executes Lisp. Each
 //! listener has one IO thread and at most one outstanding request.
-use crate::{SOURCE_LIMIT, input::read, metrics::Metrics};
+use crate::{SOURCE_LIMIT, metrics::Metrics, owner};
 use lisp_rattle::{Image, Value};
 use std::{
     fs,
@@ -78,9 +78,8 @@ fn request(client: TcpStream, queue: &SyncSender<Job>) -> io::Result<()> {
 }
 
 fn edit(mut peer: UnixStream, queue: &SyncSender<Job>) -> io::Result<()> {
-    peer.set_read_timeout(timeout())?;
     peer.set_write_timeout(timeout())?;
-    let source = read(&peer, SOURCE_LIMIT)?;
+    let source = owner::receive(&mut peer, SOURCE_LIMIT)?;
     match submit(queue, Action::Reload(source))? {
         Ok(result) => writeln!(peer, "ok {result}"),
         Err(problem) => writeln!(peer, "err {problem}"),

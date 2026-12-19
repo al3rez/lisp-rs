@@ -77,14 +77,35 @@ pub fn remaining(start: std::time::Instant) -> io::Result<Duration> {
         .ok_or_else(|| io::Error::other("owner IO timeout"))
 }
 
-fn receive(peer: &mut UnixStream, limit: usize) -> io::Result<String> {
+pub fn receive(peer: &mut UnixStream, limit: usize) -> io::Result<String> {
     use std::io::Read;
     let start = std::time::Instant::now();
     let mut bytes = Vec::new();
     let mut chunk = [0u8; 8192];
     loop {
-        peer.set_read_timeout(Some(remaining(start)?))?;
-        let n = peer.read(&mut chunk)?;
+        // A blocked Darwin AF_UNIX read can miss the peer's shutdown
+        // wakeup. Recheck for EOF on a short timer within the original
+        // deadline. A timeout is never a frame boundary or a replay.
+        let left = remaining(start)?;
+        let wait = if std::env::consts::OS == "macos" {
+            left.min(Duration::from_millis(50))
+        } else {
+            left
+        };
+        peer.set_read_timeout(Some(wait))?;
+        let n = match peer.read(&mut chunk) {
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::Interrupted
+                        | io::ErrorKind::WouldBlock
+                        | io::ErrorKind::TimedOut
+                ) =>
+            {
+                continue;
+            }
+            other => other?,
+        };
         if n == 0 {
             return String::from_utf8(bytes).map_err(|_| io::Error::other("invalid UTF-8"));
         }

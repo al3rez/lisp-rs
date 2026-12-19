@@ -303,7 +303,7 @@ def corrupt(path):
         replace(original)
 
 
-def transfer_back(store, folder, stale_digest):
+def transfer_back(store, folder, stale_digest, merchant):
     archive, keys, out = [folder / name for name in ("retirement", "keys", "fallback")]
     for path in (archive, keys, out):
         path.mkdir(mode=0o700)
@@ -311,6 +311,10 @@ def transfer_back(store, folder, stale_digest):
     target = [f"{archive}:/archives:ro", f"{keys}:/credentials:ro", f"{out}:/fallback"]
     store.job("retire", mounts=source, fail=True)
     assert not any(archive.iterdir()) and not any(keys.iterdir())
+    # Pages independent of the release rollback must match the paired host
+    # byte for byte, including the nested settings form and its revision.
+    admin_paths = ["/admin/settings", "/admin/products", "/admin/orders"]
+    admin_pages = {path: store.request(path, merchant)[0] for path in admin_paths}
     store.compose("stop", "edge")
     store.compose("stop", "owner")
     store.job("return", stale_digest, "0"*64, mounts=target, fail=True)
@@ -377,7 +381,7 @@ def transfer_back(store, folder, stale_digest):
         assert db.execute("SELECT stock FROM variants").fetchall() == [(0,)]
         assert db.execute("SELECT status FROM orders ORDER BY id").fetchall() == [("paid",), ("paid",), ("pending",)]
     print("Retirement refused an active owner, blocked restart and rejected the earlier backup.")
-    return old
+    return old, admin_pages
 
 
 def drill(factory, folder, previous, hangs, launchd):
@@ -442,7 +446,7 @@ def drill(factory, folder, previous, hangs, launchd):
         late_order = second.request(late_pay, late_buyer, customer)[1]
         late_page = second.request(late_order, late_buyer)[0]
         waiting, pending = reserved(second)
-        old = transfer_back(second, folder, digest)
+        old, admin_pages = transfer_back(second, folder, digest, merchant)
     with factory().volume() as third:
         env = dict(third.env, COMPOSE_PROJECT_NAME=third.name)
         port = listen_port()
@@ -468,6 +472,8 @@ def drill(factory, folder, previous, hangs, launchd):
             assert run(previous, "rollback", old, "3", "2") == "4"
             assert call(port, receipt, buyer)[0] == page
             assert hidden(call(port, "/admin", merchant)[0], "csrf") == csrf
+            for path, expected in admin_pages.items():
+                assert call(port, path, merchant)[0] == expected, f"paired host differs at {path}"
             call(port, pay, buyer, customer, 410)
             assert call(port, late_order, late_buyer)[0] == late_page
             call(port, late_pay, late_buyer, customer, 410)

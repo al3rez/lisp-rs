@@ -1358,3 +1358,47 @@ The initial result was exit 2 (running). Older workloads use different
 executables and cannot establish endurance for this build. The logs for
 these rehearsals are under ignored `target/rt-lab/concurrent`. No live
 cutover, public deployment, real payments or third-party audit occurred.
+
+## Paired host parity and cutover rehearsal, 2026-12-19
+
+A rehearsal from a read-only snapshot of the live store found that the
+installed paired host and renderer still reported build `e26ccb8`, while
+the candidate native executable was built from `d56814f`. The snapshot
+exported and restored cleanly, but `/admin/settings` differed: the older
+paired host omitted the current `revision` hidden field and stale-settings
+protection. The two-way drill now compares `/admin/settings`,
+`/admin/products` and `/admin/orders` byte for byte between the native host
+and the paired host after the return.
+
+The paired Cargo host was rebuilt from `c0f8fcb` (code identical to
+`d56814f`) with its revision recorded in status. Its SHA-256 is
+`428f817588f6e22f803247bed6ccf491a5a0c9fc749986a44e7c53b4ad0372cc`.
+The new paired renderer bundle uses Rattle CLI
+`8712e1af17e14e25c1b275efda1fff7c74eff0848a05da0a9d2f9de56797173d`
+and launcher
+`456c9b03cec21f021a27c29b426dfe3642bcde3a1945a028824fad04fbd25a33`.
+The release Cargo suite passed 103 tests with one ignored. The renderer
+and handoff suites passed. `check-bazaar-upgrade.py` passed migration,
+checkout theme publish, rollback, snapshot, ledger import and reopening
+the pre-upgrade copy with the old host. The updated two-way drill passed
+with this paired host and renderer.
+
+The live paired host was upgraded after taking verified snapshot
+`4598c1275a6c345ab2b83c95ec42d995def7259b5d4115fc9958470f16732e81`.
+After restart, all 94 public TLS response hashes and all 19 database
+tables matched the pre-upgrade state. The old host binary and plist remain
+in the private upgrade bundle for rollback. The live status now reports
+build `c0f8fcb`, release 7, two paid orders, no pending or unresolved work
+and renderer launcher `456c9b03cec2`.
+
+The new [cutover rehearsal](ops/native-bazaar/README.md#rehearse-the-cutover-from-a-live-snapshot)
+script also passed against the upgraded live snapshot. Using the pinned
+native executable, it created a late paid order and merchant session on a
+copy, retired and reserved its own disposable volume, restored the
+candidate, and matched all 19 tables, 15 paired pages, six authenticated
+admin pages and 94 live TLS responses before cleanup. The live writer and
+Tailscale routes were not interrupted by the rehearsal.
+
+The pinned `lisp-native-d56814f-uVfuWupJ` endurance run is still active
+and returns exit 2. The final cutover remains pending its 48-hour gate,
+the refreshed live post-migration comparison and the live upstream switch.

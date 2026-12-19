@@ -261,19 +261,61 @@ a 32 MiB snapshot. A mismatch can indicate a concurrent change. Check the
 release and rerun on a stable catalog. This rehearsal leaves the live
 writer in place. It produces no retirement receipt or recovery backup.
 
+## Rehearse the cutover from a live snapshot
+
+Wait for pending mock payments to settle, then pass the candidate native
+executable, the installed paired host and its renderer. This copies the
+running store read-only, starts the paired host on a loopback copy, creates
+one fresh merchant session and one late paid order, and runs the production
+export, retirement, reservation and restore sequence on a disposable volume.
+It compares all source tables, authenticated merchant pages, stored
+receipts and live TLS responses before removing the temporary copy. The live
+writer and Tailscale routes are untouched. Pass an HTTPS origin whose store
+is stable during the rehearsal.
+
+```sh
+python3 -IB scripts/rehearse-cutover.py "$STORE_BINARY" "$STORE_DIGEST" \
+  "$old_instance" "$STORE_ORIGIN" "$old_host" --renderer "$old_renderer"
+```
+
 ## Final move from the paired host
 
-Require a successful 48-hour report for the chosen native build and
-a two-way drill with the exact previous binary and renderer. Keep an
-independent recovery backup. Use the existing HTTPS origin, the same
-numeric uid/gid and a fresh project and volume. Export the environment
-variables from the disposable setup and run through `owner volume`.
-Leave the volume empty. Use protected absolute paths under trusted
-parents. Keep backups and keys separate and outside the shop.
+Require a successful 48-hour report for the chosen native build,
+a two-way drill with the exact previous binary and renderer, and a
+successful live-snapshot cutover rehearsal with that build. Keep an
+independent recovery backup. Keep both sides on one code revision: build
+the paired host and renderer worker from the same source tree as the
+candidate native executable, record their digests, and rehearse that
+upgrade with [check-bazaar-upgrade.py](../../scripts/check-bazaar-upgrade.py)
+before running the drill. A stale paired host can serve different private
+pages, such as an older settings form without the current revision field,
+and will fail rollback parity even when the database is intact. The drill
+compares the settings, products and orders pages byte for byte after the
+return.
 
-Quiesce traffic, finish outstanding mock processor reconciliation,
-disable the paired service manager's automatic restart and stop the
-writer. With two new output paths, run
+Use the existing HTTPS origin, the same numeric uid/gid and a fresh
+project and volume. Export the environment variables from the disposable
+setup and run through `owner volume`. Leave the volume empty. Use
+protected absolute paths under trusted parents. Keep backups and keys
+separate and outside the shop.
+
+Quiesce traffic and finish outstanding mock processor reconciliation.
+Confirm the paired `status` reports no pending or unresolved work. Disable
+the paired service manager's automatic restart and stop the writer. For
+the live launchd service, unload the job and move its plist out of
+`LaunchAgents`; keeping the plist loaded with `KeepAlive` would reopen the
+writer. Keep the old plist and installed host binary for rollback if export
+is refused before retirement.
+
+```sh
+domain="gui/$(id -u)"
+"$old_host" status "$old_instance"
+launchctl bootout "$domain/local.lisp-rs.bazaar"
+mv "$HOME/Library/LaunchAgents/local.lisp-rs.bazaar.plist" \
+  "$HOME/Library/LaunchAgents/local.lisp-rs.bazaar.plist.disabled"
+```
+
+With two new output paths, run
 
 ```sh
 python3 -B ops/native-bazaar/export.py "$old_instance" "$archive" "$credentials" \
@@ -293,7 +335,10 @@ Start the restored shop on an isolated loopback port with the checks
 above. Compare its release, order states, receipts, stock and administrator
 sessions. Verify TLS, forwarded Host, same-origin POSTs and private routing
 after attaching the existing upstream. Keep unrelated Tailscale routes
-unchanged. Withhold customer traffic until validation succeeds.
+unchanged. Withhold customer traffic until validation succeeds. Install and
+verify the scheduled monitor and backup jobs for the new project before
+reopening traffic. Keep the updated paired host binary, plist and renderer
+bundle available for the return path.
 
 ## Return to the paired host after native writes
 
@@ -328,10 +373,11 @@ done
 test "$(sqlite3 -readonly "$fallback/shop/bazaar.sqlite3" 'PRAGMA integrity_check; PRAGMA foreign_key_check;')" = ok
 ```
 
-Point the paired service at **`$fallback/shop`** with its pinned renderer,
-previous executable and original HTTPS origin. Check readiness, release,
-sessions, receipts and routing before reopening traffic. Leave both
-retired writers disabled. Never reactivate a stale directory.
+Point the paired service at **`$fallback/shop`** with the exact paired
+executable and renderer exercised by the drill and the original HTTPS
+origin. Restore the plist saved before the move if needed. Check readiness,
+release, sessions, receipts and routing before reopening traffic. Leave
+both retired writers disabled. Never reactivate a stale directory.
 
 ## Interrupted transfers
 

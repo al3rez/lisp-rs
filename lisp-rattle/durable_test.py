@@ -15,9 +15,9 @@ import time
 from hashlib import sha256
 
 binary = sys.argv[1]
-seed = Path("examples/shop.lisp")
+seed = Path("tests/fixtures/shop.lisp")
 shop = seed.read_text()
-feature = shop + Path("examples/shop-feature.lisp").read_text()
+feature = shop + Path("tests/fixtures/shop-feature.lisp").read_text()
 product = {"sku": "p1", "title": "手作り <cup>", "cents": 305}
 error = ["error"]
 

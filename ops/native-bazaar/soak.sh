@@ -26,7 +26,7 @@ start|burst)
     cp "$bin" "$root/native"
     chmod 500 "$root/native"
     echo "$digest  $root/native" | shasum -a 256 -c -
-    git archive "$revision" lisp-rattle examples/bazaar ops/native-bazaar ops/maintain.py | tar xf - -C "$root"
+    git archive "$revision" lisp-rattle examples/amazon ops/native-bazaar ops/maintain.py | tar xf - -C "$root"
     echo "Pinned checkout $revision in $root"
     echo "Container $name"
     "${engine[@]}" run "${lifecycle[@]}" --name "$name" --init --pull never --platform linux/amd64 \
@@ -35,7 +35,7 @@ start|burst)
         --tmpfs /tmp:rw,nosuid,nodev,noexec,size=64m,mode=1777 --user "$(id -u):$(id -g)" \
         --memory 1g --memory-swap 1g --pids-limit 96 --cpus 2 --cap-drop ALL \
         --security-opt no-new-privileges --ulimit core=0 \
-        -v "$root/native:/native:ro" -v "$root/examples/bazaar:/assets:ro" \
+        -v "$root/native:/native:ro" -v "$root/examples/amazon:/assets:ro" \
         -v "$root:/src:ro" -w /src \
         python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016 \
         python3 -B lisp-rattle/merchant_endurance.py /native --supervised \

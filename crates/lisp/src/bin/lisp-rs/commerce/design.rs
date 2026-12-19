@@ -10,7 +10,7 @@ use super::{
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::json;
 
-const SUMMER: &str = include_str!("../../../../../../examples/bazaar/summer.lisp");
+const SUMMER: &str = include_str!("../../../../../../examples/amazon/summer.lisp");
 
 struct Draft {
     store: Json,

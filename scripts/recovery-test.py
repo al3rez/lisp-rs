@@ -62,9 +62,9 @@ def check(work, out):
     database, backups, restored = work / "live", work / "archives", work / "restored"
     backups.mkdir(mode=0o700)
     seed = work / "store.lisp"
-    seed.write_text(run(sys.executable, "examples/editor/pack.py"))
+    seed.write_text(run(sys.executable, "tests/fixtures/editor/pack.py"))
     updated = work / "next.lisp"
-    updated.write_text(run(sys.executable, "examples/editor/pack.py", "--feature"))
+    updated.write_text(run(sys.executable, "tests/fixtures/editor/pack.py", "--feature"))
     with serving(database, seed) as (app, port):
         key = (database / "write.token").read_text()
         product = {"sku": "001", "title": "Tea & toast", "cents": 765}

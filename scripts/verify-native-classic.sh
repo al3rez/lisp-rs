@@ -14,7 +14,7 @@ docker run --rm -i --network none --platform linux/amd64 --read-only --cap-drop 
     --security-opt no-new-privileges --memory=512m --memory-swap=512m --ulimit core=0 \
     --tmpfs /pressure:rw,nosuid,nodev,noexec,size=4m,mode=1777 \
     --tmpfs /tmp:rw,nosuid,nodev,noexec,size=64m,mode=1777 --user "$(id -u):$(id -g)" \
-    -v "$bin:/store:ro" -v "$dir/caddy:/caddy:ro" -v "$PWD/examples/bazaar/classic:/assets:ro" \
+    -v "$bin:/store:ro" -v "$dir/caddy:/caddy:ro" -v "$PWD/examples/amazon/classic:/assets:ro" \
     -v "$PWD/ops/Caddyfile.classic:/config:ro" --entrypoint /bin/sh \
     rust:1.94.1-slim-bookworm@sha256:cf9dd0ec73e75f827fe59123fff9dc65af1a1c8363c3c31ee8d7f8ad0b6a5fb2 -es <<'SH'
 umask 077

@@ -17,7 +17,7 @@ from urllib.parse import urlencode
 
 from fastcgi_client import exchange
 
-assets = Path("examples/bazaar").resolve(strict=True)
+assets = Path("examples/amazon").resolve(strict=True)
 shop = "/s/fieldwork"
 cart = shop + "/cart"
 add = cart + "/add"

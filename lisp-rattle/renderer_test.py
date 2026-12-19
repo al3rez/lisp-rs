@@ -20,7 +20,7 @@ import tempfile
 import select
 
 host, worker = [Path(p).resolve() for p in sys.argv[1:]]
-theme = Path("examples/bazaar/theme.lisp").resolve()
+theme = Path("examples/amazon/theme.lisp").resolve()
 
 
 def control(*args):
@@ -264,7 +264,7 @@ with subprocess.Popen([{str(worker)!r}, "renderer"], stdin=subprocess.PIPE, stdo
             """)
             db.execute("INSERT INTO designs(store, version, name, headline, theme, accent, source, created) "
                        "VALUES(1,1,'Kiln','','market','ink',?,0)",
-                       (Path("examples/bazaar/summer.lisp").read_text(),))
+                       (Path("examples/amazon/summer.lisp").read_text(),))
             session_key = "a" * 64
             db.execute("INSERT INTO sessions VALUES(?,1,?,strftime('%s','now')+600)",
                        (hashlib.sha256(session_key.encode()).hexdigest(), "b" * 64))
@@ -333,7 +333,7 @@ with subprocess.Popen([{str(worker)!r}, "renderer"], stdin=subprocess.PIPE, stdo
         editor = "bz_session=" + session_key
         page = request("/admin/design", editor)[0].decode()
         revision = re.search(r'name=revision value="([^"]+)"', page).group(1)
-        source = Path("examples/bazaar/summer.lisp").read_text().replace("Summer sale", "Private sale")
+        source = Path("examples/amazon/summer.lisp").read_text().replace("Summer sale", "Private sale")
         form = dict(action="publish", csrf="b" * 64, source=source, revision=revision, theme="market",
                     accent="ink", name='Shop "A"', headline="<Draft>", sample="39.98", units=2)
         fault.write_text("draft")

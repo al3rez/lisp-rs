@@ -95,7 +95,7 @@ fn accepts_gzip(headers: &HeaderMap) -> bool {
 pub(super) static FILES: LazyLock<HashMap<String, Asset>> = LazyLock::new(|| {
     macro_rules! file {
         ($path:literal) => {
-            include_bytes!(concat!("../../../../../../examples/bazaar/", $path)).as_slice()
+            include_bytes!(concat!("../../../../../../examples/amazon/", $path)).as_slice()
         };
     }
     let mut files = HashMap::new();
@@ -111,12 +111,12 @@ pub(super) static FILES: LazyLock<HashMap<String, Asset>> = LazyLock::new(|| {
         let path = format!("/classic/{}", photo.path().display());
         files.insert(path.clone(), Asset::new(&path, "image/jpeg", Bytes::from_static(photo.contents())));
     }
-    let css = include_str!("../../../../../../examples/bazaar/classic/classic.css")
+    let css = include_str!("../../../../../../examples/amazon/classic/classic.css")
         .replace("/classic/art.png", &files["/classic/art.png"].url)
         .replace("/classic/books.png", &files["/classic/books.png"].url);
     for (path, source) in [
         ("/classic/style.css", css),
-        ("/assets/admin.css", include_str!("../../../../../../examples/bazaar/assets/admin.css").into()),
+        ("/assets/admin.css", include_str!("../../../../../../examples/amazon/assets/admin.css").into()),
     ] {
         files.insert(path.into(), Asset::css(path, source));
     }

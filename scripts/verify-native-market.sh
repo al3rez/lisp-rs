@@ -47,7 +47,7 @@ id=$(docker run --rm -d --platform linux/amd64 --read-only --cap-drop ALL \
     --security-opt no-new-privileges --memory=512m --memory-swap=512m --ulimit core=0 \
     --tmpfs /tmp:rw,nosuid,nodev,noexec,size=96m,mode=1777 --user "$(id -u):$(id -g)" \
     -p "127.0.0.1:$port:$port" -v "$bin:/native:ro" -v "$dir:/fixture:ro" \
-    -v "$PWD/examples/bazaar:/assets:ro" -e HOME=/tmp -e STORE_PORT="$port" -e ORIGIN="$origin" \
+    -v "$PWD/examples/amazon:/assets:ro" -e HOME=/tmp -e STORE_PORT="$port" -e ORIGIN="$origin" \
     --entrypoint /bin/sh rust:1.94.1-slim-bookworm@sha256:cf9dd0ec73e75f827fe59123fff9dc65af1a1c8363c3c31ee8d7f8ad0b6a5fb2 -ec '
     umask 077
     cd /tmp

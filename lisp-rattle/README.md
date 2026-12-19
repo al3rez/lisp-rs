@@ -11,7 +11,7 @@ export PATH="$HOME/.cargo/bin:$PATH"
 python3 lisp-rattle/preview.py --test
 bin=target/lisp-rattle-preview/lisp-rattle-preview
 echo '(defn twice (x) (+ x x)) (twice 21)' | "$bin" -
-"$bin" offer examples/bazaar/summer.lisp 3000 1
+"$bin" offer examples/amazon/summer.lisp 3000 1
 ```
 
 The preview uses rustc on a temporary copy with dialect and proof annotations removed. It has no Cargo dependencies. It exercises the executable body of the resource check. Only the native toolchain can check the contract.
@@ -21,12 +21,12 @@ With no argument the CLI starts the REPL. For a local live-reload demo, start th
 ```sh
 dir=$(mktemp -d)
 echo "$dir/control"
-"$bin" serve examples/counter.lisp "$dir/control"
+"$bin" serve tests/fixtures/counter.lisp "$dir/control"
 ```
 
 ```sh
 bin=target/lisp-rattle-preview/lisp-rattle-preview
-"$bin" send "$socket" < examples/reload.lisp
+"$bin" send "$socket" < tests/fixtures/reload.lisp
 "$bin" metrics "$socket"
 ```
 
@@ -37,7 +37,7 @@ Set `socket` to the path printed in the first terminal. The server listens on lo
 `app FILE` reads one JSON array per line from stdin. Each response gives the HTTP status, MIME type and body string. A reload takes the complete new source text. Failed checks keep the previous code and state live. The session keeps the previous 32 source versions in memory. It accepts versioned owner commands such as `["control","LISP/1 ROLLBACK 2 1"]`. Reverting code creates a new version and leaves current data intact. Exiting loses the session.
 
 ```sh
-"$bin" app examples/shop.lisp <<'END'
+"$bin" app tests/fixtures/shop.lisp <<'END'
 ["PUT","/products",{"sku":"m1","title":"Mug","cents":305}]
 ["GET","/",null]
 ["GET","/products",null]
@@ -54,7 +54,7 @@ the socket can publish code and modify data. Keep it private.
 ```sh
 bin=lisp-rattle/bazel-bin/cli/lisp_rattle_cli
 dir=$(mktemp -d)
-"$bin" app-server examples/shop.lisp "$dir" &
+"$bin" app-server tests/fixtures/shop.lisp "$dir" &
 owner=$!
 socket="$dir/owner.sock"
 for attempt in $(seq 1 100); do
@@ -80,7 +80,7 @@ wait "$owner" || true
 
 Use `app-server - "$dir"` to restart. The lock permits one process per image.
 A new owner replaces the reserved stale socket only after acquiring that lock.
-The same image works with `app examples/shop.lisp "$dir"` to initialize a
+The same image works with `app tests/fixtures/shop.lisp "$dir"` to initialize a
 fresh directory and `app - "$dir"` to reopen it over stdin. Choose one
 transport at a time. The CLI reserves the process working directory for storage.
 
@@ -127,7 +127,7 @@ work=$(mktemp -d)
 dir="$work/image"
 mkdir -m 700 "$dir"
 export STORE_SOCKET="$dir/web.sock"
-python3 examples/editor/pack.py > "$work/editor.lisp"
+python3 tests/fixtures/editor/pack.py > "$work/editor.lisp"
 "$bin" web "$work/editor.lisp" "$dir" &
 owner=$!
 while [ ! -S "$dir/owner.sock" ] || [ ! -S "$STORE_SOCKET" ]; do
@@ -147,7 +147,7 @@ and only POST to `/edit`. The [FastCGI transport](https://caddyserver.com/docs/c
 connects to `web.sock`. Never proxy `owner.sock`.
 
 Restart with `"$bin" web - "$dir"`. The operator can publish the output of
-`python3 examples/editor/pack.py --feature` through the versioned owner
+`python3 tests/fixtures/editor/pack.py --feature` through the versioned owner
 protocol above. Rollback keeps the current catalog. A restored image receives
 a new write key. To rotate a key, stop the owner, remove the old key in
 trusted storage and restart. A changed or missing key blocks writes until
@@ -183,7 +183,7 @@ python3 -B lisp-rattle/web_load.py "$bin"
 `catalog MERCHANT` accepts a JSON object containing a store, up to 200 products, optional query fields and saved product IDs on stdin. It applies the merchant program, ranks featured items, paginates and adds captions. Pipe its result to the theme renderer.
 
 ```sh
-"$bin" catalog examples/bazaar/summer.lisp < catalog.json | "$bin" render examples/bazaar/theme.lisp home
+"$bin" catalog examples/amazon/summer.lisp < catalog.json | "$bin" render examples/amazon/theme.lisp home
 ```
 
 `render THEME VIEW` takes an object with `store` and `data` on stdin. It runs the release check and prints rendered HTML. `orders FILE` takes an object with `store` and `orders`. `offer FILE CENTS UNITS` evaluates a restricted merchant promotion. [The executable examples](session_test.py) cover all of these commands and reload a running shop.
@@ -201,7 +201,7 @@ Bazaar runs these same checkout functions inside its SQLite transaction and requ
 Run a single mock shopper in memory with the bundled classic catalog and Lisp templates. Each line supplies the method, path and text fields. A response contains a status and either HTML, a redirect path or an error. This command renders pages and links to assets. The Cargo HTTP host serves the image and CSS bytes and persists sessions.
 
 ```sh
-"$bin" classic examples/bazaar/classic <<'END'
+"$bin" classic examples/amazon/classic <<'END'
 ["GET","/classic/search",{"dept":"Electronics"}]
 ["POST","/classic/add",{"id":"hearts"}]
 ["POST","/classic/place",{"revision":"1"}]
@@ -244,7 +244,7 @@ cli="$PWD/lisp-rattle/bazel-bin/cli/lisp_rattle_cli"
 dir="$PWD/instance/classic"
 mkdir -p instance
 "$store" init "$dir"
-"$store" serve examples/bazaar/classic "$dir" https://classic.test:8443
+"$store" serve examples/amazon/classic "$dir" https://classic.test:8443
 ```
 
 The build script verifies the SHA-256 of the SQLite amalgamation from
@@ -277,7 +277,7 @@ from `store.lisp`. Thereafter SQLite selects the source on restart.
 ```sh
 control="$dir/classic-control.sock"
 printf 'status' | "$cli" send "$control"
-{ printf 'publish 1\n'; cat examples/bazaar/classic/store.lisp; } | "$cli" send "$control"
+{ printf 'publish 1\n'; cat examples/amazon/classic/store.lisp; } | "$cli" send "$control"
 printf 'rollback 2' | "$cli" send "$control"
 ```
 
@@ -316,8 +316,8 @@ store="$PWD/lisp-rattle/bazel-bin/cli/classic_store"
 dir="$PWD/instance/merchant"
 origin=https://shop.test:8443
 mkdir -p instance
-"$store" init-bazaar examples/bazaar "$dir" "$origin"
-"$store" bazaar examples/bazaar "$dir" "$origin"
+"$store" init-bazaar examples/amazon "$dir" "$origin"
+"$store" bazaar examples/amazon "$dir" "$origin"
 ```
 
 Use Caddy with the same origin and `STORE_SOCKET=$dir/classic.sock`.
@@ -364,7 +364,7 @@ the native build. This shorter buyer test uses a Cargo-seeded fixture. The separ
 `scripts/verify-native-classic.sh` checks certificate and hostname trust.
 
 To open an existing **test copy**, use
-`"$store" bazaar examples/bazaar "$copy" "$origin"`. Use a canonical
+`"$store" bazaar examples/amazon "$copy" "$origin"`. Use a canonical
 origin matching the configured mock URL, such as
 `https://shop.test:8443`. Use the [Caddy configuration](../ops/Caddyfile.classic)
 with `STORE_SOCKET` pointing to the absolute path of `$copy/classic.sock`.
@@ -386,7 +386,7 @@ The examples below assume the new instance above is on release 1.
 "$store" probe "$dir"
 "$store" status "$dir"
 "$store" metrics "$dir"
-"$store" publish "$dir" 1 examples/bazaar/theme.lisp
+"$store" publish "$dir" 1 examples/amazon/theme.lisp
 "$store" rollback "$dir" 2 1
 "$store" snapshot "$dir" before-change
 ```
@@ -414,7 +414,7 @@ trusted digest. Monitor errors replace the readiness gauge with zero.
 export LISP_BIN="$store"
 python3 ops/maintain.py monitor "$dir" "$collector"
 python3 ops/maintain.py bazaar-backup "$dir" "$collector" "$archives" \
-  --assets "$PWD/examples/bazaar" --origin "$origin"
+  --assets "$PWD/examples/amazon" --origin "$origin"
 ```
 
 Keep the returned SHA-256 in a separate trusted log. Preserve the
@@ -425,7 +425,7 @@ Both secrets require mode 0600. The nonsecret config can also use
 Test restore with an unused destination under a trusted parent.
 
 ```sh
-"$store" restore-bazaar examples/bazaar "$archive" "$trusted_sha256" \
+"$store" restore-bazaar examples/amazon "$archive" "$trusted_sha256" \
   "$credentials_dir" "$new_dir" "$origin"
 ```
 
@@ -527,13 +527,13 @@ Those checks also count toward `merchant_checks`. Readiness tries both a
 reservation and a shortage without incrementing shopper counters.
 
 Existing databases keep their published theme across binary upgrades.
-Publish [the updated theme](../examples/bazaar/theme.lisp) to include a
+Publish [the updated theme](../examples/amazon/theme.lisp) to include a
 basket review field on checkout. Test publication, restart and rollback
 on a disposable mock store copy with a published product first.
 
 ```sh
 python3 scripts/check-bazaar-upgrade.py "$store" --binary "$host" \
-    --renderer "$launcher" --checkout-theme examples/bazaar/theme.lisp
+    --renderer "$launcher" --checkout-theme examples/amazon/theme.lisp
 ```
 
 A changed basket returns 409 with a fresh summary. Empty and total-only

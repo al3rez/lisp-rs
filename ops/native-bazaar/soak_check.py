@@ -36,7 +36,7 @@ def checkout(root, revision, digest):
             and hashlib.sha256(native.read_bytes()).hexdigest() == digest, "mounted executable changed")
     # Check the actual mounted tree, including untracked importable modules.
     files = subprocess.check_output(["git", "ls-tree", "-rz", revision, "--", "lisp-rattle",
-                                     "examples/bazaar", "ops/native-bazaar", "ops/maintain.py"])
+                                     "examples/amazon", "ops/native-bazaar", "ops/maintain.py"])
     expected = {}
     for entry in files.rstrip(b"\0").split(b"\0"):
         meta, name = entry.decode().split("\t", 1)
@@ -70,7 +70,7 @@ def container(info, name, digest):
     require(re.fullmatch(r"soak\.[a-zA-Z0-9]{8}", root.name)
             and name == f"lisp-native-{revision[:7]}-{root.suffix[1:]}"
             and len(info["Mounts"]) == 3
-            and mounts == {"/src": root, "/native": root / "native", "/assets": root / "examples/bazaar"},
+            and mounts == {"/src": root, "/native": root / "native", "/assets": root / "examples/amazon"},
             "wrong workload mounts")
     checkout(root, revision, digest)
 

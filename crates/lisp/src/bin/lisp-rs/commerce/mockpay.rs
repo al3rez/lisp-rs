@@ -465,7 +465,7 @@ mod tests {
     use super::super::files;
     use super::*;
     use std::{fs, sync::Barrier, thread};
-    const SEED: &str = "../../examples/bazaar/theme.lisp";
+    const SEED: &str = "../../examples/amazon/theme.lisp";
     const ORIGIN: &str = "http://127.0.0.1:19099";
 
     #[test]

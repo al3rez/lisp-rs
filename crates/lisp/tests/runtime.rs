@@ -121,7 +121,7 @@ fn cancellation_is_fatal_for_one_transaction_only() {
 fn filesystem_access_is_an_explicit_snapshot() {
     let mut image = Image::new();
     image
-        .mount_text("demo", "../../examples/counter.lisp")
+        .mount_text("demo", "../../tests/fixtures/counter.lisp")
         .unwrap();
     assert_eq!(
         image
@@ -129,7 +129,7 @@ fn filesystem_access_is_an_explicit_snapshot() {
             .unwrap()
             .as_str()
             .unwrap(),
-        include_str!("../../../examples/counter.lisp")
+        include_str!("../../../tests/fixtures/counter.lisp")
     );
     assert!(
         image

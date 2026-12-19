@@ -14,7 +14,7 @@ cleanup() {
     rm -rf "$dir"
 }
 trap cleanup EXIT
-LISP_MAX_AS_MIB=512 "$bin" app examples/shop.lisp "$dir" > "$dir/addr" &
+LISP_MAX_AS_MIB=512 "$bin" app tests/fixtures/shop.lisp "$dir" > "$dir/addr" &
 pid=$!
 for i in {1..100}; do
     [[ -s "$dir/addr" ]] && break

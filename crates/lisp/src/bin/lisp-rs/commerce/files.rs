@@ -104,7 +104,7 @@ pub fn open(dir: &Path, seed: &str) -> Result<(Database, Connection)> {
 mod tests {
     use super::*;
     use std::os::unix::fs::{PermissionsExt, symlink};
-    const SEED: &str = "../../examples/bazaar/theme.lisp";
+    const SEED: &str = "../../examples/amazon/theme.lisp";
 
     #[test]
     fn stale_or_linked_files_never_initialize_an_empty_store() {

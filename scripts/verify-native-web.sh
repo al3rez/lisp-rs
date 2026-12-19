@@ -12,8 +12,8 @@ cleanup() {
     rm -rf "$dir"
 }
 trap cleanup EXIT
-python3 examples/editor/pack.py >"$dir/editor.lisp"
-python3 examples/editor/pack.py --feature | python3 -c 'import json, sys
+python3 tests/fixtures/editor/pack.py >"$dir/editor.lisp"
+python3 tests/fixtures/editor/pack.py --feature | python3 -c 'import json, sys
 print(json.dumps(["control", "LISP/1 PUBLISH 1\n" + sys.stdin.read()]))' >"$dir/publish.json"
 docker run --rm --network none --platform linux/amd64 --entrypoint cat \
     caddy:2-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0 /usr/bin/caddy >"$dir/caddy"

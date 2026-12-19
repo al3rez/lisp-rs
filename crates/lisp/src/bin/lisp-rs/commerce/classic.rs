@@ -12,7 +12,7 @@ const COOKIE: &str = "bz_classic";
 const LIFETIME: i64 = 90 * 86400;
 macro_rules! asset {
     ($name:literal) => {
-        concat!("../../../../../../examples/bazaar/classic/", $name)
+        concat!("../../../../../../examples/amazon/classic/", $name)
     };
 }
 pub(super) const SOURCE: &str = include_str!(asset!("store.lisp"));
@@ -45,7 +45,7 @@ pub(super) fn init(db: &Connection) -> Result<()> {
 // The catalog and its photos ship in the same binary. Only exact file names
 // in this directory resolve, without any access to the runtime filesystem.
 pub(super) static PHOTOS: include_dir::Dir =
-    include_dir::include_dir!("$CARGO_MANIFEST_DIR/../../examples/bazaar/classic/photos");
+    include_dir::include_dir!("$CARGO_MANIFEST_DIR/../../examples/amazon/classic/photos");
 
 fn problem((code, message): (u16, &str)) -> Resp {
     if code == 404 { Resp::not_found() } else { Resp::text(code, message) }

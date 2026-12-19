@@ -201,9 +201,9 @@ def run(children):
         pass
     else:
         raise AssertionError("etcd accepted TLS without a client certificate")
-    seed = ROOT / "examples/shop.lisp"
+    seed = ROOT / "tests/fixtures/shop.lisp"
     release = Path("next.lisp")
-    release.write_text(seed.read_text() + (ROOT / "examples/shop-feature.lisp").read_text())
+    release.write_text(seed.read_text() + (ROOT / "tests/fixtures/shop-feature.lisp").read_text())
     for i in range(3):
         d = Path(str(i))
         d.mkdir(mode=0o700)

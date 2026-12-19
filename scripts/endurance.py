@@ -17,9 +17,9 @@ def exercise(work, ticks, interval, restart_every):
     # Pin the executable and application for the whole run, even during builds.
     binary = shutil.copy2(ROOT / "target/release/lisp-rs", work / "lisp-rs")
     seed = work / "shop.lisp"
-    seed.write_bytes(sp.check_output(["python3", ROOT / "examples/editor/pack.py"], cwd=ROOT))
+    seed.write_bytes(sp.check_output(["python3", ROOT / "tests/fixtures/editor/pack.py"], cwd=ROOT))
     feature = work / "feature.lisp"
-    feature.write_bytes(seed.read_bytes() + (ROOT / "examples/shop-feature.lisp").read_bytes())
+    feature.write_bytes(seed.read_bytes() + (ROOT / "tests/fixtures/shop-feature.lisp").read_bytes())
     db = work / "instance"
     version = 1
     previous = None

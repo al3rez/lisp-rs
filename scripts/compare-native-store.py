@@ -173,7 +173,7 @@ def main():
     uid, gid = os.getuid(), os.getgid()
     require(uid and gid, "Expected an unprivileged account")
     data, products = snapshot(args.source.absolute(), args.origin)
-    assets = base / "examples/bazaar"
+    assets = base / "examples/amazon"
     data["pages"] = responses(args.origin, products, assets)
     cmd = ["docker", "--host", ep, "run", "--rm", "--init", "--network", "none", "--pull", "never",
            "--read-only", "--platform", "linux/amd64", "--log-driver", "none", "--cap-drop", "ALL",

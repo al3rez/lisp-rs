@@ -15,7 +15,7 @@ env "CARGO_BIN_EXE_lisp-rs=$bin" rustc --edition 2024 --test crates/lisp/tests/c
 (defn test (n) (if (= n 0) (twice 21) (test (- n 1))))
 (test 100000)
 EOF
-"$bin" examples/bazaar/theme.lisp >/dev/null
+"$bin" examples/amazon/theme.lisp >/dev/null
 python3 lisp-rattle/session_test.py "$bin"
 python3 lisp-rattle/durable_test.py "$bin"
 python3 -B lisp-rattle/web_test.py "$bin"

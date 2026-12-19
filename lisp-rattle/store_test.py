@@ -16,7 +16,7 @@ from threading import Barrier
 from fastcgi_client import connect, exchange
 
 binary = Path(sys.argv[1]).resolve(strict=True)
-assets = Path("examples/bazaar/classic").resolve(strict=True)
+assets = Path("examples/amazon/classic").resolve(strict=True)
 origin = "https://classic.test"
 
 
@@ -239,7 +239,7 @@ def switch(root, host):
             return res.read(), res.getheader("Set-Cookie", "").split(";")[0]
 
     paths = ["/classic", "/classic/cart", "/classic/search?dept=Electronics", "/classic/item/hearts"]
-    with rust("examples/bazaar/theme.lisp"):
+    with rust("examples/amazon/theme.lisp"):
         _, cookie = fetch("/classic/add", body="id=hearts")
         expected = [fetch(path, cookie)[0] for path in paths]
     with running(root, url):

@@ -100,7 +100,7 @@ async function exercise(browser) {
   await page.getByText('Happy Birthday!', { exact: false }).waitFor()
   await open('/search')
   const products = await page.locator('article h3 a').evaluateAll(all => all.map(a => a.pathname))
-  const catalog = require('../examples/bazaar/classic/catalog.json')
+  const catalog = require('../examples/amazon/classic/catalog.json')
   assert.deepEqual(products.sort(), catalog.map(i => '/classic/item/' + i.id).sort())
   async function images(selector, ids) {
     const paths = await page.locator(selector).evaluateAll(async imgs => {

@@ -81,7 +81,7 @@ mod unix {
         std::fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
         let socket = format!("{dir}/control");
         let child = Command::new(BIN)
-            .args(["serve", "../../examples/counter.lisp", &socket])
+            .args(["serve", "../../tests/fixtures/counter.lisp", &socket])
             .stdout(Stdio::piped())
             .spawn()
             .unwrap();
@@ -102,7 +102,7 @@ mod unix {
         let addr = address.as_str();
         let send = |batch: &str| pipe(&["send", &demo.socket], batch);
         assert_eq!(get(addr), "v1 /shop #1");
-        let reload = send(include_str!("../../../examples/reload.lisp"));
+        let reload = send(include_str!("../../../tests/fixtures/reload.lisp"));
         assert!(reload.status.success(), "{:?}", reload.stderr);
         assert_eq!(get(addr), "v2 /shop (visit 2)");
         let failed = send("(set! visits 999) (defn render (p n) 0) (/ 1 0)");

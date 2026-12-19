@@ -17,7 +17,7 @@ use std::{
 };
 
 const BIN: &str = env!("CARGO_BIN_EXE_lisp-rs");
-const THEME: &str = "../../examples/bazaar/theme.lisp";
+const THEME: &str = "../../examples/amazon/theme.lisp";
 const WEBHOOK: &str = "whsec_test_secret";
 
 // ------------------------------------------------------------ Stripe double

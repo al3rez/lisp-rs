@@ -23,7 +23,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 def exercise(work, args):
     host = Path(shutil.copy2(args.host, work / "host"))
-    theme = shutil.copy2(ROOT / "examples/bazaar/theme.lisp", work / "theme.lisp")
+    theme = shutil.copy2(ROOT / "examples/amazon/theme.lisp", work / "theme.lisp")
     env = dict(os.environ)
     env.pop("LISP_RATTLE_RENDERER", None)
     if args.renderer:
@@ -117,7 +117,7 @@ def exercise(work, args):
             """)
             conn.execute("INSERT INTO designs(store, version, name, headline, theme, accent, source, created) "
                          "VALUES(1,1,'Kiln','','market','ink',?,0)",
-                         ((ROOT / "examples/bazaar/summer.lisp").read_text(),))
+                         ((ROOT / "examples/amazon/summer.lisp").read_text(),))
         _, visitor, _ = request("/classic/add", post="id=hearts")
         cart = request("/classic/cart", visitor)[0]
         assert visitor and b"Hearts in Atlantis" in cart

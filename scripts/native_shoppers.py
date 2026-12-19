@@ -42,7 +42,7 @@ def exercise(store, folder, root, buyers):
     edit = request("/admin/design", merchant)[0]
     admin_url, admin_css = style(edit, "/admin/design.css", merchant)
     request(admin_url, status=303)
-    source = Path("examples/bazaar/theme.lisp").read_text()
+    source = Path("examples/amazon/theme.lisp").read_text()
     change = source.replace("Add to cart", "Buy today").replace(
         "(str base-css market-css atelier-css)", '(str base-css market-css atelier-css "/* swap */")')
     publish = ("exec", "-T", "owner", "/native", "publish", root)

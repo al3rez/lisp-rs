@@ -8,7 +8,7 @@ binary = sys.argv[1]
 
 
 def offer(cents):
-    out = subprocess.check_output([binary, "offer", "examples/bazaar/summer.lisp", str(cents), "2"])
+    out = subprocess.check_output([binary, "offer", "examples/amazon/summer.lisp", str(cents), "2"])
     return json.loads(out)
 
 
@@ -18,8 +18,8 @@ bad = subprocess.run([binary, "offer", "-", "3000", "1"], text=True, capture_out
                      input='(defcomponent banner (headline) (if true headline (fs/read "secret")))')
 assert bad.returncode and "unsupported operation" in bad.stderr, bad
 
-shop = Path("examples/shop.lisp").read_text()
-feature = Path("examples/shop-feature.lisp").read_text()
+shop = Path("tests/fixtures/shop.lisp").read_text()
+feature = Path("tests/fixtures/shop-feature.lisp").read_text()
 product = {"sku": "p1", "title": "手作り <cup>", "cents": 305}
 commands = [
     ["PUT", "/products", product],
@@ -40,7 +40,7 @@ commands = [
     ["DELETE", "/products", {"sku": "p1"}],
     ["GET", "/products", None],
 ]
-session = subprocess.run([binary, "app", "examples/shop.lisp"], text=True, capture_output=True,
+session = subprocess.run([binary, "app", "tests/fixtures/shop.lisp"], text=True, capture_output=True,
                          input="".join(json.dumps(c) + "\n" for c in commands), timeout=30, check=True)
 rows = [json.loads(line) for line in session.stdout.splitlines()]
 assert len(rows) == len(commands), session
@@ -66,7 +66,7 @@ store = {"slug": "sample", "name": "Sample <Shop>", "headline": "Hello & welcome
 item = {"id": 1, "handle": "mug", "title": "Mug <one>", "description": "Glazed.",
         "art": "wave", "status": "active", "price_from": 1800, "available": True,
         "variants": [{"id": 7, "name": "Blue", "price": 1800, "stock": 3, "available": True}]}
-home = subprocess.check_output([binary, "render", "examples/bazaar/theme.lisp", "home"],
+home = subprocess.check_output([binary, "render", "examples/amazon/theme.lisp", "home"],
                                text=True, input=json.dumps({"store": store, "data": {"products": [item]}}))
 assert all(t in home for t in ["Sample &lt;Shop&gt;", "Mug &lt;one&gt;", "$18.00", "theme.css"])
 assert "Mug <one>" not in home
@@ -78,7 +78,7 @@ def catalog(query):
     products.append(dict(item, id=18, title="茶 & 50%+"))
     payload = {"store": store, "products": products, "query": query, "saved": "3.18"}
     return json.loads(subprocess.check_output(
-        [binary, "catalog", "examples/bazaar/summer.lisp"], text=True, input=json.dumps(payload)))
+        [binary, "catalog", "examples/amazon/summer.lisp"], text=True, input=json.dumps(payload)))
 
 
 first = catalog({})
@@ -90,7 +90,7 @@ assert [p["id"] for p in saved["data"]["products"]] == [3, 18]
 search = catalog({"q": "茶 & 50%+", "ignore": "X"})
 assert search["data"]["suffix"] == "?q=%E8%8C%B6+%26+50%25%2B&page=1"
 assert search["data"]["count"] == 1
-html = subprocess.check_output([binary, "render", "examples/bazaar/theme.lisp", "home"],
+html = subprocess.check_output([binary, "render", "examples/amazon/theme.lisp", "home"],
                                text=True, input=json.dumps(first))
 assert "Summer sale" in html and "Ready to ship" in html
 print("Catalog selection, links, pagination and merchant theme rendering passed")
@@ -115,7 +115,7 @@ classic = [
     ["GET", "/classic/community", {}],
 ]
 data = "".join(json.dumps(req) + "\n" for req in classic)
-result = subprocess.check_output([binary, "classic", "examples/bazaar/classic"], input=data, text=True)
+result = subprocess.check_output([binary, "classic", "examples/amazon/classic"], input=data, text=True)
 pages = [json.loads(row) for row in result.splitlines()]
 assert [p[0] for p in pages] == [200, 200, 200, 200, 303, 400, 409, 200, 303, 409, 200, 303, 200, 303, 200, 303, 200]
 assert "Friday, April 7, 2000" in pages[0][1]
@@ -155,10 +155,10 @@ assert rows[3][1] == rows[5][1] and rows[10][1]["status"] == "expired"
 assert [r[0] for r in rows if len(r) == 3 and r[0]] == ["checkout.session.completed", "checkout.session.expired"]
 print("Hosted mock checkout, decline, payment replay, deadline and event checks passed")
 
-theme = Path("examples/bazaar/theme.lisp").read_text()
+theme = Path("examples/amazon/theme.lisp").read_text()
 setup = [9, theme, '(ns classic) (defn render (view data) (if (= (map/get data "q") "bad") nil (str view header)))',
          {"classic/header": " keeps its release"}, "theme.css", "/admin/design.css"]
-setup.append(Path("examples/bazaar/classic/catalog.json").read_text())
+setup.append(Path("examples/amazon/classic/catalog.json").read_text())
 render = ["user/render", ["home", store, {"products": [item]}]]
 guest = dict(rev=0, signed=False, cart={}, wish={}, orders=[], ratings={}, bids={})
 view = ["classic/view", [["search"], [["q", "heart"]], guest]]
@@ -239,7 +239,7 @@ assert replies[:6] == [[1, ["paid", 3400]], [2, ["pending", 0]], [3, ["expired",
 assert replies[6:12] == [["error"]] * 6 and replies[12:] == [[13, ["paid", 3400]]]
 print("Payment decisions, invalid completion rejection and refund accounting passed")
 
-summer = Path("examples/bazaar/summer.lisp").read_text()
+summer = Path("examples/amazon/summer.lisp").read_text()
 shop_a = dict(store, id=1)
 shop_b = dict(store, id=2, slug="second")
 browse = ["merchant/render", [summer, shop_a, "home", [[item], [], ""]]]

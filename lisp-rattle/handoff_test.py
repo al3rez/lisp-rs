@@ -15,7 +15,7 @@ import time
 import urllib.parse
 
 host, worker = [Path(p).resolve(strict=True) for p in sys.argv[1:]]
-seed = Path("examples/bazaar/theme.lisp").resolve()
+seed = Path("examples/amazon/theme.lisp").resolve()
 
 
 def wait_for(condition):

@@ -1,6 +1,7 @@
-# Bazaar
+# Amazon.com store example
 
-A multi-merchant store builder in the spirit of Viaweb. Merchants sign up,
+A store example with the April 2000 Amazon.com storefront replica at `/classic`
+and a multi-merchant store builder in the spirit of Viaweb. Merchants sign up,
 add products with options and stock, pick a theme and colour, and sell
 through a hosted checkout. Shoppers browse, fill a cart, pay and get an order
 page they can bookmark. Merchants see orders, mark them shipped and refund.
@@ -23,7 +24,7 @@ export PATH="$HOME/.cargo/bin:$PATH"
 cargo build --release
 dir="$HOME/.local/share/lisp-rs/bz-demo"; mkdir -m 700 -p "$dir"
 echo '{"public_url":"http://127.0.0.1:8080","payments":"mock"}' > "$dir/bazaar.json"
-target/release/lisp-rs bazaar examples/bazaar/theme.lisp "$dir" 8080
+target/release/lisp-rs bazaar examples/amazon/theme.lisp "$dir" 8080
 ```
 
 Open <http://127.0.0.1:8080>, open a store and add a product. Use the test
@@ -179,7 +180,7 @@ existing stores to show pending and partial refunds.
 bin="$HOME/.local/share/lisp-rs/lisp-rs-bazaar"; dir="$HOME/.local/share/lisp-rs/bazaar"
 "$bin" status "$dir"                       # stores, products, orders, release
 "$bin" probe "$dir"                        # readiness: integrity, writer lock, disk
-"$bin" publish "$dir" 2 examples/bazaar/theme.lisp   # 2 = current release
+"$bin" publish "$dir" 2 examples/amazon/theme.lisp   # 2 = current release
 "$bin" rollback "$dir" 3 2                 # republish release 2 as release 3
 "$bin" snapshot "$dir" nightly-1           # verified online copy plus SHA-256
 ```

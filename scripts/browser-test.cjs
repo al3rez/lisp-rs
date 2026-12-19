@@ -9,7 +9,7 @@ const {createInterface} = require('node:readline');
 
 process.chdir(path.resolve(__dirname,'..'));
 const bin = path.resolve(process.env.CARGO_TARGET_DIR || 'target','release','lisp-rs');
-const pack = (...args) => execFileSync('python3',['examples/editor/pack.py', ...args]);
+const pack = (...args) => execFileSync('python3',['tests/fixtures/editor/pack.py', ...args]);
 async function exercise(url,token,publish,native=false) {
   const browser = await chromium.launch({
     ...(process.env.CHROME_PATH && {executablePath:process.env.CHROME_PATH}),

@@ -13,9 +13,9 @@ use std::{
 };
 
 const BIN: &str = env!("CARGO_BIN_EXE_lisp-rs");
-const SEED: &str = "../../examples/shop.lisp";
-const SHOP: &str = include_str!("../../../examples/shop.lisp");
-const FEATURE: &str = include_str!("../../../examples/shop-feature.lisp");
+const SEED: &str = "../../tests/fixtures/shop.lisp";
+const SHOP: &str = include_str!("../../../tests/fixtures/shop.lisp");
+const FEATURE: &str = include_str!("../../../tests/fixtures/shop-feature.lisp");
 
 struct Directory(PathBuf);
 impl Directory {
@@ -396,7 +396,7 @@ fn catalog_soak() {
 fn malformed_edit_cannot_delete_or_insert_a_product() {
     let dir = Directory::new("edit-keys");
     let app = Running::start(&dir, SEED);
-    let editor = include_str!("../../../examples/editor/editor.lisp");
+    let editor = include_str!("../../../tests/fixtures/editor/editor.lisp");
     let assets = r#"(def editor-html "") (def editor-js "") (def editor-css "")"#;
     assert_eq!(
         app.control(&format!("LISP/1 PUBLISH 1\n{SHOP}\n{assets}\n{editor}")),

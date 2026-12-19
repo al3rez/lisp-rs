@@ -114,7 +114,7 @@ fn build(source: &str, version: i64) -> Result<Release> {
     let theme = assets::Asset::css("theme.css", draft.css.clone());
     let design_css = assets::Asset::css(
         "/admin/design.css",
-        format!("{}\n{}", draft.css, include_str!("../../../../../../examples/bazaar/assets/design.css")),
+        format!("{}\n{}", draft.css, include_str!("../../../../../../examples/amazon/assets/design.css")),
     );
     let stylesheet = external.as_ref().map(|_| draft.css.clone());
     let program = draft.finish(&theme.url, &design_css.url)?;

@@ -88,7 +88,7 @@ python3 -B ops/native-bazaar/test_soak_check.py
 
 ## Start a disposable instance
 
-Use a dedicated immutable release directory including `examples/bazaar`,
+Use a dedicated immutable release directory including `examples/amazon`,
 `lisp-rattle/fastcgi_client.py`, `ops/maintain.py` and this directory.
 Keep the release tree and binary readable by the configured service user.
 The following commands create an empty demo on a spare loopback port.

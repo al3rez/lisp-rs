@@ -147,7 +147,7 @@ Tailscale checks also verified all six Fieldwork photos and identical Classic
 homepage pixels after waiting for the background artwork to decode. Payments
 remained simulated.
 
-Counting Rust, Lisp, CSS and HTML under `crates/lisp/src` and `examples/bazaar`
+Counting Rust, Lisp, CSS and HTML under `crates/lisp/src` and `examples/amazon`
 gives 10,539 lines at `fa9d5d1`, 10,331 at `60ab888` and 10,236 at `0e92bed`.
 The count excludes separate test suites, benchmarks and tooling. The 50% goal is still open.
 
@@ -155,7 +155,7 @@ The count excludes separate test suites, benchmarks and tooling. The 50% goal is
 
 The original size baseline is `fa9d5d1`. It passes the original formatting check.
 Count every Rust, Lisp, HTML and CSS file under `crates/lisp/src` and
-`examples/bazaar`, including inline tests, the new guard macro and the store's
+`examples/amazon`, including inline tests, the new guard macro and the store's
 templates. Separate test suites, lockfiles, build configuration, scripts,
 images and generated artifacts are outside the count.
 
@@ -741,7 +741,7 @@ still applies only to the deployed pair.
 
 On 2026-12-19 the private Tailscale Bazaar switched to the host and worker
 from `64fcc7074dc7a205d53f3c9d4954355ea5205fb7`. The owner published
-`examples/bazaar/theme.lisp` from release 6 to release 7. Its source matched
+`examples/amazon/theme.lisp` from release 6 to release 7. Its source matched
 the committed file. This keeps the Rust HTTP and SQLite host and mock
 payments. The native worker plans checkout stock and pricing. SQLite
 applies the approved reservation atomically.

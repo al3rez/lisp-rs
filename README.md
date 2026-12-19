@@ -19,19 +19,12 @@ merchant accounts, publishes Lisp designs and manages shopping, shipping
 and refunds without the Cargo executable. The existing private Tailscale
 store still runs the paired deployment described above.
 
-The storefront is an executable example of [Graham's Viaweb idea](https://paulgraham.com/avg.html).
-Merchants edit a catalog in a browser. Developers extend the routing language and
-templates in Lisp, test a complete release and swap it under live traffic.
-
-[The shop](examples/shop.lisp) defines a `routes` macro that turns a list
-of HTTP routes into bytecode branches. [The next release](examples/shop-feature.lisp)
-adds a `marked-price` macro and replaces the product card. A developer can
-publish this while a merchant has an unsaved edit open. The browser test checks
-that the merchant's save succeeds and the new card shows the updated price.
-
-The [private print shop](examples/studio/README.md) also lets an authorized
-Tailscale user edit the store name, catalog and prices and publish one of two
-preapproved Lisp layouts directly in a browser.
+The [store example](examples/amazon/README.md) is an executable example of
+[Graham's Viaweb idea](https://paulgraham.com/avg.html). It includes the April
+2000 Amazon.com storefront replica at `/classic` and a multi-merchant store
+builder. Merchants edit a catalogue in a browser while developers extend the
+routing language and templates in Lisp, test a complete release and swap it
+under live traffic.
 
 For concurrent CPU work, use `ImagePool`. For a small stateful application
 shared between independent processes, see [replica setup and failover tests](REPLICAS.md).
@@ -42,48 +35,27 @@ The [standalone Rattle web server](lisp-rattle/README.md#serve-the-editor-over-h
 can run the single-catalog shop and browser editor behind Caddy on Linux.
 It keeps its own image on disk. Bazaar still uses the host and worker above.
 
-## Run the storefront and editor
+## Run the store example
 
-On macOS or Linux use Rust 1.94+, a C compiler for bundled SQLite, and Python 3
-to pack the editor assets. Run `./examples/run-shop.sh` for the default local
-instance, or use the equivalent commands below.
+On macOS or Linux use Rust 1.94+ and a C compiler for bundled SQLite.
 
 ```sh
 export PATH="$HOME/.cargo/bin:$PATH"
 cargo build --release --locked
-python3 examples/editor/pack.py > target/shop.lisp
-target/release/lisp-rs app target/shop.lisp instance 8080
+dir="$HOME/.local/share/lisp-rs/amazon-demo"; mkdir -m 700 -p "$dir"
+echo '{"public_url":"http://127.0.0.1:8080","payments":"mock"}' > "$dir/bazaar.json"
+target/release/lisp-rs bazaar examples/amazon/theme.lisp "$dir" 8080
 ```
 
-Open [the editor](http://127.0.0.1:8080/edit) and [the storefront](http://127.0.0.1:8080/).
-For writes, paste the contents of the private `instance/write.token` into the
-access-key field. On macOS use `pbcopy < instance/write.token`. Keep this key
-out of source, logs, URLs and chat. The browser keeps it in the form for this page.
-
-In another shell, leave the editor open and publish a template change.
-These version numbers assume a new instance. Check `status` first.
-
-```sh
-bin=target/release/lisp-rs
-"$bin" status instance
-"$bin" probe instance
-"$bin" snapshot instance before-highlight
-python3 examples/editor/pack.py --feature | "$bin" publish instance 1 -
-# Reload the storefront to see highlighted prices. Restore the original code with
-"$bin" rollback instance 2 1
-```
-
-A rollback creates version 3 and keeps current data. Restart with
-`target/release/lisp-rs app - instance 8080`. The seed file is only used when
-initializing a database. To patch an existing store, repack and publish the
-editor at its current version. Rebuilding the binary alone leaves the saved
-Lisp release unchanged. Stop with Ctrl-C. Run `./examples/storefront.sh` for an
-automated, disposable API demo including restart and rollback.
+Open <http://127.0.0.1:8080/classic> for the Amazon.com replica or <http://127.0.0.1:8080/>
+for the store builder. Use the test card `4242 4242 4242 4242` at checkout.
+See [the store example](examples/amazon/README.md) for merchant accounts,
+design publication, checkout and operation.
 
 The supported design is one store per private directory and process with
-trusted Lisp developers. The reference shop handles up to 100 products.
-See [operations](OPERATIONS.md) for safety boundaries, TLS, backups, failure
-handling and verification. See [architecture](ARCHITECTURE.md) for the design.
+trusted Lisp developers. See [operations](OPERATIONS.md) for safety
+boundaries, TLS, backups, failure handling and verification. See
+[architecture](ARCHITECTURE.md) for the design.
 
 ## Try it
 
@@ -112,46 +84,11 @@ Rust callbacks are outside the transaction. Names in function bodies are resolve
 at execution, so forward references work. Application releases additionally
 use `eval_strict` to check referenced global slots after compilation.
 
-## Reload a live HTTP handler
+## Live reload
 
-On macOS or Linux, run `./examples/live-reload.sh` with Bash and curl. It builds
-the release binary, starts one server, verifies the responses below and stops it.
-The original `handle` function calls a replaceable `render` function on each GET.
-
-```text
-v1 /shop #1
-v2 /shop (visit 2)
-Rejected edit and rolled back
-v2 /shop (visit 3)
-```
-
-For a hands-on session use a private directory and keep the shell open.
-
-```sh
-cargo build --release
-bin=target/release/lisp-rs
-dir=$(mktemp -d /tmp/lisp-rs.XXXXXXXX)
-"$bin" serve examples/counter.lisp "$dir/control" > "$dir/url" &
-pid=$!
-while [ ! -s "$dir/url" ] && kill -0 "$pid" 2>/dev/null; do sleep 0.05; done
-curl -sS "$(cat "$dir/url")/shop" && echo
-"$bin" send "$dir/control" < examples/reload.lisp
-curl -sS "$(cat "$dir/url")/shop" && echo
-echo 'visits' | "$bin" send "$dir/control"
-kill "$pid"
-wait "$pid" || true
-rm -f "$dir/control" "$dir/url"
-rmdir "$dir"
-```
-
-The control endpoint is a Unix socket with mode 0600. Send one UTF-8 batch of
-up to 1 MiB per connection, shut down the write half, and read `ok ` plus the
-value or `error ` plus a diagnostic through EOF. Anyone with socket access can
-execute Lisp. The HTTP demo binds an ephemeral port on 127.0.0.1, accepts GET
-and passes the request target to `user/handle` as a string. Hyper and Tokio
-handle concurrent connections. One image owner serializes calls and edits.
-Use `serve` only for trusted development. It allows arbitrary Lisp over the
-owner socket and has no persistent state. Use `app` for checked releases.
+The store example publishes Lisp storefront themes, promotions and designs to
+the running server without dropping carts, sessions, orders or inventory. See
+[the store example](examples/amazon/README.md) for the walkthrough.
 
 ## Language
 
@@ -211,7 +148,7 @@ cargo bench --bench image
 ```
 
 Run `scripts/verify.sh` for the complete local Rust gate, including the load
-test, recovery drill, both shell demos and cargo-audit. The optional browser and network-isolated
+test, recovery drill and cargo-audit. The optional browser and network-isolated
 Linux checks are described in [operations](OPERATIONS.md). See the
 [local verification record](VERIFICATION.md) for scope and measurements.
 
@@ -236,14 +173,15 @@ It alternates five trials per binary on the sample catalog and editor.
 Each trial times 350 authenticated price changes over loopback, checks every
 reply and verifies the final product after a restart outside the timed interval.
 
-## Bazaar store builder
+## Store example
 
-[examples/bazaar](examples/bazaar/README.md) is a multi-merchant store builder
-built on the live image. It has merchant accounts, products with options and
+[examples/amazon](examples/amazon/README.md) contains the April 2000
+Amazon.com storefront replica and a multi-merchant store builder built on the
+live image. It has merchant accounts, products with options and
 stock, carts, hosted checkout (Stripe test mode or a built-in simulator),
 orders, fulfilment and refunds. Storefront themes are a Lisp release published
 to the running server. Start it with `lisp-rs bazaar THEME DIR PORT`.
-Open **Design** to edit a storefront in place, preview a [sample sale](examples/bazaar/summer.lisp)
+Open **Design** to edit a storefront in place, preview a [sample sale](examples/amazon/summer.lisp)
 and publish or restore store-specific Lisp without restarting.
 
 The prelude includes `defcomponent`, `element`, `html/render`, `empty?`,

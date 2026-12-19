@@ -273,7 +273,7 @@ def main():
             public_expected = {path: call(port, origin, host_header, path)[0]
                                for path in sorted(set(public_paths))}
         expected_db = db_digest(paired / "bazaar.sqlite3")
-        live_hashes = live_responses(origin, live_products, live_paid, ROOT / "examples/bazaar")
+        live_hashes = live_responses(origin, live_products, live_paid, ROOT / "examples/amazon")
 
         # Initialize a fresh native volume and run the documented cutover commands.
         run(*DOCKER, "volume", "create", "--label", "drill=" + name, name)

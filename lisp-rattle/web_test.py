@@ -14,7 +14,7 @@ import sys
 import tempfile
 
 binary = str(Path(sys.argv[1]).resolve())
-pack = [sys.executable, "examples/editor/pack.py"]
+pack = [sys.executable, "tests/fixtures/editor/pack.py"]
 source = subprocess.check_output(pack, text=True)
 feature = subprocess.check_output(pack + ["--feature"], text=True)
 

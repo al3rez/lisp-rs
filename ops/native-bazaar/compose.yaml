@@ -42,7 +42,7 @@ services:
         read_only: true
         bind:
           create_host_path: false
-      - ../../examples/bazaar:/assets:ro
+      - ../../examples/amazon:/assets:ro
       - ./service.py:/app/service.py:ro
       - ./export.py:/app/export.py:ro
       - ../../lisp-rattle/fastcgi_client.py:/app/fastcgi_client.py:ro

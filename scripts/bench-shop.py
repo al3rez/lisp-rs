@@ -14,7 +14,7 @@ import tempfile
 import time
 
 ROOT = Path(__file__).resolve().parents[1]
-PRODUCTS = json.loads((ROOT / "examples/bazaar/classic/catalog.json").read_text())
+PRODUCTS = json.loads((ROOT / "examples/amazon/classic/catalog.json").read_text())
 # A browsing cycle includes all SKUs, department and keyword searches, a cart
 # and the home page. Hash bodies so a fast error/empty response cannot win.
 PATHS = ["/classic/item/" + item["id"] for item in PRODUCTS] + [
@@ -104,7 +104,7 @@ def sample(pool, binary, workload, renderer, clients, latency, previous):
                 env["LISP_RATTLE_RENDERER"] = renderer
             else:
                 env.pop("LISP_RATTLE_RENDERER", None)
-        app = subprocess.Popen([binary, "bazaar", "examples/bazaar/theme.lisp", directory, str(port)],
+        app = subprocess.Popen([binary, "bazaar", "examples/amazon/theme.lisp", directory, str(port)],
                                cwd=ROOT, env=env, stdout=subprocess.PIPE, text=True)
         try:
             assert app.stdout.readline().strip() == url

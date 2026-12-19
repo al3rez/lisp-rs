@@ -76,7 +76,7 @@ are disposable. The test reuses key material across roles only in this fixture.
 
 ```sh
 bin=target/release/lisp-rs
-python3 examples/editor/pack.py >target/shop.lisp
+python3 tests/fixtures/editor/pack.py >target/shop.lisp
 "$bin" replica target/shop.lisp /var/lib/lisp-rs-replica-8081 8081
 # On the next worker
 target/release/lisp-rs replica - /var/lib/lisp-rs-replica-8082 8082

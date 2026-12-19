@@ -69,7 +69,7 @@ def exercise(native, rust, request, fetch, sql, equal, customer, review):
         draft = dict(settings, revision=revision_v0, source="(", action="publish")
         admin(editor, draft, 422)
         from pathlib import Path
-        draft.update(source=Path("examples/bazaar/summer.lisp").read_text(), headline="New release")
+        draft.update(source=Path("examples/amazon/summer.lisp").read_text(), headline="New release")
         assert b"Summer sale" in admin(editor, dict(draft, action="preview"), 200)[0]
         assert b"Summer sale" not in request("/s/ceramics")[0]
         with ThreadPoolExecutor(max_workers=4) as pool:

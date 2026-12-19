@@ -24,7 +24,7 @@ fixtures. The tests use the built-in mock and a loopback Stripe double.
 | Premature refund completion | Delayed, partial, failed, duplicate, stale and out-of-order updates, incomplete lists and currency mismatch |
 | SQLite ownership and readiness | Missing, replaced, hard-linked and symbolically linked files, orphaned sidecars, conflicting owners and failed probe |
 
-See [Bazaar recovery instructions](examples/bazaar/README.md#operate) for the
+See [Bazaar recovery instructions](examples/amazon/README.md#operate) for the
 schema change and the required credential backup. These tests leave the
 deployment and the pinned endurance run unchanged.
 

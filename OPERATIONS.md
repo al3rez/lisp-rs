@@ -209,7 +209,7 @@ monitoring and tested backup destination.
   or use Playwright's Chromium. This uses temporary state and checks the editor
   across a live publication, stale edit conflict, delete confirmation and narrow
   and wide layouts. Rebuild the checked-in stylesheet after source changes with
-  `cd examples/editor && tailwindcss -i style.css -o store.css --minify` using
+  `cd tests/fixtures/editor && tailwindcss -i style.css -o store.css --minify` using
   Tailwind CLI 4.3.3.
 - The deterministic mutation corpus and generated arithmetic tests supplement
   focused reader and VM tests. They do not substitute for long-running fuzzing,

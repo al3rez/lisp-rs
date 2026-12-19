@@ -8,7 +8,7 @@ dir=$(mktemp -d /tmp/lisp-linux.XXXXXXXX)
 trap 'rm -rf "$dir"' EXIT
 cargo vendor --locked "$dir/vendor" > "$dir/config"
 sed "s|$dir/vendor|/cache/vendor|" "$dir/config" > "$dir/vendor.toml"
-python3 examples/editor/pack.py > "$dir/editor.lisp"
+python3 tests/fixtures/editor/pack.py > "$dir/editor.lisp"
 docker run --rm --network none --platform linux/amd64 --entrypoint cat \
     caddy:2-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0 /usr/bin/caddy > "$dir/caddy"
 chmod +x "$dir/caddy"

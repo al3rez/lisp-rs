@@ -70,8 +70,8 @@ def compare(source):
 if __name__ == "__main__":
     if not sys.argv[1:]:
         sys.exit("usage: python3 scripts/bench-writes.py BINARY [BINARY ...]")
-    compare(ROOT / "examples/shop.lisp")
+    compare(ROOT / "tests/fixtures/shop.lisp")
     with tempfile.TemporaryDirectory() as tmp:
         editor = Path(tmp, "editor.lisp")
-        editor.write_bytes(subprocess.check_output([sys.executable, "examples/editor/pack.py"], cwd=ROOT))
+        editor.write_bytes(subprocess.check_output([sys.executable, "tests/fixtures/editor/pack.py"], cwd=ROOT))
         compare(editor)

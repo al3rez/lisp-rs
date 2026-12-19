@@ -1,4 +1,7 @@
 """Cross-host acceptance tests for native Bazaar. Only uses disposable mock data."""
+import argparse
+from hashlib import sha256
+import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
 import http.client
@@ -9,7 +12,6 @@ import select
 import socket
 import sqlite3
 import subprocess
-import sys
 import tempfile
 from urllib.parse import urlencode
 
@@ -48,7 +50,7 @@ def running(args, ready):
     with subprocess.Popen(args, stdout=subprocess.PIPE) as proc:
         try:
             assert select.select([proc.stdout], [], [], 15)[0] and proc.stdout.readline().strip().decode() == ready
-            yield
+            yield proc
         finally:
             proc.kill()
             proc.wait(timeout=8)
@@ -65,7 +67,7 @@ def equal(path, expected, got):
         raise AssertionError((path, i, expected[max(0, i-45):i+95], got[max(0, i-45):i+95]))
 
 
-def test(root, binary, host):
+def test(root, binary, host, endurance=0):
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
@@ -241,6 +243,58 @@ def test(root, binary, host):
         request(pay, customer, 410)
     assert stock() == 3 and sql("SELECT stock IS NULL FROM variants WHERE id=2")
     assert sql("PRAGMA integrity_check") == "ok" and sql("PRAGMA foreign_key_check") is None
+    if endurance:
+        # Exercise the timer independently of HTTP reads and startup recovery.
+        with native():
+            request(checkout, review(remaining))
+        assert stock() == 2
+        sql("UPDATE orders SET expires=unixepoch()+3 WHERE status='pending'")
+        sql("""UPDATE mock_sessions SET body=json_set(body,'$.expires_at',(SELECT expires FROM orders WHERE status='pending'))
+               WHERE id=(SELECT session FROM orders WHERE status='pending')""")
+        with native() as proc:
+            assert stock() == 2
+            deadline = time.monotonic() + 12
+            while stock() != 3:
+                assert time.monotonic() < deadline, "background expiration did not release inventory"
+                time.sleep(.2)
+            assert not sql("SELECT count(*) FROM orders WHERE status='pending'")
+            fingerprint = sha256(binary.read_bytes()).hexdigest()
+            start = time.monotonic()
+            rounds = orders = 0
+
+            def report(event):
+                assert proc.poll() is None
+                assert sql("PRAGMA quick_check") == "ok" and sql("PRAGMA foreign_key_check") is None
+                assert sql("SELECT count(*) FROM orders WHERE status='paid'") == 2 + orders
+                assert sql("SELECT count(*) FROM mock_sessions WHERE intent IS NOT NULL") == 2 + orders
+                assert stock() == 3
+                status = Path(f"/proc/{proc.pid}/status")
+                rss = re.search(r"VmRSS:\s+(\d+)", status.read_text()) if status.exists() else None
+                print(json.dumps(dict(event=event, sha256=fingerprint, elapsed=round(time.monotonic()-start, 2),
+                                      rounds=rounds, paid=orders, rss_kib=int(rss[1]) if rss else None)), flush=True)
+
+            report("start")
+            while time.monotonic() - start < endurance:
+                if rounds % 300 == 0:
+                    request(add, dict(variant=2, quantity=2), visitor=visitor)
+                    form = review(request(cart, visitor=visitor)[0])
+                    assert form["total"] == "2550"
+                    pay = request(checkout, form, visitor=visitor)[1]
+                    order = request(pay, customer, visitor=visitor)[1]
+                    request(pay, customer, 410, visitor)
+                    orders += 1
+                assert b"Payment received" in request(order, visitor=visitor)[0]
+                assert b"Summer sale" in request(shop)[0]
+                assert b"Shopping Cart" in request("/classic")[0]
+                assert review(request(cart)[0]) == review(remaining)
+                rounds += 1
+                if rounds == 1 or rounds % 300 == 0:
+                    report("checkpoint")
+                time.sleep(1)
+            report("pass")
+        with rust():
+            assert b"Payment received" in fetch(order)[0]
+
     cfg = root / "bazaar.json"
     cfg.write_text(json.dumps(dict(public_url=url, payments="stripe")))
     refused()
@@ -253,5 +307,12 @@ def test(root, binary, host):
 if __name__ == "__main__":
     if not __debug__:
         raise SystemExit("requires assertions")
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("binary", type=Path)
+    parser.add_argument("host", type=Path)
+    parser.add_argument("--endurance", type=int, default=0, help="extra seconds with one running native image")
+    options = parser.parse_args()
+    if options.endurance < 0:
+        parser.error("duration must be nonnegative")
     with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
-        test(Path(tmp), *(Path(p).resolve(strict=True) for p in sys.argv[1:]))
+        test(Path(tmp), options.binary.resolve(strict=True), options.host.resolve(strict=True), options.endurance)

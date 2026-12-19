@@ -17,8 +17,9 @@ use lisp_rattle::{
 use std::{collections::BTreeMap, fs, io::Read};
 
 pub struct Market {
-    theme: Theme,
-    version: i64,
+    pub theme: Theme,
+    pub attempts: crate::identity::Attempts,
+    pub version: i64,
     files: BTreeMap<String, Asset>,
     designs: BTreeMap<i64, Option<Program>>,
     pub origin: String,
@@ -124,6 +125,7 @@ impl Market {
         let css = Asset::install(&mut files, "theme.css", mime, draft.css.as_bytes().to_vec());
         let theme = draft.finish(&css, "/assets/admin.css")?;
         let site = Self {
+            attempts: Default::default(),
             theme,
             version,
             files,
@@ -141,6 +143,11 @@ impl Market {
     }
 
     pub fn request(&mut self, db: &Database, r: &Request) -> Fallible<Response> {
+        if matches!(r.path.as_str(), "/login" | "/signup" | "/logout" | "/admin")
+            || r.path.starts_with("/admin/")
+        {
+            return crate::admin::route(self, db, r);
+        }
         if let Some(id) = r.path.strip_prefix("/mock-stripe/pay/") {
             return sale::payment(db, &self.origin, id, r);
         }
@@ -148,25 +155,24 @@ impl Market {
             if let Some(asset) = self.files.get(&r.path) {
                 return Ok(asset.reply(r));
             }
+            if r.path == "/healthz" {
+                db.one("SELECT 1", &[])?;
+                return Ok(Response::error(200, "ok"));
+            }
+            if r.path == "/favicon.ico" {
+                return Ok(Response::error(204, ""));
+            }
             if r.path == "/" {
-                let rows=db.values("SELECT json_object('slug',slug,'name',name) FROM stores WHERE published=1 ORDER BY id LIMIT 200",&[],200)?;
-                let mut links = String::new();
+                let rows=db.values("SELECT json_object('slug',slug,'name',name) FROM stores WHERE published=1 ORDER BY id DESC LIMIT 24",&[],24)?;
+                let mut stores = Vec::new();
                 for row in rows {
                     let slug = get(&row, "slug")?;
                     if !slug_ok(slug, 64) {
                         return Err("invalid slug".into());
                     }
-                    links.push_str(&format!(
-                        "<li><a href='/s/{slug}'>{}</a></li>",
-                        escape_html(get(&row, "name")?)
-                    ));
+                    stores.push((slug.to_owned(), get(&row, "name")?.to_owned()));
                 }
-                return Ok(Response::html(
-                    200,
-                    format!(
-                        "<!doctype html><html lang=en><head><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'><title>Bazaar</title><link rel=stylesheet href=/assets/admin.css></head><body><main class=narrow><h1>Bazaar</h1><p>Mock shopping only</p><ul>{links}<li><a href=/classic>Classic</a></li></ul></main></body></html>"
-                    ),
-                ));
+                return Ok(Response::html(200, lisp_rattle::pages::landing(&stores)));
             }
         }
         let Some(path) = r.path.strip_prefix("/s/") else {
@@ -179,16 +185,9 @@ impl Market {
         if !slug_ok(slug, 64) {
             return Ok(Response::error(404, "Not found"));
         }
-        let Some(row) = db.run(
-            "SELECT json_object('id',id,'slug',slug,'name',name,'headline',headline,
-            'theme',theme,'accent',accent,'shipping',shipping,'free_over',free_over,
-            'published',json(iif(published,'true','false'))) FROM stores WHERE slug=?",
-            &[slug],
-        )?
-        else {
+        let Some(mut data) = store_data(db, slug)? else {
             return Ok(Response::error(404, "Not found"));
         };
-        let mut data = Value::from_json(&row)?;
         let id = num(&data, "id")?;
         if !r.post && rest == ["theme.css"] && boolean(&data, "published") == Some(true) {
             return Ok(self.files["theme.css"].reply(r));
@@ -246,15 +245,7 @@ impl Shop<'_> {
     }
 
     fn products(&self, handle: &str) -> Fallible<Vec<Value>> {
-        self.db.values("SELECT json_object('id',p.id,'title',p.title,'handle',p.handle,'description',p.description,
-            'art',p.art,'status',p.status,
-            'price_from',COALESCE((SELECT min(price) FROM variants WHERE product=p.id),0),
-            'available',json(iif(EXISTS(SELECT 1 FROM variants WHERE product=p.id AND (stock IS NULL OR stock>0)),'true','false')),
-            'variants',json((SELECT json_group_array(json_object('id',v.id,'name',v.name,'price',v.price,'stock',v.stock,
-                'available',json(iif(v.stock IS NULL OR v.stock>0,'true','false'))) ORDER BY v.position,v.id)
-                FROM variants v WHERE v.product=p.id)))
-            FROM products p WHERE store=?1 AND status='active' AND (?2='' OR handle=?2)
-            ORDER BY created DESC,id DESC LIMIT 201",&[&self.id.to_string(),handle],200)
+        products(self.db, self.id, "buyer", handle, "")
     }
 
     fn route(&mut self, r: &Request, rest: &[&str]) -> Fallible<Response> {
@@ -496,4 +487,32 @@ pub fn save_cart(
         }
     }
     Ok(())
+}
+
+pub fn store_data(db: &Database, slug: &str) -> Fallible<Option<Value>> {
+    let row = db.run(
+        "SELECT json_object('id',id,'slug',slug,'name',name,'headline',headline,
+            'theme',theme,'accent',accent,'shipping',shipping,'free_over',free_over,
+            'published',json(iif(published,'true','false'))) FROM stores WHERE slug=?",
+        &[slug],
+    )?;
+    row.map(|s| Ok(Value::from_json(&s)?)).transpose()
+}
+
+pub fn products(
+    db: &Database,
+    id: i64,
+    scope: &str,
+    handle: &str,
+    product: &str,
+) -> Fallible<Vec<Value>> {
+    db.values("SELECT json_object('id',p.id,'title',p.title,'handle',p.handle,'description',p.description,
+            'art',p.art,'status',p.status,
+            'price_from',COALESCE((SELECT min(price) FROM variants WHERE product=p.id),0),
+            'available',json(iif(EXISTS(SELECT 1 FROM variants WHERE product=p.id AND (stock IS NULL OR stock>0)),'true','false')),
+            'variants',json((SELECT json_group_array(json_object('id',v.id,'name',v.name,'price',v.price,'stock',v.stock,
+                'available',json(iif(v.stock IS NULL OR v.stock>0,'true','false'))) ORDER BY v.position,v.id)
+                FROM variants v WHERE v.product=p.id)))
+            FROM products p WHERE store=?1 AND (?2='admin' OR status='active') AND (?3='' OR handle=?3) AND (?4='' OR id=?4)
+            ORDER BY created DESC,id DESC LIMIT 201",&[&id.to_string(),scope,handle,product],200)
 }

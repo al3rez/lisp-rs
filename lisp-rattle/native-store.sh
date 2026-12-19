@@ -29,6 +29,16 @@ if ! check_source "$target"; then
     echo "Expected the SQLite source from libsqlite3-sys 0.41.0 ($digest). Run cargo fetch --locked or set SQLITE_AMALGAMATION. Check $target for a conflicting file." >&2
     exit 1
 fi
+# Debian 13 amd64 libargon2-dev 0~20190702+dfsg-4+b2. Pin the archive
+# before handing native code to the linker. No dependency downloads here.
+argon=lisp-rattle/cli/libargon2.a
+if [[ ! -e $argon && ! -L $argon ]]; then
+    cp -n -- "${ARGON2_ARCHIVE:-/usr/lib/x86_64-linux-gnu/libargon2.a}" "$argon"
+fi
+if [[ ! -f $argon || -L $argon || $(sha256sum -- "$argon" | cut -d' ' -f1) != c4c49ab95ab747ee102233ebb89952fdd7be2eb2a558693d637a40d082c99c6b ]]; then
+    echo "Expected the pinned libargon2.a from Debian 13 libargon2-dev. Check $argon." >&2
+    exit 1
+fi
 (cd lisp-rattle && bazel --batch build --lockfile_mode=off --jobs="${RATTLE_JOBS:-3}" //cli:classic_store)
 bin=lisp-rattle/bazel-bin/cli/classic_store
 python3 -B lisp-rattle/store_test.py "$bin" ${LISP_RATTLE_HOST:+"$LISP_RATTLE_HOST"}

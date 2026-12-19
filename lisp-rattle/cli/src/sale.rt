@@ -369,14 +369,9 @@ pub fn receipt(shop: &mut Shop<'_>, key: &str, cancel: bool, r: &Request) -> Fal
         return Ok(Response::error(404, "Not found"));
     }
     let slug = shop.slug;
-    let Some(raw)=shop.db.run("SELECT json_object('id',id,'number',number,'token',token,'status',status,'fulfillment',fulfillment,
-        'tracking',tracking,'subtotal',subtotal,'shipping',shipping,'total',total,'email',email,'ship_to',ship_to,'session',session,
-        'payment_intent',payment_intent,'created',created,'expires',expires,'store',store,'savings',savings,
-        'refund_state',refund_state,'refunded_amount',refunded_amount,'refund_revision',refund_revision,
-        'items',json((SELECT json_group_array(json_object('title',title,'price',price,'quantity',quantity,'line',price*quantity) ORDER BY rowid)
-            FROM order_items WHERE order_id=o.id))) FROM orders o WHERE token=? AND store=?",&[key,&shop.id.to_string()])?
-        else{return Ok(Response::error(404,"Not found"))};
-    let order = Value::from_json(&raw)?;
+    let Some(order) = orders(shop.db, shop.id, key, "", 1)?.pop() else {
+        return Ok(Response::error(404, "Not found"));
+    };
     if cancel {
         let status = get(&order, "status")?;
         if r.post && pages::field(&r.fields, "confirm") != "1" {
@@ -401,4 +396,20 @@ pub fn receipt(shop: &mut Shop<'_>, key: &str, cancel: bool, r: &Request) -> Fal
         return Response::location(&format!("/s/{slug}/order/{key}"));
     }
     shop.page(200, "order", object([("order", order)]))
+}
+
+pub fn orders(
+    db: &Database,
+    store: i64,
+    key: &str,
+    id: &str,
+    limit: usize,
+) -> Fallible<Vec<Value>> {
+    db.values("SELECT json_object('id',id,'number',number,'token',token,'status',status,'fulfillment',fulfillment,
+        'tracking',tracking,'subtotal',subtotal,'shipping',shipping,'total',total,'email',email,'ship_to',ship_to,'session',session,
+        'payment_intent',payment_intent,'created',created,'expires',expires,'store',store,'savings',savings,
+        'refund_state',refund_state,'refunded_amount',refunded_amount,'refund_revision',refund_revision,
+        'items',json((SELECT json_group_array(json_object('title',title,'price',price,'quantity',quantity,'line',price*quantity) ORDER BY rowid)
+            FROM order_items WHERE order_id=o.id))) FROM orders o WHERE store=?1 AND ((?2!='' AND token=?2) OR (?3!='' AND id=?3)
+              OR (?2='' AND ?3='' AND status!='expired')) ORDER BY id DESC LIMIT ?4",&[&store.to_string(),key,id,&limit.to_string()],limit)
 }

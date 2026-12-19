@@ -1,6 +1,10 @@
 #![dialect(Rust)]
 //! Native Classic storefront. One SQLite connection and one Lisp owner.
-//! Only FastCGI framing and socket writes run on the responder threads.
+//! Password computation and socket I/O stay on the responder threads.
+mod admin;
+mod auth;
+mod identity;
+use lisp_rattle::{forms::clean, merchant::slug_ok, pages::field};
 mod digest;
 mod market;
 mod owner;
@@ -299,6 +303,7 @@ fn token() -> Fallible<String> {
 }
 
 enum Job {
+    Lookup(String, SyncSender<Result<Option<auth::Challenge>, ()>>),
     Sweep,
     Request(Request, Instant, SyncSender<Response>),
     Control(String, SyncSender<Result<String, String>>),
@@ -375,7 +380,9 @@ fn serve(
             std::process::exit(1)
         })?;
     }
+    let gate = std::sync::Arc::new(auth::Gate::default());
     for _ in 0..4 {
+        let gate = gate.clone();
         let listener = socket.try_clone()?;
         let queue = send.clone();
         let origin = origin.to_owned();
@@ -385,20 +392,24 @@ fn serve(
                     continue;
                 };
                 let head = wire::params(&fields).is_some_and(|p| p.method == Some("HEAD"));
-                let response = match storefront::admit(&fields, &body, &origin, bazaar) {
-                    Ok(r) => {
-                        let (reply, rx) = sync_channel(1);
-                        if queue
-                            .try_send(Job::Request(r, Instant::now(), reply))
-                            .is_err()
-                        {
-                            Response::busy()
-                        } else {
-                            rx.recv().unwrap_or_else(|_| Response::busy())
+                let response =
+                    match storefront::admit(&fields, &body, &origin, bazaar).and_then(|mut r| {
+                        gate.prepare(&mut r, &queue)?;
+                        Ok(r)
+                    }) {
+                        Ok(r) => {
+                            let (reply, rx) = sync_channel(1);
+                            if queue
+                                .try_send(Job::Request(r, Instant::now(), reply))
+                                .is_err()
+                            {
+                                Response::busy()
+                            } else {
+                                rx.recv().unwrap_or_else(|_| Response::busy())
+                            }
                         }
-                    }
-                    Err(e) => e,
-                };
+                        Err(e) => e,
+                    };
                 let _ = wire::send(
                     &mut peer,
                     id,
@@ -414,6 +425,14 @@ fn serve(
     io::stdout().flush()?;
     while let Ok(job) = jobs.recv() {
         let (request, start, reply) = match job {
+            Job::Lookup(email, tx) => {
+                let result = store.check().and_then(|_| {
+                    let site = market.as_mut().ok_or("missing merchant service")?;
+                    auth::lookup(&store.db, &mut site.attempts, &email)
+                });
+                let _ = tx.send(result.map_err(|_| ()));
+                continue;
+            }
             Job::Sweep => {
                 if let Some(site) = market.as_ref() {
                     if let Err(e) = site.expire(&store) {

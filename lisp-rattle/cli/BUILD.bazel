@@ -1,3 +1,4 @@
+load("@rules_cc//cc:cc_import.bzl", "cc_import")
 load("@rules_cc//cc:cc_library.bzl", "cc_library")
 load("@rattle//bazel:rules.bzl", "rattle_binary")
 
@@ -16,10 +17,16 @@ cc_library(
     tags = ["manual"],
 )
 
+cc_import(
+    name = "passwords",
+    static_library = "libargon2.a",
+    tags = ["manual"],
+)
+
 rattle_binary(
     name = "classic_store",
     root = "src/store.rt",
-    cc_deps = [":sqlite"],
+    cc_deps = [":sqlite", ":passwords"],
     proved = False,
     foreign_stack = 1048576,
     const_eval = True,

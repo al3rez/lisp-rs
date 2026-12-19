@@ -1,2 +1,3 @@
 /bazel-*
 /cli/sqlite3.c
+/cli/libargon2.a

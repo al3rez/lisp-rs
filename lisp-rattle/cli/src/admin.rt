@@ -1,0 +1,306 @@
+//! Merchant routes always derive the tenant from a live session on the
+//! database owner. The outer POST transaction includes the authorization,
+//! stale-form check, inventory changes and any mock provider mutation.
+use crate::{
+    Database, Fallible, auth, digest,
+    market::{self, Market, get, num},
+    sale,
+    storefront::{Request, Response},
+    token,
+};
+use lisp_rattle::{
+    Value,
+    forms::{self, ProductInput},
+    page_data::*,
+    pages::{self, Nav, field},
+    payments,
+};
+
+fn missing() -> Response {
+    Response::error(404, "Not found")
+}
+
+pub fn route(site: &mut Market, db: &Database, r: &Request) -> Fallible<Response> {
+    match (r.post, r.path.as_str()) {
+        (true, "/login" | "/signup") => {
+            return auth::establish(db, r, &site.theme.themes[0], &mut site.attempts);
+        }
+        (false, "/login") => return Ok(Response::html(200, pages::login(None, ""))),
+        (false, "/signup") => return Ok(Response::html(200, pages::signup(None, &[]))),
+        (false, "/logout") => return Ok(missing()),
+        _ => {}
+    }
+    let Some(key) = &r.session else {
+        return Response::location("/login");
+    };
+    let hashed = digest::sha256(key);
+    let Some(row)=db.run("SELECT json_object('csrf',s.csrf,'slug',t.slug) FROM sessions s JOIN stores t ON t.merchant=s.merchant
+        WHERE s.token=? AND s.expires>unixepoch()",&[&hashed])? else{return Response::location("/login")};
+    let session = Value::from_json(&row)?;
+    let csrf = get(&session, "csrf")?;
+    if r.post && !auth::csrf(r, csrf) {
+        return Ok(Response::error(
+            403,
+            "This form expired. Go back, refresh and try again.",
+        ));
+    }
+    if r.path == "/logout" {
+        db.change("DELETE FROM sessions WHERE token=?", &[&hashed])?;
+        return Response::location("/login")?.cookie(r.secure, "bz_session", "", 0);
+    }
+    let store = market::store_data(db, get(&session, "slug")?)?.ok_or("store missing")?;
+    let id = num(&store, "id")?;
+    let key = id.to_string();
+    let path = r.path.trim_end_matches('/');
+    let parts: Vec<_> = path.split('/').skip(2).collect();
+    let nav = Nav {
+        store: &store,
+        csrf,
+        section: parts.first().copied().unwrap_or("home"),
+    };
+    let query = match crate::storefront::parameters(&r.query) {
+        Ok(q) => q,
+        Err(e) => return Ok(e),
+    };
+    let flash = forms::flash(field(&query, "m"));
+    let html = match (r.post, parts.as_slice()) {
+        (false, []) => {
+            let data=Value::from_json(&db.one("SELECT json_object('orders',count(*),'revenue',coalesce(sum(total-refunded_amount),0),
+             'shipping',count(*) FILTER(WHERE fulfillment='unfulfilled'),'products',(SELECT count(*) FROM products WHERE store=?1 AND status!='archived'))
+             FROM orders WHERE store=?1 AND status='paid'",&[&key])?)?;
+            let summary = pages::Summary {
+                paid_orders: num(&data, "orders")?,
+                revenue: num(&data, "revenue")?,
+                to_fulfil: num(&data, "shipping")?,
+                products: num(&data, "products")?,
+            };
+            pages::dashboard(
+                &nav,
+                flash,
+                &pages::Home {
+                    summary: &summary,
+                    orders: &sale::orders(db, id, "", "", 8)?,
+                    release: site.version,
+                    payments: "Mock payments, no real money moves",
+                },
+            )
+        }
+        (false, ["products"]) => {
+            pages::product_list(&nav, flash, &market::products(db, id, "admin", "", "")?)
+        }
+        (_, ["products", target]) => {
+            return product(db, id, &site.theme.arts, &nav, r, target, flash);
+        }
+        (false, ["orders"]) => pages::order_list(&nav, &sale::orders(db, id, "", "", 200)?),
+        (false, ["orders", oid]) if valid(oid) => {
+            let Some(order) = sale::orders(db, id, "", oid, 1)?.pop() else {
+                return Ok(missing());
+            };
+            pages::order_detail(&nav, flash, &order)
+        }
+        (true, ["orders", oid, "fulfil"]) if valid(oid) => {
+            let tracking =
+                forms::clean(field(&r.fields, "tracking"), 60, false).unwrap_or_default();
+            db.run("UPDATE orders SET fulfillment='fulfilled', tracking=? WHERE id=? AND store=? AND status='paid'",&[&tracking,oid,&key])?;
+            if !db.changed_one() {
+                return Ok(missing());
+            }
+            return Response::location(&format!("/admin/orders/{oid}?m=shipped"));
+        }
+        (true, ["orders", oid, "refund"]) if valid(oid) => return refund(db, id, oid, r),
+        (_, ["settings"]) => {
+            let theme = &site.theme;
+            if r.post {
+                let Some(s) = forms::settings_input(&r.fields, theme) else {
+                    return Ok(Response::html(
+                        422,
+                        pages::settings(
+                            &nav,
+                            &theme.themes,
+                            &theme.accents,
+                            Some(
+                                "Check the fields: a name is required, shipping is up to $1,000 and the free shipping threshold is up to $100,000.",
+                            ),
+                            None,
+                        ),
+                    ));
+                };
+                db.change("UPDATE stores SET name=?,headline=?,theme=?,accent=?,shipping=?,free_over=?,published=? WHERE id=?",
+                    &[&s.name,&s.headline,&s.theme,&s.accent,&s.shipping.to_string(),&s.free_over.to_string(),if s.published{"1"}else{"0"},&key])?;
+                return Response::location("/admin/settings?m=saved");
+            }
+            pages::settings(&nav, &theme.themes, &theme.accents, None, flash)
+        }
+        _ => return Ok(missing()),
+    };
+    Ok(Response::html(200, html))
+}
+
+fn valid(id: &str) -> bool {
+    id.parse::<i64>()
+        .is_ok_and(|v| v > 0 && v.to_string() == id)
+}
+
+fn product(
+    db: &Database,
+    store: i64,
+    arts: &[String],
+    nav: &Nav<'_>,
+    r: &Request,
+    target: &str,
+    flash: Option<&str>,
+) -> Fallible<Response> {
+    let item = if target == "new" {
+        None
+    } else {
+        if !valid(target) {
+            return Ok(missing());
+        }
+        let Some(p) = market::products(db, store, "admin", "", target)?.pop() else {
+            return Ok(missing());
+        };
+        Some(p)
+    };
+    let revision = item
+        .as_ref()
+        .map(|p| {
+            list(vec![signed(store), p.clone()])
+                .to_json()
+                .map(|v| digest::sha256(&v))
+        })
+        .transpose()?;
+    let mut form = pages::ProductForm {
+        revision: revision.as_deref(),
+        id: item.as_ref().and_then(|v| number(v, "id")),
+        product: item.as_ref(),
+        arts,
+        form: None,
+        error: item.as_ref().and(flash),
+    };
+    if !r.post {
+        return Ok(Response::html(200, pages::product_form(nav, &form)));
+    }
+    if let Some(expected) = revision.as_deref() {
+        let mut sent = r.fields.iter().filter(|(k, _)| k == "revision");
+        if sent.next().map(|(_, v)| v.as_str()) != Some(expected) || sent.next().is_some() {
+            form.error = Some("Product or stock changed. Review the latest values before saving.");
+            return Ok(Response::html(409, pages::product_form(nav, &form)));
+        }
+    }
+    let result = match forms::product_input(&r.fields, arts) {
+        Ok(input) => save(db, store, item.as_ref(), &input)?,
+        Err(msg) => Err(msg),
+    };
+    match result {
+        Ok(()) if item.is_some() => {
+            Response::location(&format!("/admin/products/{target}?m=saved"))
+        }
+        Ok(()) => Response::location("/admin/products?m=created"),
+        Err(msg) => {
+            form.product = None;
+            form.form = Some(&r.fields);
+            form.error = Some(&msg);
+            Ok(Response::html(422, pages::product_form(nav, &form)))
+        }
+    }
+}
+
+// All input errors precede writes. Once a write starts, any failure must
+// propagate as a database error so the enclosing transaction rolls back.
+fn save(
+    db: &Database,
+    store: i64,
+    old: Option<&Value>,
+    p: &ProductInput,
+) -> Fallible<Result<(), String>> {
+    let tenant = store.to_string();
+    let target = old.and_then(|v| number(v, "id")).unwrap_or(0).to_string();
+    if db
+        .run(
+            "SELECT 1 FROM products WHERE store=? AND handle=? AND id!=?",
+            &[&tenant, &p.handle, &target],
+        )?
+        .is_some()
+    {
+        return Ok(Err("Another product already uses that URL handle.".into()));
+    }
+    let existing = old.and_then(|v| array(v, "variants")).unwrap_or(&[]);
+    let mut keep = Vec::new();
+    for (vid, _, _, _) in &p.variants {
+        if let Some(id) = vid {
+            if keep.contains(id) || !existing.iter().any(|v| number(v, "id") == Some(*id)) {
+                return Ok(Err("Review the product options before saving.".into()));
+            }
+            keep.push(*id);
+        }
+    }
+    let id = if old.is_some() {
+        db.change("UPDATE products SET handle=?,title=?,description=?,art=?,status=? WHERE id=? AND store=?",
+            &[&p.handle,&p.title,&p.description,&p.art,&p.status,&target,&tenant])?;
+        target
+    } else {
+        if db
+            .one("SELECT count(*) FROM products WHERE store=?", &[&tenant])?
+            .parse::<usize>()?
+            >= 200
+        {
+            return Ok(Err("A store can hold 200 products.".into()));
+        }
+        db.one("INSERT INTO products(store,handle,title,description,art,status,created) VALUES(?,?,?,?,?,?,unixepoch()) RETURNING id",
+            &[&tenant,&p.handle,&p.title,&p.description,&p.art,&p.status])?
+    };
+    for row in existing {
+        let vid = num(row, "id")?;
+        if !keep.contains(&vid) {
+            db.change(
+                "DELETE FROM variants WHERE id=? AND product=?",
+                &[&vid.to_string(), &id],
+            )?;
+        }
+    }
+    for (pos, (vid, name, price, stock)) in p.variants.iter().enumerate() {
+        let position = pos.to_string();
+        let price = price.to_string();
+        let stock = stock.map(|s| s.to_string()).unwrap_or_default();
+        if let Some(vid) = vid {
+            db.change("UPDATE variants SET position=?,name=?,price=?,stock=nullif(?,'') WHERE id=? AND product=?",
+                &[&position,name,&price,&stock,&vid.to_string(),&id])?;
+        } else {
+            db.change("INSERT INTO variants(product,position,name,price,stock) VALUES(?,?,?,?,nullif(?,''))",&[&id,&position,name,&price,&stock])?;
+        }
+    }
+    Ok(Ok(()))
+}
+
+fn refund(db: &Database, store: i64, id: &str, r: &Request) -> Fallible<Response> {
+    let Some(order) = sale::orders(db, store, "", id, 1)?.pop() else {
+        return Ok(missing());
+    };
+    let path = format!("/admin/orders/{id}");
+    if field(&r.fields, "confirm") != "1" {
+        return Response::location(&format!("{path}?m=refund-confirm"));
+    }
+    if get(&order, "status")? != "paid" || !matches!(get(&order, "refund_state")?, "" | "failed") {
+        return Response::location(&path);
+    }
+    let intent = get(&order, "payment_intent")?;
+    let total = num(&order, "total")?;
+    let idem = format!(
+        "bazaar-refund-{}-{}",
+        get(&order, "token")?,
+        num(&order, "refund_revision")?
+    );
+    let refund = format!("re_mock_{}", &token()?[..24]);
+    db.change("INSERT INTO mock_refunds(id,idem,intent) SELECT ?,?,intent FROM mock_sessions WHERE intent=? AND id=?",
+        &[&refund,&idem,intent,get(&order,"session")?])?;
+    let history=Value::from_json(&db.one("SELECT json_object('has_more',json('false'),'data',json_array(json_object(
+        'id',r.id,'payment_intent',s.intent,'currency',json_extract(s.body,'$.currency'),'amount',json_extract(s.body,'$.amount_total'),
+        'status','succeeded'))) FROM mock_refunds r JOIN mock_sessions s USING(intent) WHERE r.intent=?",&[intent])?)?;
+    if payments::refund_totals(&history, intent, total)? != ("refunded", total) {
+        return Err("mock refund mismatch".into());
+    }
+    db.change("UPDATE orders SET status='refunded',refund_state='refunded',refunded_amount=total,refund_revision=refund_revision+2,
+        retry_count=0,retry_after=0 WHERE store=? AND id=? AND payment_intent=? AND status='paid' AND refund_sync=0",
+        &[&store.to_string(),id,intent])?;
+    Response::location(&format!("{path}?m=refunded"))
+}

@@ -4,6 +4,7 @@ Only strips the dialect and proof annotations and maps module extensions in
 a temporary directory. Never links the Cargo library or invokes lisp-rs.
 """
 import argparse
+import os
 from pathlib import Path
 import re
 import shutil
@@ -38,9 +39,13 @@ def build(test, store):
         binary = OUT / "lisp-rattle-preview"
         subprocess.run(compiler + ["--extern", f"lisp_rattle={lib}", work / "cli/main.rs", "-o", binary], check=True)
         if store:
+            search = [os.environ.get("ARGON2_ARCHIVE"), "/opt/homebrew/opt/argon2/lib/libargon2.a",
+                      "/usr/local/opt/argon2/lib/libargon2.a", "/usr/lib/x86_64-linux-gnu/libargon2.a"]
+            archive = next((Path(a).resolve() for a in search if a and Path(a).is_file()), None)
+            argon = ["-C", f"link-arg={archive}"] if archive else ["-l", "argon2"]
             standalone = OUT / "classic-store-preview"
             subprocess.run(compiler + ["--extern", f"lisp_rattle={lib}", work / "cli/store.rs",
-                                       "-l", "sqlite3", "-o", standalone], check=True)
+                                       "-l", "sqlite3", *argon, "-o", standalone], check=True)
             if test:
                 subprocess.run([sys.executable, "-B", ROOT / "store_test.py", standalone], check=True)
             print(standalone)

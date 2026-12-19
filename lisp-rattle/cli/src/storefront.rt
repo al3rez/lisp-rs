@@ -106,6 +106,8 @@ pub fn valid_origin(origin: &str) -> bool {
 pub struct Request {
     pub path: String,
     pub query: String,
+    pub session: Option<String>,
+    pub account: Option<crate::auth::Verified>,
     pub cart: Option<String>,
     pub saved: Option<String>,
     pub post: bool,
@@ -155,6 +157,11 @@ pub fn admit(params: &[u8], body: &[u8], origin: &str, bazaar: bool) -> Result<R
         && !path.starts_with("/classic/")
         && !(bazaar
             && (path == "/"
+                || matches!(
+                    path,
+                    "/login" | "/logout" | "/signup" | "/admin" | "/healthz" | "/favicon.ico"
+                )
+                || path.starts_with("/admin/")
                 || path.starts_with("/s/")
                 || path.starts_with("/assets/")
                 || path.starts_with("/mock-stripe/pay/")))
@@ -195,6 +202,7 @@ pub fn admit(params: &[u8], body: &[u8], origin: &str, bazaar: bool) -> Result<R
         return Err(Response::error(415, "Expected a checkout form."));
     }
     let secure = origin.starts_with("https://");
+    let mut session = None;
     let mut cookie = None;
     let mut cart = None;
     let mut saved = None;
@@ -209,6 +217,7 @@ pub fn admit(params: &[u8], body: &[u8], origin: &str, bazaar: bool) -> Result<R
         let token = val.len() == 64 && val.bytes().all(|b| b.is_ascii_hexdigit());
         let slot = match name {
             "bz_classic" if token => &mut cookie,
+            "bz_session" if token && bazaar => &mut session,
             "bz_cart" if token && bazaar => &mut cart,
             "bz_saved" if bazaar => &mut saved,
             _ => continue,
@@ -218,6 +227,8 @@ pub fn admit(params: &[u8], body: &[u8], origin: &str, bazaar: bool) -> Result<R
         }
     }
     Ok(Request {
+        session,
+        account: None,
         cart,
         saved,
         post: p.method == Some("POST"),

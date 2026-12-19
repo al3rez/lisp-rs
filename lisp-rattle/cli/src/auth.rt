@@ -1,0 +1,238 @@
+//! Argon2 runs on at most two FastCGI responder threads. Only the
+//! database owner can look up a password or exchange a result for a session.
+use crate::{
+    Database, Fallible, Job, digest,
+    identity::{self, Admission, Attempts, Registration},
+    storefront::{Request, Response},
+    token,
+};
+use lisp_rattle::{
+    Value,
+    pages::{self, field},
+};
+use std::{
+    fs::File,
+    io::Read,
+    sync::{
+        Mutex,
+        mpsc::{SyncSender, sync_channel},
+    },
+    time::Instant,
+};
+
+unsafe extern "C" {
+    fn argon2id_hash_encoded(
+        time: u32,
+        memory: u32,
+        parallel: u32,
+        pwd: *const u8,
+        len: usize,
+        salt: *const u8,
+        salt_len: usize,
+        hash_len: usize,
+        encoded: *mut u8,
+        capacity: usize,
+    ) -> i32;
+    fn argon2id_verify(encoded: *const u8, pwd: *const u8, len: usize) -> i32;
+}
+
+fn hash(password: &str) -> Fallible<String> {
+    let mut salt = [0u8; 16];
+    File::open("/dev/urandom")?.read_exact(&mut salt)?;
+    let mut encoded = [0u8; 128];
+    // The library receives only borrowed buffers and their exact sizes.
+    let rc = unsafe {
+        argon2id_hash_encoded(
+            2,
+            19456,
+            1,
+            password.as_ptr(),
+            password.len(),
+            salt.as_ptr(),
+            salt.len(),
+            32,
+            encoded.as_mut_ptr(),
+            encoded.len(),
+        )
+    };
+    if rc != 0 {
+        return Err("password hashing unavailable".into());
+    }
+    let n = encoded
+        .iter()
+        .position(|b| *b == 0)
+        .ok_or("missing hash terminator")?;
+    Ok(std::str::from_utf8(&encoded[..n])?.to_owned())
+}
+
+fn verify(password: &str, stored: &str) -> bool {
+    // Limit resources before the library interprets the PHC string. Both
+    // hosts create this exact profile. Invalid records take the dummy path.
+    let valid = stored.starts_with("$argon2id$v=19$m=19456,t=2,p=1$")
+        && stored.len() == identity::DUMMY_HASH.len()
+        && !stored.contains('\0');
+    let mut encoded = if valid { stored } else { identity::DUMMY_HASH }
+        .as_bytes()
+        .to_vec();
+    encoded.push(0);
+    let rc = unsafe { argon2id_verify(encoded.as_ptr(), password.as_ptr(), password.len()) };
+    valid && rc == 0
+}
+
+#[derive(Default)]
+pub struct Gate {
+    admission: Admission,
+    workers: [Mutex<()>; 2],
+}
+
+pub struct Challenge {
+    merchant: String,
+    password: String,
+    window: i64,
+}
+pub enum Verified {
+    Signup(Registration, String),
+    Login(String, Challenge),
+}
+
+pub fn lookup(db: &Database, attempts: &mut Attempts, email: &str) -> Fallible<Option<Challenge>> {
+    let now = db.one("SELECT unixepoch()", &[])?.parse()?;
+    let Some(window) = attempts.reserve(email, now) else {
+        return Ok(None);
+    };
+    let row = db.run(
+        "SELECT json_object('id',id,'password',password) FROM merchants WHERE email=?",
+        &[email],
+    )?;
+    let (merchant, password) = if let Some(raw) = row {
+        let row = Value::from_json(&raw)?;
+        (
+            crate::market::num(&row, "id")?.to_string(),
+            crate::market::get(&row, "password")?.to_owned(),
+        )
+    } else {
+        ("0".into(), identity::DUMMY_HASH.into())
+    };
+    Ok(Some(Challenge {
+        merchant,
+        password,
+        window,
+    }))
+}
+
+impl Gate {
+    pub fn prepare(&self, r: &mut Request, queue: &SyncSender<Job>) -> Result<(), Response> {
+        if !r.post || !matches!(r.path.as_str(), "/login" | "/signup") {
+            return Ok(());
+        }
+        if !self.admission.admit(Instant::now()) {
+            return Err(Response::error(
+                429,
+                "Too many requests. Please try again in a minute.",
+            ));
+        }
+        let _worker = self
+            .workers
+            .iter()
+            .find_map(|lock| lock.try_lock().ok())
+            .ok_or_else(Response::busy)?;
+        let pass = field(&r.fields, "password");
+        let verified = if r.path == "/signup" {
+            let input = identity::registration(&r.fields)
+                .map_err(|msg| Response::html(422, pages::signup(Some(msg), &r.fields)))?;
+            Verified::Signup(input, hash(pass).map_err(|_| Response::busy())?)
+        } else {
+            let email = field(&r.fields, "email").trim().to_lowercase();
+            let incorrect = "Email or password is incorrect.";
+            if email.len() > 254 || pass.len() > 200 {
+                return Err(Response::html(422, pages::login(Some(incorrect), "")));
+            }
+            let (reply, rx) = sync_channel(1);
+            queue
+                .try_send(Job::Lookup(email.clone(), reply))
+                .map_err(|_| Response::busy())?;
+            let Some(challenge) = rx
+                .recv()
+                .map_err(|_| Response::busy())?
+                .map_err(|_| Response::busy())?
+            else {
+                return Err(Response::html(
+                    429,
+                    pages::login(Some("Too many attempts. Try again in 15 minutes."), &email),
+                ));
+            };
+            if !verify(pass, &challenge.password) || challenge.merchant == "0" {
+                return Err(Response::html(401, pages::login(Some(incorrect), &email)));
+            }
+            Verified::Login(email, challenge)
+        };
+        r.fields.retain(|(name, _)| name != "password");
+        r.account = Some(verified);
+        Ok(())
+    }
+}
+
+pub fn establish(
+    db: &Database,
+    r: &Request,
+    theme: &str,
+    attempts: &mut Attempts,
+) -> Fallible<Response> {
+    let merchant = match r.account.as_ref().ok_or("missing authentication result")? {
+        Verified::Signup(input, password) => {
+            let conflict = if db
+                .run("SELECT 1 FROM merchants WHERE email=?", &[&input.email])?
+                .is_some()
+            {
+                Some("That email already has an account.")
+            } else if db
+                .run("SELECT 1 FROM stores WHERE slug=?", &[&input.slug])?
+                .is_some()
+            {
+                Some("That store address is taken.")
+            } else {
+                None
+            };
+            if let Some(msg) = conflict {
+                return Ok(Response::html(409, pages::signup(Some(msg), &r.fields)));
+            }
+            let id=db.one("INSERT INTO merchants(email,password,created) VALUES(?,?,unixepoch()) RETURNING id",&[&input.email,password])?;
+            db.change(
+                "INSERT INTO stores(merchant,slug,name,headline,theme,accent,shipping,free_over)
+                VALUES(?,?,?,'Small-batch goods, made with care.',?,'ink',500,5000)",
+                &[&id, &input.slug, &input.name, theme],
+            )?;
+            id
+        }
+        Verified::Login(email, c) => {
+            let id = db.one(
+                "SELECT id FROM merchants WHERE id=? AND email=? AND password=?",
+                &[&c.merchant, email, &c.password],
+            )?;
+            attempts.success(email, c.window);
+            id
+        }
+    };
+    let key = token()?;
+    db.run("DELETE FROM sessions WHERE expires<=unixepoch()", &[])?;
+    db.change(
+        "INSERT INTO sessions VALUES(?,?,?,unixepoch()+1209600)",
+        &[&digest::sha256(&key), &merchant, &token()?],
+    )?;
+    Response::location("/admin")?.cookie(r.secure, "bz_session", &key, 14 * 86400)
+}
+
+pub fn csrf(r: &Request, expected: &str) -> bool {
+    let mut sent = r.fields.iter().filter(|(k, _)| k == "csrf");
+    let Some((_, value)) = sent.next() else {
+        return false;
+    };
+    if sent.next().is_some() || value.len() != 64 || expected.len() != 64 {
+        return false;
+    }
+    let mut different = 0u8;
+    for (a, b) in value.bytes().zip(expected.bytes()) {
+        different |= std::hint::black_box(a ^ b);
+    }
+    different == 0
+}

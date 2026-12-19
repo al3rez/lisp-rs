@@ -167,7 +167,7 @@ if __name__ == "__main__":
     parser.add_argument("--restart-every", type=int, default=4)
     parser.add_argument("--operations", action="store_true", help="publish base themes, collect metrics and restore backups")
     args = parser.parse_args()
-    if not __debug__ or min(args.seconds, args.interval, args.restart_every, args.operations) < 1:
+    if not __debug__ or min(args.seconds, args.interval, args.restart_every) < 1:
         parser.error("positive parameters and assertions required")
     with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
         exercise(Path(tmp) / "shop", args.binary.resolve(strict=True), args.seconds, args.interval, args.restart_every, args.operations)

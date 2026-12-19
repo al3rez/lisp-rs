@@ -58,7 +58,7 @@ def monitor(instance, collector):
 
 
 def bazaar_export(instance, archive, assets, origin):
-    # Authenticate the copy by actually restoring into an isolated directory.
+    # Verify the copy by restoring into an isolated directory.
     # Keep the verification database and credentials off the archive volume.
     label = "export-" + secrets.token_hex(16)
     snapshot = instance / f"snapshot-{label}.sqlite3"
@@ -71,14 +71,14 @@ def bazaar_export(instance, archive, assets, origin):
             shutil.copyfileobj(source, out)
             out.flush()
             os.fsync(out.fileno())
-        with tempfile.TemporaryDirectory(dir=instance) as scratch:
-            restored = call("restore-bazaar", assets, archive, info["sha256"],
-                            instance, Path(scratch) / "copy", origin, timeout=120)
-        if int(restored) != info["version"]:
-            raise RuntimeError("restored release does not match snapshot")
-        return dict(sha256=info["sha256"], version=info["version"], kind="bazaar")
     finally:
         snapshot.unlink(missing_ok=True)
+    with tempfile.TemporaryDirectory(dir=instance) as scratch:
+        restored = call("restore-bazaar", assets, archive, info["sha256"],
+                        instance, Path(scratch) / "copy", origin, timeout=120)
+    if int(restored) != info["version"]:
+        raise RuntimeError("restored release does not match snapshot")
+    return dict(sha256=info["sha256"], version=info["version"], kind="bazaar")
 
 
 def backup(instance, collector, destination, bazaar=None):

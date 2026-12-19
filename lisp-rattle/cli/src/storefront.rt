@@ -74,8 +74,14 @@ impl Response {
 
 pub fn valid_origin(origin: &str) -> bool {
     let valid_port = |s: &str| s.parse::<u16>().is_ok_and(|p| p != 0 && p.to_string() == s);
-    if let Some(port) = origin.strip_prefix("http://127.0.0.1:") {
-        return valid_port(port);
+    if let Some(authority) = origin.strip_prefix("http://") {
+        return ["127.0.0.1", "localhost", "[::1]"].iter().any(|host| {
+            authority == *host
+                || authority
+                    .strip_prefix(*host)
+                    .and_then(|s| s.strip_prefix(':'))
+                    .is_some_and(|port| valid_port(port) && port != "80")
+        });
     }
     let Some(authority) = origin.strip_prefix("https://") else {
         return false;
@@ -181,6 +187,13 @@ pub fn admit(params: &[u8], body: &[u8], origin: &str, bazaar: bool) -> Result<R
         _ => return Err(Response::error(405, "Method not allowed")),
     };
     let fields = parameters(form)?;
+    if !body.is_empty()
+        && fields.is_empty()
+        && path.starts_with("/s/")
+        && path.trim_end_matches('/').ends_with("/checkout")
+    {
+        return Err(Response::error(415, "Expected a checkout form."));
+    }
     let secure = origin.starts_with("https://");
     let mut cookie = None;
     let mut cart = None;

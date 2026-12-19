@@ -90,7 +90,7 @@ def test(root, binary, host):
             return res.read(), res.getheader("Set-Cookie", "").split(";")[0], res.getheader("Location", "").removeprefix(url)
 
     def request(path, form=None, status=None, visitor=None):
-        body = urlencode(form).encode() if form is not None else b""
+        body = form if isinstance(form, bytes) else urlencode(form).encode() if form is not None else b""
         fields = [("REQUEST_METHOD", "GET" if form is None else "POST"), ("REQUEST_URI", path),
                   ("HTTP_ORIGIN", url), ("HTTP_COOKIE", cookie if visitor is None else visitor),
                   ("CONTENT_TYPE", "application/x-www-form-urlencoded"), ("CONTENT_LENGTH", str(len(body)))]
@@ -130,6 +130,7 @@ def test(root, binary, host):
         assert saved == "bz_saved=1"
         page = request(shop + "?view=saved", visitor=cookie + "; " + saved)[0]
         assert b"Speckled Mug" in page and b"/p/glass" not in page
+        request(checkout, b"&&&", 415)
         request(checkout + "?review=x", confirmation, 422)
         request(checkout, dict(total=1), 409)
         request(cart, dict(remove=1))
@@ -200,11 +201,18 @@ def test(root, binary, host):
     sql("UPDATE mock_sessions SET body=json_set(body,'$.expires_at',0) WHERE intent IS NULL")
     refused()
     sql("UPDATE mock_sessions SET body=json_set(body,'$.expires_at',(SELECT expires FROM orders WHERE status='pending')) WHERE intent IS NULL")
+    for column, bad, good in [("variant", 4, 1), ("reserved", 2, 1), ("variant", 99, 1)]:
+        update = f"UPDATE order_items SET {column}={{}} WHERE order_id=(SELECT id FROM orders WHERE status='pending')"
+        sql(update.format(bad))
+        refused()
+        sql(update.format(good))
+    assert stock() == 2 and sql("SELECT stock FROM variants WHERE id=4") == 2
+    (root / "bazaar.json").write_text(json.dumps(dict(public_url=url + "/", payments="mock")))
     cancel = shop + "/cancelled/" + sql("SELECT token FROM orders WHERE status='pending'")
     with native():
         equal(pay, hosted, request(pay)[0])
         assert b"Cancel checkout?" in request(cancel)[0]
-        assert b"Cancel checkout?" in request(cancel, {}, 200)[0]
+        request(cancel, {}, 400)
         request(pay)
         for _ in range(2):
             assert request(cancel, dict(confirm=1))[1] == cart + "?m=cancelled"

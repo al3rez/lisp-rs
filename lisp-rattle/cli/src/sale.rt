@@ -23,7 +23,14 @@ fn now() -> Fallible<i64> {
 pub fn validate(db: &Database, origin: &str) -> Fallible<()> {
     // An interrupted external handoff, unresolved refund or mismatched pair
     // needs the original host's reconciler. Never infer that it is unpaid.
-    if db.run("SELECT 1 FROM mock_handoffs LIMIT 1",&[])?.is_some() ||
+    if db.run("SELECT 1 FROM pragma_foreign_key_check LIMIT 1",&[])?.is_some() ||
+       db.run("SELECT 1 FROM orders o JOIN order_items i ON i.order_id=o.id
+            LEFT JOIN variants v ON v.id=i.variant LEFT JOIN products p ON p.id=v.product
+            WHERE o.status='pending' AND (i.quantity NOT BETWEEN 1 AND 99 OR i.reserved NOT BETWEEN 0 AND i.quantity
+                OR (i.variant IS NOT NULL AND p.store IS NOT o.store)) LIMIT 1",&[])?.is_some() ||
+       db.run("SELECT 1 FROM cart_items i JOIN carts c ON c.token=i.cart JOIN variants v ON v.id=i.variant
+           JOIN products p ON p.id=v.product WHERE p.store!=c.store LIMIT 1",&[])?.is_some() ||
+       db.run("SELECT 1 FROM mock_handoffs LIMIT 1",&[])?.is_some() ||
        db.run("SELECT 1 FROM orders o JOIN stores t ON o.store=t.id LEFT JOIN mock_sessions s ON s.id=o.session
          WHERE o.refund_sync!=0 OR
            (o.session IS NOT NULL AND (s.id IS NULL OR s.id NOT GLOB 'cs_test_mock_?*'
@@ -36,7 +43,7 @@ pub fn validate(db: &Database, origin: &str) -> Fallible<()> {
              OR json_extract(s.body,'$.status') IS NOT 'complete' OR json_extract(s.body,'$.payment_status') IS NOT 'paid')) OR
            (o.status='refunded' AND NOT EXISTS(SELECT 1 FROM mock_refunds WHERE intent=o.payment_intent)) OR
            (o.status='pending' AND
-           (s.id IS NULL OR s.id NOT GLOB 'cs_test_mock_?*' OR s.id GLOB '*[^a-zA-Z0-9_]*'
+           (s.id IS NULL OR s.id NOT GLOB 'cs_test_mock_?*' OR length(CAST(s.id AS BLOB)) NOT BETWEEN 14 AND 255 OR instr(s.id,char(0))>0 OR s.id GLOB '*[^a-zA-Z0-9_]*'
            OR s.idem IS NOT 'bazaar-checkout-' || o.token OR s.intent IS NOT NULL
            OR json_extract(s.body,'$.id') IS NOT s.id OR json_extract(s.body,'$.status') IS NOT 'open'
            OR json_extract(s.body,'$.payment_status') IS NOT 'unpaid' OR json_extract(s.body,'$.payment_intent') IS NOT NULL
@@ -366,13 +373,16 @@ pub fn receipt(shop: &mut Shop<'_>, key: &str, cancel: bool, r: &Request) -> Fal
         'tracking',tracking,'subtotal',subtotal,'shipping',shipping,'total',total,'email',email,'ship_to',ship_to,'session',session,
         'payment_intent',payment_intent,'created',created,'expires',expires,'store',store,'savings',savings,
         'refund_state',refund_state,'refunded_amount',refunded_amount,'refund_revision',refund_revision,
-        'items',(SELECT json_group_array(json_object('title',title,'price',price,'quantity',quantity,'line',price*quantity) ORDER BY rowid)
-            FROM order_items WHERE order_id=o.id)) FROM orders o WHERE token=? AND store=?",&[key,&shop.id.to_string()])?
+        'items',json((SELECT json_group_array(json_object('title',title,'price',price,'quantity',quantity,'line',price*quantity) ORDER BY rowid)
+            FROM order_items WHERE order_id=o.id))) FROM orders o WHERE token=? AND store=?",&[key,&shop.id.to_string()])?
         else{return Ok(Response::error(404,"Not found"))};
     let order = Value::from_json(&raw)?;
     if cancel {
         let status = get(&order, "status")?;
-        if !r.post || pages::field(&r.fields, "confirm") != "1" {
+        if r.post && pages::field(&r.fields, "confirm") != "1" {
+            return Ok(Response::error(400, "confirm cancellation"));
+        }
+        if !r.post {
             let body = if status == "pending" {
                 format!(
                     "<h1>Cancel checkout?</h1><p>Your cart will be saved.</p><form method=post action='/s/{slug}/cancelled/{key}'><button name=confirm value=1>Cancel checkout</button></form><a href='/s/{slug}/cart'>Back to cart</a>"

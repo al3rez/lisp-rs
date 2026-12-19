@@ -37,7 +37,14 @@ fn read(path: &str, max: usize) -> Fallible<Vec<u8>> {
 
 fn validate_mock(store: &Store, origin: &str) -> Fallible<()> {
     let cfg = Value::from_json(&String::from_utf8(read("bazaar.json", 65536)?)?)?;
-    if text(&cfg, "payments") != Some("mock") || text(&cfg, "public_url") != Some(origin) {
+    let raw = get(&cfg, "public_url")?;
+    let raw = raw.strip_suffix('/').unwrap_or(raw);
+    let (scheme, authority) = origin.split_once("://").ok_or("invalid origin")?;
+    let default_port = if scheme == "https" { ":443" } else { ":80" };
+    let implicit_port = authority == "[::1]" || !authority.contains(':');
+    let matches_origin =
+        raw == origin || (implicit_port && raw.strip_suffix(default_port) == Some(origin));
+    if text(&cfg, "payments") != Some("mock") || !matches_origin {
         return Err("expected the configured mock Bazaar origin".into());
     }
     let secret = |path: &str, prefix: &str| -> Fallible<String> {
@@ -243,9 +250,9 @@ impl Shop<'_> {
             'art',p.art,'status',p.status,
             'price_from',COALESCE((SELECT min(price) FROM variants WHERE product=p.id),0),
             'available',json(iif(EXISTS(SELECT 1 FROM variants WHERE product=p.id AND (stock IS NULL OR stock>0)),'true','false')),
-            'variants',(SELECT json_group_array(json_object('id',v.id,'name',v.name,'price',v.price,'stock',v.stock,
+            'variants',json((SELECT json_group_array(json_object('id',v.id,'name',v.name,'price',v.price,'stock',v.stock,
                 'available',json(iif(v.stock IS NULL OR v.stock>0,'true','false'))) ORDER BY v.position,v.id)
-                FROM variants v WHERE v.product=p.id))
+                FROM variants v WHERE v.product=p.id)))
             FROM products p WHERE store=?1 AND status='active' AND (?2='' OR handle=?2)
             ORDER BY created DESC,id DESC LIMIT 201",&[&self.id.to_string(),handle],200)
     }

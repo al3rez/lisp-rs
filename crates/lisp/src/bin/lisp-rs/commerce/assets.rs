@@ -89,7 +89,10 @@ pub(super) static FILES: LazyLock<HashMap<String, Asset>> = LazyLock::new(|| {
     let css = include_str!("../../../../../../examples/bazaar/classic/classic.css")
         .replace("/classic/art.png", &files["/classic/art.png"].url)
         .replace("/classic/books.png", &files["/classic/books.png"].url);
-    for (path, source) in [("/classic/style.css", css), ("/assets/admin.css", include_str!("../../../../../../examples/bazaar/assets/admin.css").into())] {
+    for (path, source) in [
+        ("/classic/style.css", css),
+        ("/assets/admin.css", include_str!("../../../../../../examples/bazaar/assets/admin.css").into()),
+    ] {
         files.insert(path.into(), Asset::css(path, source));
     }
     files

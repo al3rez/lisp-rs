@@ -3,6 +3,8 @@ import argparse
 from contextlib import closing
 from hashlib import sha256
 import json
+import os
+import sys
 from pathlib import Path
 import sqlite3
 import subprocess
@@ -15,7 +17,33 @@ from fastcgi_client import exchange
 from market_test import assets, customer, review, running
 
 
-def exercise(root, binary, duration, interval, restart):
+def maintenance(root, binary, origin, version, cycles):
+    env = dict(os.environ, LISP_BIN=str(binary))
+    with tempfile.TemporaryDirectory(dir=root.parent) as work:
+        collector = Path(work)
+        archives = collector / "archives"
+        archives.mkdir(mode=0o700)
+
+        def job(action, *args):
+            return subprocess.check_output([sys.executable, "-B", "ops/maintain.py", action, root,
+                                            collector, *args], env=env, timeout=250, text=True)
+
+        job("monitor")
+        metrics = (collector / "lisp.prom").read_text().splitlines()
+        assert "lisp_ready 1" in metrics and f"lisp_release_version {version}" in metrics
+        receipt = json.loads(job("bazaar-backup", archives, "--assets", assets, "--origin", origin))
+        archive = Path(receipt.pop("archive"))
+        assert receipt == json.loads((archive.parent / "receipt.json").read_text())
+        assert receipt["sha256"] == sha256(archive.read_bytes()).hexdigest()
+        assert receipt["version"] == version and receipt["kind"] == "bazaar"
+        assert f"lisp_backup_release_version {version}" in (collector / "lisp_backup.prom").read_text().splitlines()
+        assert not list(root.glob("snapshot-export-*"))
+        with closing(sqlite3.connect(archive.as_uri() + "?mode=ro", uri=True)) as db:
+            assert db.execute("SELECT count(*) FROM orders").fetchone() == (cycles,)
+            assert db.execute("SELECT version FROM live").fetchone() == (version,)
+
+
+def exercise(root, binary, duration, interval, restart, operations=False):
     origin = "https://merchant.test"
     fingerprint = sha256(binary.read_bytes()).hexdigest()
     subprocess.run([binary, "init-bazaar", assets, root, origin], check=True, timeout=25)
@@ -24,7 +52,11 @@ def exercise(root, binary, duration, interval, restart):
     starter = Path("lisp-rattle/src/starter.lisp").read_text()
     shop = "/s/kiln"
     cart = shop + "/cart"
-    requests = cycles = restarts = refunded = 0
+    requests = cycles = restarts = refunded = backups = 0
+    version = 1
+    if operations:
+        from ops_test import command
+        theme = (assets / "theme.lisp").read_text()
     session = buyer = last_receipt = ""
     start = time.monotonic()
     until = start + duration
@@ -53,7 +85,8 @@ def exercise(root, binary, duration, interval, restart):
             assert db.execute("SELECT count(*) FROM orders WHERE status='refunded'").fetchone() == (refunded,)
             assert db.execute("SELECT count(*) FROM cart_items").fetchone() == (0,)
         print(json.dumps(dict(event=event, sha256=fingerprint, elapsed_s=round(time.monotonic() - start, 2),
-                              requests=requests, cycles=cycles, restarts=restarts, refunds=refunded)), flush=True)
+                              requests=requests, cycles=cycles, restarts=restarts, refunds=refunded,
+                              base_version=version, backups=backups)), flush=True)
 
     while time.monotonic() < until or cycles == 0:
         assert sha256(binary.read_bytes()).hexdigest() == fingerprint
@@ -79,6 +112,15 @@ def exercise(root, binary, duration, interval, restart):
                 confirmation = review(request(cart, buyer)[0])
                 assert confirmation["total"] == ("3400" if cycles % 2 else "4500")
                 pay = request(shop + "/checkout", buyer, confirmation)[1]
+                if operations:
+                    # Publish a base theme while the same cart has a pending quote.
+                    if cycles % 2:
+                        message = f"ROLLBACK {version} {version - 1}"
+                    else:
+                        message = f"PUBLISH {version}\n{theme}\n; cycle {cycles}\n"
+                    assert command(root, message) == str(version + 1)
+                    version += 1
+                    assert json.loads(command(root, "PROBE")) == dict(ready=True, version=version)
                 editor = "/admin/design"
                 revision = hidden(request(editor, session)[0], "revision")
                 draft = dict(csrf=csrf, revision=revision, action="publish", name="Kiln", headline="Clay",
@@ -98,6 +140,9 @@ def exercise(root, binary, duration, interval, restart):
                     request(order + "/refund", session, dict(csrf=csrf, confirm=1))
                     assert b"refunded" in request(last_receipt, buyer)[0]
                     refunded += 1
+                if operations and (cycles == 1 or cycles % restart == 0):
+                    maintenance(root, binary, origin, version, cycles)
+                    backups += 1
                 verify("checkpoint")
                 while time.monotonic() < next_cycle:
                     assert app.poll() is None
@@ -108,6 +153,9 @@ def exercise(root, binary, duration, interval, restart):
     with running(control, "ready"):
         assert b"Dinner plate" in request(last_receipt, buyer)[0]
         request("/admin/orders", session)
+        if operations:
+            maintenance(root, binary, origin, version, cycles)
+            backups += 1
     verify("pass")
 
 
@@ -117,8 +165,9 @@ if __name__ == "__main__":
     parser.add_argument("--seconds", type=int, default=60)
     parser.add_argument("--interval", type=int, default=5)
     parser.add_argument("--restart-every", type=int, default=4)
+    parser.add_argument("--operations", action="store_true", help="publish base themes, collect metrics and restore backups")
     args = parser.parse_args()
-    if not __debug__ or min(args.seconds, args.interval, args.restart_every) < 1:
+    if not __debug__ or min(args.seconds, args.interval, args.restart_every, args.operations) < 1:
         parser.error("positive parameters and assertions required")
     with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
-        exercise(Path(tmp) / "shop", args.binary.resolve(strict=True), args.seconds, args.interval, args.restart_every)
+        exercise(Path(tmp) / "shop", args.binary.resolve(strict=True), args.seconds, args.interval, args.restart_every, args.operations)

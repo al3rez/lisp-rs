@@ -4,6 +4,8 @@ import argparse
 import datetime
 import json
 import os
+import secrets
+import shutil
 from pathlib import Path
 import subprocess
 import tempfile
@@ -55,7 +57,31 @@ def monitor(instance, collector):
         )
 
 
-def backup(instance, collector, destination):
+def bazaar_export(instance, archive, assets, origin):
+    # Authenticate the copy by actually restoring into an isolated directory.
+    # Keep the verification database and credentials off the archive volume.
+    label = "export-" + secrets.token_hex(16)
+    snapshot = instance / f"snapshot-{label}.sqlite3"
+    info = json.loads(call("snapshot", instance, label, timeout=120))
+    if snapshot.is_symlink() or snapshot.resolve() != Path(info["path"]):
+        raise RuntimeError("unexpected snapshot location")
+    try:
+        with snapshot.open("rb") as source, archive.open("xb") as out:
+            os.fchmod(out.fileno(), 0o600)
+            shutil.copyfileobj(source, out)
+            out.flush()
+            os.fsync(out.fileno())
+        with tempfile.TemporaryDirectory(dir=instance) as scratch:
+            restored = call("restore-bazaar", assets, archive, info["sha256"],
+                            instance, Path(scratch) / "copy", origin, timeout=120)
+        if int(restored) != info["version"]:
+            raise RuntimeError("restored release does not match snapshot")
+        return dict(sha256=info["sha256"], version=info["version"], kind="bazaar")
+    finally:
+        snapshot.unlink(missing_ok=True)
+
+
+def backup(instance, collector, destination, bazaar=None):
     if not destination.is_dir() or destination.is_symlink():
         raise RuntimeError("backup directory must already exist")
     if destination.stat().st_mode & 0o077 or destination.stat().st_uid != os.geteuid():
@@ -65,10 +91,13 @@ def backup(instance, collector, destination):
     stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%S.%fZ")
     store = Path(tempfile.mkdtemp(prefix=stamp + "-", dir=destination))
     archive = store / "image.sqlite3"
-    receipt = json.loads(call("backup", instance, archive, timeout=120))
-    verified = json.loads(call("verify-backup", archive, receipt["sha256"], timeout=120))
-    if verified != receipt:
-        raise RuntimeError("backup verification did not match the export")
+    if bazaar:
+        receipt = bazaar_export(instance, archive, *bazaar)
+    else:
+        receipt = json.loads(call("backup", instance, archive, timeout=120))
+        verified = json.loads(call("verify-backup", archive, receipt["sha256"], timeout=120))
+        if verified != receipt:
+            raise RuntimeError("backup verification did not match the export")
     # Only an archive with a complete receipt is eligible for restore.
     with (store / ".receipt").open("x") as out:
         json.dump(receipt, out, sort_keys=True)
@@ -95,15 +124,21 @@ def backup(instance, collector, destination):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("command", choices=["monitor", "backup"])
+    parser.add_argument("command", choices=["monitor", "backup", "bazaar-backup"])
     parser.add_argument("instance", type=Path)
     parser.add_argument("collector", type=Path)
     parser.add_argument("destination", type=Path, nargs="?")
+    parser.add_argument("--assets", type=Path)
+    parser.add_argument("--origin")
     args = parser.parse_args()
     os.umask(0o077)
     if args.command == "monitor":
         monitor(args.instance, args.collector)
     elif args.destination is None:
         parser.error("backup requires a destination")
+    elif args.command == "bazaar-backup":
+        if not args.assets or not args.origin:
+            parser.error("bazaar-backup requires --assets and --origin")
+        backup(args.instance, args.collector, args.destination, (args.assets, args.origin))
     else:
         backup(args.instance, args.collector, args.destination)

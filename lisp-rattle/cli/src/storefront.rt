@@ -1,6 +1,6 @@
 //! Classic HTTP policy and immutable release. Paths select preloaded assets,
 //! never files. Only a same-origin form may change the visitor session.
-use crate::{Fallible, LIFETIME, digest, wire};
+use crate::{Fallible, digest, wire};
 use lisp_rattle::{Image, Value, classic::Catalog};
 use std::{collections::BTreeMap, fs::File, io::Read, sync::Arc};
 
@@ -24,16 +24,37 @@ impl Response {
             body: Arc::new(text.as_bytes().to_vec()),
         }
     }
+    pub fn html(status: u16, html: String) -> Self {
+        Self {
+            status,
+            mime: "text/html; charset=utf-8",
+            body: Arc::new(html.into_bytes()),
+            extra: String::new(),
+        }
+    }
+    pub fn location(dest: &str) -> Fallible<Self> {
+        if !dest.starts_with('/')
+            || dest.starts_with("//")
+            || dest.contains('\\')
+            || dest.bytes().any(|b| b <= 32 || b >= 127)
+        {
+            return Err("invalid store redirect".into());
+        }
+        let mut response = Self::error(303, "");
+        response.extra = format!("Location: {dest}\r\n");
+        Ok(response)
+    }
+    pub fn cookie(mut self, secure: bool, name: &str, value: &str, seconds: i64) -> Fallible<Self> {
+        if !value.bytes().all(|b| b.is_ascii_hexdigit() || b == b'.') {
+            return Err("invalid cookie".into());
+        }
+        let prefix = if secure { "__Host-" } else { "" };
+        let suffix = if secure { "; Secure" } else { "" };
+        self.extra.push_str(&format!("Set-Cookie: {prefix}{name}={value}; Path=/; HttpOnly; SameSite=Lax; Max-Age={seconds}{suffix}\r\n"));
+        Ok(self)
+    }
     pub fn busy() -> Self {
         Self::error(503, "Store unavailable")
-    }
-    pub fn redirect(dest: String, key: String, secure: bool) -> Self {
-        let mut r = Self::error(303, "");
-        let (name, suffix) = cookie_policy(secure);
-        r.extra = format!(
-            "Location: {dest}\r\nSet-Cookie: {name}={key}; Path=/; HttpOnly; SameSite=Lax; Max-Age={LIFETIME}{suffix}\r\n"
-        );
-        r
     }
     pub fn headers(&self) -> String {
         let cache = if self.extra.starts_with("ETag: ") {
@@ -48,14 +69,6 @@ impl Response {
             self.body.len(),
             self.extra
         )
-    }
-}
-
-fn cookie_policy(secure: bool) -> (&'static str, &'static str) {
-    if secure {
-        ("__Host-bz_classic", "; Secure")
-    } else {
-        ("bz_classic", "")
     }
 }
 
@@ -85,8 +98,10 @@ pub fn valid_origin(origin: &str) -> bool {
 }
 
 pub struct Request {
-    path: String,
-    query: String,
+    pub path: String,
+    pub query: String,
+    pub cart: Option<String>,
+    pub saved: Option<String>,
     pub post: bool,
     pub fields: Vec<(String, String)>,
     pub cookie: Option<String>,
@@ -115,7 +130,7 @@ fn decode(text: &str) -> Option<String> {
     String::from_utf8(out).ok()
 }
 
-pub fn admit(params: &[u8], body: &[u8], origin: &str) -> Result<Request, Response> {
+pub fn admit(params: &[u8], body: &[u8], origin: &str, bazaar: bool) -> Result<Request, Response> {
     let bad = || Response::error(400, "Invalid request");
     let p = wire::params(params).ok_or_else(bad)?;
     let uri = p.uri.ok_or_else(bad)?;
@@ -125,12 +140,19 @@ pub fn admit(params: &[u8], body: &[u8], origin: &str) -> Result<Request, Respon
     }
     // The standalone site's home is Classic. A shared proxy can route
     // only /classic and its children here and retain Bazaar at the root.
-    let path = if path == "/" && matches!(p.method, Some("GET" | "HEAD")) {
+    let path = if !bazaar && path == "/" && matches!(p.method, Some("GET" | "HEAD")) {
         "/classic"
     } else {
         path
     };
-    if path != "/classic" && !path.starts_with("/classic/") {
+    if path != "/classic"
+        && !path.starts_with("/classic/")
+        && !(bazaar
+            && (path == "/"
+                || path.starts_with("/s/")
+                || path.starts_with("/assets/")
+                || path.starts_with("/mock-stripe/pay/")))
+    {
         return Err(Response::error(404, "Not found"));
     }
     if body.len() > 65536 {
@@ -158,30 +180,33 @@ pub fn admit(params: &[u8], body: &[u8], origin: &str) -> Result<Request, Respon
         }
         _ => return Err(Response::error(405, "Method not allowed")),
     };
-    let mut fields = Vec::new();
-    for pair in form.split('&').filter(|s| !s.is_empty()) {
-        let (key, val) = pair.split_once('=').unwrap_or((pair, ""));
-        if fields.len() >= 256 {
-            return Err(bad());
-        }
-        fields.push((decode(key).ok_or_else(bad)?, decode(val).ok_or_else(bad)?));
-    }
+    let fields = parameters(form)?;
     let secure = origin.starts_with("https://");
     let mut cookie = None;
+    let mut cart = None;
+    let mut saved = None;
+    let prefix = if secure { "__Host-" } else { "" };
     for pair in p.cookie.unwrap_or("").split(';') {
-        if let Some((name, val)) = pair.trim().split_once('=') {
-            if name == cookie_policy(secure).0
-                && val.len() == 64
-                && val.bytes().all(|c| c.is_ascii_hexdigit())
-            {
-                if cookie.is_some() {
-                    return Err(bad());
-                }
-                cookie = Some(val.to_owned());
-            }
+        let Some((name, val)) = pair.trim().split_once('=') else {
+            continue;
+        };
+        let Some(name) = name.strip_prefix(prefix) else {
+            continue;
+        };
+        let token = val.len() == 64 && val.bytes().all(|b| b.is_ascii_hexdigit());
+        let slot = match name {
+            "bz_classic" if token => &mut cookie,
+            "bz_cart" if token && bazaar => &mut cart,
+            "bz_saved" if bazaar => &mut saved,
+            _ => continue,
+        };
+        if slot.replace(val.to_owned()).is_some() {
+            return Err(bad());
         }
     }
     Ok(Request {
+        cart,
+        saved,
         post: p.method == Some("POST"),
         path: path.into(),
         query: query.into(),
@@ -191,10 +216,57 @@ pub fn admit(params: &[u8], body: &[u8], origin: &str) -> Result<Request, Respon
     })
 }
 
-struct Asset {
+pub fn parameters(form: &str) -> Result<Vec<(String, String)>, Response> {
+    let bad = || Response::error(400, "Invalid request");
+    let mut fields = Vec::new();
+    for pair in form.split('&').filter(|s| !s.is_empty()) {
+        let (key, val) = pair.split_once('=').unwrap_or((pair, ""));
+        if fields.len() >= 256 {
+            return Err(bad());
+        }
+        fields.push((decode(key).ok_or_else(bad)?, decode(val).ok_or_else(bad)?));
+    }
+    Ok(fields)
+}
+
+pub struct Asset {
     version: String,
     mime: &'static str,
     bytes: Arc<Vec<u8>>,
+}
+
+impl Asset {
+    pub fn install(
+        files: &mut BTreeMap<String, Asset>,
+        path: &str,
+        mime: &'static str,
+        data: Vec<u8>,
+    ) -> String {
+        let version = format!("v={}", &digest::bytes_sha256(&data)[..32]);
+        let url = format!("{path}?{version}");
+        files.insert(
+            path.to_owned(),
+            Asset {
+                version,
+                mime,
+                bytes: Arc::new(data),
+            },
+        );
+        url
+    }
+    pub fn reply(&self, r: &Request) -> Response {
+        let extra = if r.query == self.version {
+            format!("ETag: \"{}\"\r\n", self.version)
+        } else {
+            String::new()
+        };
+        Response {
+            status: 200,
+            mime: self.mime,
+            body: self.bytes.clone(),
+            extra,
+        }
+    }
 }
 
 pub struct Shop {
@@ -230,17 +302,7 @@ impl Shop {
         let mut files = BTreeMap::new();
         let mut add = |name: &str, mime: &'static str, data: Vec<u8>| {
             let path = format!("/classic/{name}");
-            let version = format!("v={}", &digest::bytes_sha256(&data)[..32]);
-            let url = format!("{path}?{version}");
-            files.insert(
-                path,
-                Asset {
-                    version,
-                    mime,
-                    bytes: Arc::new(data),
-                },
-            );
-            url
+            Asset::install(&mut files, &path, mime, data)
         };
         let art = add("art.png", "image/png", read("reference.png")?);
         let books = add("books.png", "image/png", read("books.png")?);
@@ -339,17 +401,7 @@ impl Shop {
             return None;
         }
         let item = self.files.get(&r.path)?;
-        let extra = if r.query == item.version {
-            format!("ETag: \"{}\"\r\n", item.version)
-        } else {
-            String::new()
-        };
-        Some(Response {
-            status: 200,
-            mime: item.mime,
-            body: item.bytes.clone(),
-            extra,
-        })
+        Some(item.reply(r))
     }
 
     pub fn render(&mut self, r: &Request, state: &Value) -> Fallible<Response> {

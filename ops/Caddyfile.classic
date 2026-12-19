@@ -18,7 +18,7 @@ https://{$STORE_HOST}:{$STORE_PORT:8443} {
 		max_size 64KiB
 	}
 	encode gzip
-	@classic path / /classic /classic/*
+	@classic path / /classic /classic/* /s/* /mock-stripe/pay/* /assets/*
 	handle @classic {
 		reverse_proxy unix/{$STORE_SOCKET} {
 			transport fastcgi {

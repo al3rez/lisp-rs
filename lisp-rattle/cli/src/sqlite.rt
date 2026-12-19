@@ -66,6 +66,35 @@ impl Database {
     }
 
     pub fn run(&self, sql: &'static str, args: &[&str]) -> Fallible<Option<String>> {
+        Ok(self.query(sql, args, 1)?.pop())
+    }
+
+    pub fn one(&self, sql: &'static str, args: &[&str]) -> Fallible<String> {
+        self.run(sql, args)?
+            .ok_or_else(|| "missing store row".into())
+    }
+
+    pub fn change(&self, sql: &'static str, args: &[&str]) -> Fallible<()> {
+        self.run(sql, args)?;
+        if !self.changed_one() {
+            return Err("expected one changed store row".into());
+        }
+        Ok(())
+    }
+
+    pub fn values(
+        &self,
+        sql: &'static str,
+        args: &[&str],
+        maximum: usize,
+    ) -> Fallible<Vec<lisp_rattle::Value>> {
+        self.query(sql, args, maximum)?
+            .iter()
+            .map(|s| Ok(lisp_rattle::Value::from_json(s)?))
+            .collect()
+    }
+
+    fn query(&self, sql: &'static str, args: &[&str], maximum: usize) -> Fallible<Vec<String>> {
         let mut raw = null_mut();
         // SQLite copies the SQL and borrows the bound text until finalize.
         // All arguments outlive stmt, including on early return.
@@ -94,23 +123,29 @@ impl Database {
                     return Err("cannot bind store argument".into());
                 }
             }
-            match sqlite3_step(stmt.0) {
-                101 => Ok(None),
-                100 => {
-                    let data = sqlite3_column_text(stmt.0, 0);
-                    let len = usize::try_from(sqlite3_column_bytes(stmt.0, 0))?;
-                    if data.is_null() || len > 1024 * 1024 {
-                        return Err("invalid store result".into());
+            let mut rows = Vec::new();
+            let mut remaining = 8 * 1024 * 1024usize;
+            loop {
+                match sqlite3_step(stmt.0) {
+                    101 => return Ok(rows),
+                    100 => {
+                        let data = sqlite3_column_text(stmt.0, 0);
+                        let len = usize::try_from(sqlite3_column_bytes(stmt.0, 0))?;
+                        if data.is_null()
+                            || len > 1024 * 1024
+                            || len > remaining
+                            || rows.len() >= maximum
+                        {
+                            return Err("invalid store result".into());
+                        }
+                        // Copy before stepping again or releasing the statement.
+                        let value =
+                            std::str::from_utf8(std::slice::from_raw_parts(data, len))?.to_owned();
+                        remaining -= len;
+                        rows.push(value);
                     }
-                    // Copy before stepping again or releasing the statement.
-                    let value =
-                        std::str::from_utf8(std::slice::from_raw_parts(data, len))?.to_owned();
-                    if sqlite3_step(stmt.0) != 101 {
-                        return Err("expected one store result".into());
-                    }
-                    Ok(Some(value))
+                    _ => return Err("store statement failed".into()),
                 }
-                _ => Err("store statement failed".into()),
             }
         }
     }

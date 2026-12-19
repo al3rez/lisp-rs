@@ -1,0 +1,492 @@
+//! Native mock Bazaar storefront. Only the owner reads the private database.
+//! Customer-supplied input is always bound, never used as SQL or a filename.
+use crate::{
+    Database, Fallible, Store, digest, sale, stamp,
+    storefront::{self, Asset, Request, Response},
+    token,
+};
+use lisp_rattle::{
+    Image, Value, cart,
+    catalog::{self, Browse, Saved},
+    merchant::{Program, slug_ok},
+    page_data::*,
+    pages::field,
+    payments::{self, Line, Quote},
+    theme::{Draft, Theme},
+};
+use std::{collections::BTreeMap, fs, io::Read};
+
+pub struct Market {
+    theme: Theme,
+    version: i64,
+    files: BTreeMap<String, Asset>,
+    designs: BTreeMap<i64, Option<Program>>,
+    pub origin: String,
+}
+
+fn read(path: &str, max: usize) -> Fallible<Vec<u8>> {
+    let mut bytes = Vec::new();
+    fs::File::open(path)?
+        .take(max as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.is_empty() || bytes.len() > max {
+        return Err("empty or oversized store input".into());
+    }
+    Ok(bytes)
+}
+
+fn validate_mock(store: &Store, origin: &str) -> Fallible<()> {
+    let cfg = Value::from_json(&String::from_utf8(read("bazaar.json", 65536)?)?)?;
+    if text(&cfg, "payments") != Some("mock") || text(&cfg, "public_url") != Some(origin) {
+        return Err("expected the configured mock Bazaar origin".into());
+    }
+    let secret = |path: &str, prefix: &str| -> Fallible<String> {
+        stamp(path, store.uid)?;
+        let value = String::from_utf8(read(path, 128)?)?;
+        if !value
+            .strip_prefix(prefix)
+            .is_some_and(|v| v.len() == 64 && v.bytes().all(|b| b.is_ascii_hexdigit()))
+        {
+            return Err("invalid local mock credentials".into());
+        }
+        Ok(value)
+    };
+    let key = secret("mock-stripe.key", "sk_test_mock_")?;
+    let hook = secret("mock-webhook.secret", "whsec_mock_")?;
+    let binding = digest::sha256(&format!("{key}\n{hook}\n{origin}"));
+    if store
+        .db
+        .one("SELECT binding FROM mock_config WHERE id=1", &[])?
+        != binding
+    {
+        return Err("mock origin or credentials changed".into());
+    }
+    Ok(())
+}
+
+pub fn num(row: &Value, name: &str) -> Fallible<i64> {
+    number(row, name).ok_or_else(|| "invalid numeric store field".into())
+}
+pub fn get<'a>(row: &'a Value, name: &str) -> Fallible<&'a str> {
+    text(row, name).ok_or_else(|| "invalid text store field".into())
+}
+
+pub struct Shop<'a> {
+    pub db: &'a Database,
+    pub id: i64,
+    pub slug: &'a str,
+    pub data: Value,
+    pub program: Option<&'a mut Program>,
+    pub cart: String,
+    pub origin: &'a str,
+    theme: &'a mut Theme,
+}
+
+impl Market {
+    pub fn open(store: &Store, assets: &str, origin: &str) -> Fallible<Self> {
+        validate_mock(store, origin)?;
+        let db = &store.db;
+        let version = db
+            .one("SELECT version FROM live WHERE id=1", &[])?
+            .parse::<i64>()?;
+        let source = db.one(
+            "SELECT source FROM releases WHERE version=?",
+            &[&version.to_string()],
+        )?;
+        let mut image = Image::new();
+        let mut files = BTreeMap::new();
+        for (key, name) in [("assets/hero", "fieldwork"), ("assets/wares", "wares")] {
+            let path = format!("/assets/{name}.webp");
+            let bytes = read(&format!("{assets}{path}"), 2 * 1024 * 1024)?;
+            if !bytes.starts_with(b"RIFF") || bytes.get(8..12) != Some(b"WEBP".as_slice()) {
+                return Err("expected WebP asset".into());
+            }
+            image.bind(
+                key,
+                string(&Asset::install(&mut files, &path, "image/webp", bytes)),
+            );
+        }
+        let mime = "text/css; charset=utf-8";
+        install_checkout_css(Asset::install(
+            &mut files,
+            "/assets/admin.css",
+            mime,
+            read(&format!("{assets}/assets/admin.css"), 1024 * 1024)?,
+        ))?;
+        let draft = Draft::compile(image, &source, version)?;
+        let css = Asset::install(&mut files, "theme.css", mime, draft.css.as_bytes().to_vec());
+        let theme = draft.finish(&css, "/assets/admin.css")?;
+        let site = Self {
+            theme,
+            version,
+            files,
+            designs: BTreeMap::new(),
+            origin: origin.to_owned(),
+        };
+        sale::validate(db, origin)?;
+        site.expire(store)?;
+        Ok(site)
+    }
+
+    pub fn expire(&self, store: &Store) -> Fallible<()> {
+        store.check()?;
+        sale::expire(store, &self.origin)
+    }
+
+    pub fn request(&mut self, db: &Database, r: &Request) -> Fallible<Response> {
+        if let Some(id) = r.path.strip_prefix("/mock-stripe/pay/") {
+            return sale::payment(db, &self.origin, id, r);
+        }
+        if !r.post {
+            if let Some(asset) = self.files.get(&r.path) {
+                return Ok(asset.reply(r));
+            }
+            if r.path == "/" {
+                let rows=db.values("SELECT json_object('slug',slug,'name',name) FROM stores WHERE published=1 ORDER BY id LIMIT 200",&[],200)?;
+                let mut links = String::new();
+                for row in rows {
+                    let slug = get(&row, "slug")?;
+                    if !slug_ok(slug, 64) {
+                        return Err("invalid slug".into());
+                    }
+                    links.push_str(&format!(
+                        "<li><a href='/s/{slug}'>{}</a></li>",
+                        escape_html(get(&row, "name")?)
+                    ));
+                }
+                return Ok(Response::html(
+                    200,
+                    format!(
+                        "<!doctype html><html lang=en><head><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'><title>Bazaar</title><link rel=stylesheet href=/assets/admin.css></head><body><main class=narrow><h1>Bazaar</h1><p>Mock shopping only</p><ul>{links}<li><a href=/classic>Classic</a></li></ul></main></body></html>"
+                    ),
+                ));
+            }
+        }
+        let Some(path) = r.path.strip_prefix("/s/") else {
+            return Ok(Response::error(404, "Not found"));
+        };
+        let parts: Vec<_> = path.trim_end_matches('/').split('/').collect();
+        let [slug, rest @ ..] = parts.as_slice() else {
+            return Ok(Response::error(404, "Not found"));
+        };
+        if !slug_ok(slug, 64) {
+            return Ok(Response::error(404, "Not found"));
+        }
+        let Some(row) = db.run(
+            "SELECT json_object('id',id,'slug',slug,'name',name,'headline',headline,
+            'theme',theme,'accent',accent,'shipping',shipping,'free_over',free_over,
+            'published',json(iif(published,'true','false'))) FROM stores WHERE slug=?",
+            &[slug],
+        )?
+        else {
+            return Ok(Response::error(404, "Not found"));
+        };
+        let mut data = Value::from_json(&row)?;
+        let id = num(&data, "id")?;
+        if !r.post && rest == ["theme.css"] && boolean(&data, "published") == Some(true) {
+            return Ok(self.files["theme.css"].reply(r));
+        }
+        put(&mut data, "release", signed(self.version));
+        if !self.designs.contains_key(&id) {
+            if self.designs.len() >= 64 {
+                self.designs.clear()
+            }
+            let source = db.run(
+                "SELECT source FROM designs WHERE store=? ORDER BY version DESC LIMIT 1",
+                &[&id.to_string()],
+            )?;
+            self.designs
+                .insert(id, source.map(|s| Program::compile(&s)).transpose()?);
+        }
+        let program = self.designs.get_mut(&id).and_then(Option::as_mut);
+        let cart = r
+            .cart
+            .as_ref()
+            .map(|t| format!("{t}:{id}"))
+            .unwrap_or_default();
+        let mut shop = Shop {
+            db,
+            id,
+            slug,
+            data,
+            program,
+            theme: &mut self.theme,
+            cart,
+            origin: &self.origin,
+        };
+        shop.route(r, rest)
+    }
+}
+
+impl Shop<'_> {
+    pub fn page(&mut self, code: u16, view: &str, mut data: Value) -> Fallible<Response> {
+        let count = if self.cart.is_empty() || view == "order" {
+            0
+        } else {
+            self.db.one("SELECT COALESCE(SUM(c.quantity),0) FROM cart_items c JOIN variants v ON v.id=c.variant
+             JOIN products p ON p.id=v.product WHERE c.cart=? AND p.store=? AND p.status='active'",
+             &[&self.cart,&self.id.to_string()])?.parse::<i64>()?
+        };
+        put(&mut self.data, "cart_count", signed(count));
+        if self.theme.design && matches!(view, "home" | "product" | "cart") {
+            catalog::decorate(view, self.program.as_deref_mut(), &mut self.data, &mut data)?;
+        }
+        Ok(Response::html(
+            code,
+            self.theme
+                .render("user/render", &[string(view), self.data.clone(), data])?,
+        ))
+    }
+
+    fn products(&self, handle: &str) -> Fallible<Vec<Value>> {
+        self.db.values("SELECT json_object('id',p.id,'title',p.title,'handle',p.handle,'description',p.description,
+            'art',p.art,'status',p.status,
+            'price_from',COALESCE((SELECT min(price) FROM variants WHERE product=p.id),0),
+            'available',json(iif(EXISTS(SELECT 1 FROM variants WHERE product=p.id AND (stock IS NULL OR stock>0)),'true','false')),
+            'variants',(SELECT json_group_array(json_object('id',v.id,'name',v.name,'price',v.price,'stock',v.stock,
+                'available',json(iif(v.stock IS NULL OR v.stock>0,'true','false'))) ORDER BY v.position,v.id)
+                FROM variants v WHERE v.product=p.id))
+            FROM products p WHERE store=?1 AND status='active' AND (?2='' OR handle=?2)
+            ORDER BY created DESC,id DESC LIMIT 201",&[&self.id.to_string(),handle],200)
+    }
+
+    fn route(&mut self, r: &Request, rest: &[&str]) -> Fallible<Response> {
+        let post = r.post;
+        let slug = self.slug;
+        if let ["order" | "cancelled", key] = rest {
+            let cancel = rest[0] == "cancelled";
+            if !post || cancel {
+                return sale::receipt(self, key, cancel, r);
+            }
+        }
+        if boolean(&self.data, "published") != Some(true) {
+            if post && matches!(rest, ["save", _]) {
+                return Ok(Response::error(404, "Not found"));
+            }
+            return self.page(200, "closed", object([]));
+        }
+        let mut saved = Saved::read(r.saved.as_deref());
+        match (post, rest) {
+            (false, []) => {
+                let data = Browse::read(&r.fields, slug).data(self.products("")?, &saved);
+                self.page(200, "home", data)
+            }
+            (false, ["p", handle]) if slug_ok(handle, 60) => {
+                let Some(mut p) = self.products(handle)?.pop() else {
+                    return self.page(404, "missing", object([]));
+                };
+                saved.mark(&mut p);
+                self.page(200, "product", object([("product", p)]))
+            }
+            (true, ["save", handle]) if slug_ok(handle, 60) => {
+                let Some(p) = self.products(handle)?.pop() else {
+                    return Ok(Response::error(404, "Not found"));
+                };
+                let Some(ids) = saved.update(num(&p, "id")?, field(&r.fields, "save") == "1")
+                else {
+                    return Ok(Response::error(
+                        422,
+                        "Remove a saved item before saving more than 100.",
+                    ));
+                };
+                let dest = if field(&r.fields, "return") == "product" {
+                    format!("/s/{slug}/p/{handle}")
+                } else {
+                    let query = match storefront::parameters(&r.query) {
+                        Ok(q) => q,
+                        Err(e) => return Ok(e),
+                    };
+                    format!(
+                        "/s/{slug}{}#collection",
+                        Browse::read(&query, slug).suffix()
+                    )
+                };
+                Response::location(&dest)?.cookie(r.secure, "bz_saved", &ids, 90 * 86400)
+            }
+            (false, ["cart"]) => {
+                let notice = match field(&r.fields, "m") {
+                    "added" => Some("Added to your cart."),
+                    "updated" => Some("Cart updated."),
+                    "cancelled" => Some("Checkout cancelled. Your cart is saved."),
+                    _ => None,
+                };
+                self.basket(200, notice)
+            }
+            (true, ["cart", "add"] | ["cart"]) => self.edit(r, rest.len() == 2),
+            (true, ["checkout"]) => sale::start(self, r),
+            _ => self.page(404, "missing", object([])),
+        }
+    }
+
+    fn edit(&mut self, r: &Request, add: bool) -> Fallible<Response> {
+        let action = if add { cart::ADD } else { cart::EDIT };
+        let items = match cart::parse(action, &r.fields) {
+            Ok(items) => items,
+            Err(e) => return Ok(Response::error(422, e)),
+        };
+        let fresh = if self.cart.is_empty() {
+            let key = token()?;
+            self.cart = format!("{key}:{}", self.id);
+            Some(key)
+        } else {
+            None
+        };
+        let id = self.id.to_string();
+        if add
+            && self
+                .db
+                .run(
+                    "SELECT 1 FROM variants v JOIN products p ON v.product=p.id
+            WHERE v.id=? AND p.store=? AND p.status='active'",
+                    &[&items[0].0.to_string(), &id],
+                )?
+                .is_none()
+        {
+            return self.page(404, "missing", object([]));
+        }
+        let key = &self.cart;
+        let previous = cart_rows(self.db, key)?;
+        let next = match cart::change(action, &previous, &items) {
+            Ok(next) => next,
+            Err("cart full") => return self.page(404, "missing", object([])),
+            Err(e) => return Err(e.into()),
+        };
+        if add {
+            self.db.run(
+                "INSERT INTO carts VALUES(?,?,unixepoch()) ON CONFLICT(token) DO NOTHING",
+                &[key, &id],
+            )?;
+        }
+        if let Some(owner) = self
+            .db
+            .run("SELECT store FROM carts WHERE token=?", &[key])?
+        {
+            if owner != id {
+                return Err("cart store mismatch".into());
+            }
+            if !add {
+                sale::retain(self.db, key, &items)?;
+            }
+            save_cart(self.db, key, &previous, &next)?;
+            self.db
+                .change("UPDATE carts SET updated=unixepoch() WHERE token=?", &[key])?;
+        }
+        let notice = if add { "added" } else { "updated" };
+        let reply = Response::location(&format!("/s/{}/cart?m={notice}", self.slug))?;
+        match fresh {
+            Some(key) => reply.cookie(r.secure, "bz_cart", &key, 30 * 86400),
+            None => Ok(reply),
+        }
+    }
+
+    pub fn lines(&self) -> Fallible<Vec<Line>> {
+        if self.cart.is_empty() {
+            return Ok(Vec::new());
+        }
+        let rows=self.db.values("SELECT json_object('id',v.id,'title',p.title||CASE WHEN v.name='' THEN '' ELSE ' — '||v.name END,
+            'price',v.price,'quantity',c.quantity,'stock',v.stock,'handle',p.handle,'art',p.art)
+            FROM cart_items c JOIN variants v ON v.id=c.variant JOIN products p ON p.id=v.product
+            WHERE c.cart=? AND p.store=? AND p.status='active' ORDER BY p.title,v.position,v.id LIMIT 51",
+            &[&self.cart,&self.id.to_string()],cart::MAX_LINES)?;
+        rows.iter()
+            .map(|v| {
+                Ok(Line {
+                    variant: num(v, "id")?,
+                    title: get(v, "title")?.into(),
+                    price: num(v, "price")?,
+                    quantity: num(v, "quantity")?,
+                    stock: number(v, "stock"),
+                    handle: get(v, "handle")?.into(),
+                    art: get(v, "art")?.into(),
+                })
+            })
+            .collect()
+    }
+
+    pub fn basket(&mut self, status: u16, notice: Option<&str>) -> Fallible<Response> {
+        let mut lines = self.lines()?;
+        let q = payments::price(self.program.as_deref_mut(), &self.data, &mut lines)?;
+        let review = review(self.id, &lines, &q)?;
+        let items = lines
+            .iter()
+            .map(|l| {
+                object([
+                    ("variant", signed(l.variant)),
+                    ("title", string(&l.title)),
+                    ("handle", string(&l.handle)),
+                    ("art", string(&l.art)),
+                    ("price", signed(l.price)),
+                    ("quantity", signed(l.quantity)),
+                    ("line", signed(l.quantity * l.price)),
+                ])
+            })
+            .collect();
+        self.page(
+            status,
+            "cart",
+            object([
+                ("review", string(&review)),
+                ("lines", list(items)),
+                ("subtotal", signed(q.subtotal)),
+                ("savings", signed(q.savings)),
+                ("shipping", signed(q.shipping)),
+                ("total", signed(q.subtotal + q.shipping)),
+                ("notice", notice.map(string).unwrap_or_else(Value::nil)),
+            ]),
+        )
+    }
+}
+
+pub fn review(id: i64, lines: &[Line], q: &Quote) -> Fallible<String> {
+    let items = lines
+        .iter()
+        .map(|l| {
+            list(vec![
+                signed(l.variant),
+                string(&l.title),
+                string(&l.handle),
+                string(&l.art),
+                signed(l.quantity),
+                signed(l.price),
+            ])
+        })
+        .collect();
+    Ok(digest::sha256(
+        &list(vec![
+            signed(id),
+            list(items),
+            signed(q.subtotal),
+            signed(q.shipping),
+            signed(q.savings),
+        ])
+        .to_json()?,
+    ))
+}
+
+pub fn cart_rows(db: &Database, key: &str) -> Fallible<Vec<cart::Row>> {
+    db.values("SELECT json_object('id',variant,'units',quantity) FROM cart_items WHERE cart=? ORDER BY variant LIMIT 51",
+        &[key],cart::MAX_LINES)?.iter().map(|v|Ok((num(v,"id")?,num(v,"units")?))).collect()
+}
+
+pub fn save_cart(
+    db: &Database,
+    key: &str,
+    before: &[cart::Row],
+    after: &[cart::Row],
+) -> Fallible<()> {
+    for (id, _) in before {
+        if !after.iter().any(|(variant, _)| variant == id) {
+            db.change(
+                "DELETE FROM cart_items WHERE cart=? AND variant=?",
+                &[key, &id.to_string()],
+            )?;
+        }
+    }
+    for row in after {
+        if !before.contains(row) {
+            db.change("INSERT INTO cart_items VALUES(?,?,?) ON CONFLICT(cart,variant) DO UPDATE SET quantity=excluded.quantity",
+                &[key,&row.0.to_string(),&row.1.to_string()])?;
+        }
+    }
+    Ok(())
+}

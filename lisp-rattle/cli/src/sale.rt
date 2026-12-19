@@ -1,0 +1,394 @@
+//! The only provider here is the local simulator. Orders and the simulated
+//! provider ledger live in the same SQLite transaction, including settlement.
+use crate::{
+    Database, Fallible, Store,
+    market::{self, Shop, get, num},
+    storefront::{self, Request, Response},
+    token,
+};
+use lisp_rattle::{
+    Value, cart,
+    checkout::{self, Change, Review},
+    page_data::*,
+    pages, payments,
+};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+fn now() -> Fallible<i64> {
+    Ok(i64::try_from(
+        SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs(),
+    )?)
+}
+
+pub fn validate(db: &Database, origin: &str) -> Fallible<()> {
+    // An interrupted external handoff, unresolved refund or mismatched pair
+    // needs the original host's reconciler. Never infer that it is unpaid.
+    if db.run("SELECT 1 FROM mock_handoffs LIMIT 1",&[])?.is_some() ||
+       db.run("SELECT 1 FROM orders o JOIN stores t ON o.store=t.id LEFT JOIN mock_sessions s ON s.id=o.session
+         WHERE o.refund_sync!=0 OR
+           (o.session IS NOT NULL AND (s.id IS NULL OR s.id NOT GLOB 'cs_test_mock_?*'
+             OR json_extract(s.body,'$.metadata.order') IS NOT o.token
+             OR json_extract(s.body,'$.id') IS NOT o.session
+             OR json_extract(s.body,'$.amount_total') IS NOT o.total
+             OR json_extract(s.body,'$.payment_intent') IS NOT s.intent
+             OR (o.status='expired' AND json_extract(s.body,'$.status') IS NOT 'expired'))) OR
+           (o.status IN ('paid','refunded') AND (o.payment_intent IS NULL OR s.intent IS NOT o.payment_intent
+             OR json_extract(s.body,'$.status') IS NOT 'complete' OR json_extract(s.body,'$.payment_status') IS NOT 'paid')) OR
+           (o.status='refunded' AND NOT EXISTS(SELECT 1 FROM mock_refunds WHERE intent=o.payment_intent)) OR
+           (o.status='pending' AND
+           (s.id IS NULL OR s.id NOT GLOB 'cs_test_mock_?*' OR s.id GLOB '*[^a-zA-Z0-9_]*'
+           OR s.idem IS NOT 'bazaar-checkout-' || o.token OR s.intent IS NOT NULL
+           OR json_extract(s.body,'$.id') IS NOT s.id OR json_extract(s.body,'$.status') IS NOT 'open'
+           OR json_extract(s.body,'$.payment_status') IS NOT 'unpaid' OR json_extract(s.body,'$.payment_intent') IS NOT NULL
+           OR json_extract(s.body,'$.amount_total') IS NOT o.total OR json_extract(s.body,'$.currency') IS NOT 'usd'
+           OR json_extract(s.body,'$.expires_at') IS NOT o.expires OR json_extract(s.body,'$.metadata.order') IS NOT o.token
+           OR json_extract(s.body,'$.metadata.store') IS NOT t.slug OR json_extract(s.body,'$.client_reference_id') IS NOT CAST(o.id AS TEXT)
+           OR json_extract(s.body,'$.url') IS NOT ?1 || '/mock-stripe/pay/' || s.id
+           OR json_extract(s.body,'$.success_url') IS NOT ?1 || '/s/' || t.slug || '/order/' || o.token || '?session_id={CHECKOUT_SESSION_ID}'
+           OR json_extract(s.body,'$.cancel_url') IS NOT ?1 || '/s/' || t.slug || '/cancelled/' || o.token))
+         LIMIT 1",&[origin])?.is_some(){
+        return Err("resolve outstanding payment work in Bazaar first".into())
+    }
+    Ok(())
+}
+
+fn receipt_rows(db: &Database, order: &str) -> Fallible<Vec<cart::Row>> {
+    db.values("SELECT json_object('id',i.variant,'units',COALESCE(d.units,i.quantity)) FROM order_items i
+        LEFT JOIN cart_deductions d ON d.order_id=i.order_id AND d.variant=i.variant
+        WHERE i.order_id=? AND i.variant IS NOT NULL AND COALESCE(d.units,1)>0 ORDER BY i.variant LIMIT 51",
+        &[order],cart::MAX_LINES)?.iter().map(|v|Ok((num(v,"id")?,num(v,"units")?))).collect()
+}
+
+pub fn retain(db: &Database, key: &str, edits: &[cart::Row]) -> Fallible<()> {
+    let Some(order) = db.run(
+        "SELECT id FROM orders WHERE cart=? AND status='pending'",
+        &[key],
+    )?
+    else {
+        return Ok(());
+    };
+    let before = receipt_rows(db, &order)?;
+    let next = cart::change(cart::RETAIN, &before, edits)?;
+    for (id, n) in before {
+        let remaining = next.iter().find(|row| row.0 == id).map_or(0, |row| row.1);
+        if remaining < n {
+            db.change(
+                "INSERT INTO cart_deductions VALUES(?,?,?) ON CONFLICT(order_id,variant)
+                DO UPDATE SET units=excluded.units",
+                &[&order, &id.to_string(), &remaining.to_string()],
+            )?;
+        }
+    }
+    Ok(())
+}
+
+pub fn start(shop: &mut Shop<'_>, r: &Request) -> Fallible<Response> {
+    let query = match storefront::parameters(&r.query) {
+        Ok(q) => q,
+        Err(e) => return Ok(e),
+    };
+    if query
+        .iter()
+        .any(|(k, _)| matches!(k.as_str(), "review" | "total"))
+    {
+        return Ok(Response::error(422, "Use the checkout form."));
+    }
+    let Ok(review) = Review::parse(&r.fields) else {
+        return Ok(Response::error(422, "Invalid checkout confirmation."));
+    };
+    let slug = shop.slug;
+    if shop.cart.is_empty() {
+        return Response::location(&format!("/s/{slug}/cart"));
+    }
+    let db = shop.db;
+    let at = now()?;
+    if let Some(row) = db.run(
+        "SELECT json_object('token',token,'session',session,'expires',expires) FROM orders
+        WHERE cart=? AND store=? AND status='pending'",
+        &[&shop.cart, &shop.id.to_string()],
+    )? {
+        let row = Value::from_json(&row)?;
+        let session = get(&row, "session")?;
+        if num(&row, "expires")? > at {
+            return Ok(Response::html(
+                409,
+                pages::pending_checkout(slug, get(&row, "token")?, true, Some(session)),
+            ));
+        }
+        close(db, shop.origin, session, at)?;
+    }
+    let mut lines = shop.lines()?;
+    let plan = checkout::plan(
+        shop.program.as_deref_mut(),
+        &shop.data,
+        &mut lines,
+        review.total,
+    )?;
+    let units = match plan.outcome {
+        Ok(v) => v,
+        Err(reason) => return shop.basket(409, Some(&reason.message(&lines))),
+    };
+    if let Some(expected) = review.basket {
+        if expected != market::review(shop.id, &lines, &plan.quote)? {
+            return shop.basket(
+                409,
+                Some("Your cart changed. Review the items before checking out."),
+            );
+        }
+    }
+    let q = plan.quote;
+    let total = q.subtotal + q.shipping;
+    let key = token()?;
+    let session = format!("cs_test_mock_{}", &token()?[..32]);
+    let expires = at + 31 * 60;
+    let store = shop.id.to_string();
+    let number = db.one(
+        "UPDATE stores SET next_order=next_order+1 WHERE id=? RETURNING next_order-1",
+        &[&store],
+    )?;
+    let order=db.one("INSERT INTO orders(store,number,token,status,subtotal,shipping,total,created,expires,cart,savings,session)
+        VALUES(?,?,?,'pending',?,?,?,?,?,?,?,?) RETURNING id",
+        &[&store,&number,&key,&q.subtotal.to_string(),&q.shipping.to_string(),&total.to_string(),&at.to_string(),
+          &expires.to_string(),&shop.cart,&q.savings.to_string(),&session])?;
+    if lines.len() != units.len() {
+        return Err("invalid stock reservation".into());
+    }
+    for (line, n) in lines.iter().zip(units) {
+        let id = line.variant.to_string();
+        let reserve = n.to_string();
+        if n > 0 {
+            db.change(
+                "UPDATE variants SET stock=stock-?1 WHERE id=?2 AND stock>=?1",
+                &[&reserve, &id],
+            )?;
+        }
+        db.change(
+            "INSERT INTO order_items VALUES(?,?,?,?,?,?)",
+            &[
+                &order,
+                &id,
+                &line.title,
+                &line.price.to_string(),
+                &line.quantity.to_string(),
+                &reserve,
+            ],
+        )?;
+    }
+    let pending = checkout::Pending {
+        expires,
+        order: order.parse()?,
+        number: number.parse()?,
+        token: key.clone(),
+        lines,
+        shipping: q.shipping,
+    };
+    let fields = pending.fields(shop.origin, slug, get(&shop.data, "name")?);
+    let opened = checkout::create(
+        &fields,
+        &session,
+        &format!("{}/mock-stripe/pay/", shop.origin),
+        at,
+    )?;
+    payments::decide("payment/start", total, &payments::session_facts(&opened)?)?;
+    db.change(
+        "INSERT INTO mock_sessions(id,idem,body) VALUES(?,?,?)",
+        &[
+            &session,
+            &format!("bazaar-checkout-{key}"),
+            &opened.to_json()?,
+        ],
+    )?;
+    Response::location(&format!("/mock-stripe/pay/{session}"))
+}
+
+struct Session {
+    order: String,
+    cart: String,
+    store: i64,
+    token: String,
+    slug: String,
+    total: i64,
+    expires: i64,
+    body: Value,
+}
+
+fn load(db: &Database, origin: &str, id: &str) -> Fallible<Option<Session>> {
+    if !payments::valid_id(id, "cs_test_mock_") {
+        return Ok(None);
+    }
+    let Some(raw)=db.run("SELECT json_object('order',o.id,'cart',o.cart,'store',o.store,'slug',t.slug,'token',o.token,
+        'amount',o.total,'expires',o.expires,'body',json(s.body)) FROM orders o JOIN stores t ON t.id=o.store
+        JOIN mock_sessions s ON s.id=o.session AND s.idem='bazaar-checkout-' || o.token WHERE o.session=?",&[id])? else{return Ok(None)};
+    let row = Value::from_json(&raw)?;
+    let body = child(&row, "body").ok_or("missing session")?.clone();
+    let meta = child(&body, "metadata").ok_or("missing order metadata")?;
+    let slug = get(&row, "slug")?;
+    let key = get(&row, "token")?;
+    let amount = num(&row, "amount")?;
+    let order = num(&row, "order")?.to_string();
+    let expires = num(&row, "expires")?;
+    if get(&body, "id")? != id
+        || get(meta, "order")? != key
+        || get(meta, "store")? != slug
+        || get(&body, "client_reference_id")? != order
+        || num(&body, "amount_total")? != amount
+        || num(&body, "expires_at")? != expires
+        || get(&body, "currency")? != "usd"
+        || get(&body, "cancel_url")? != format!("{origin}/s/{slug}/cancelled/{key}")
+        || get(&body, "success_url")?
+            != format!("{origin}/s/{slug}/order/{key}?session_id={{CHECKOUT_SESSION_ID}}")
+    {
+        return Err("mock checkout identity mismatch".into());
+    }
+    Ok(Some(Session {
+        order,
+        cart: get(&row, "cart")?.into(),
+        store: num(&row, "store")?,
+        slug: slug.into(),
+        token: key.into(),
+        total: amount,
+        expires,
+        body,
+    }))
+}
+
+fn close(db: &Database, origin: &str, id: &str, at: i64) -> Fallible<()> {
+    let mut s = load(db, origin, id)?.ok_or("missing open checkout")?;
+    if checkout::transition(&mut s.body, Change::Expire, at).is_none()
+        || payments::decide(
+            "payment/session",
+            s.total,
+            &payments::session_facts(&s.body)?,
+        )? != ("expired", 0)
+    {
+        return Err("expected an open checkout".into());
+    }
+    db.change(
+        "UPDATE mock_sessions SET body=? WHERE id=? AND intent IS NULL",
+        &[&s.body.to_json()?, id],
+    )?;
+    db.change(
+        "UPDATE orders SET status='expired' WHERE id=? AND status='pending' AND session=?",
+        &[&s.order, id],
+    )?;
+    db.run("UPDATE variants SET stock=stock+(SELECT SUM(reserved) FROM order_items i WHERE i.order_id=?1 AND i.variant=variants.id)
+        WHERE stock IS NOT NULL AND id IN(SELECT variant FROM order_items WHERE order_id=?1 AND reserved>0)",&[&s.order])?;
+    db.run("DELETE FROM cart_deductions WHERE order_id=?", &[&s.order])?;
+    Ok(())
+}
+
+pub fn expire(store: &Store, origin: &str) -> Fallible<()> {
+    let at = now()?;
+    let db = &store.db;
+    let due=db.values("SELECT json_quote(session) FROM orders WHERE status='pending' AND expires<=? ORDER BY id LIMIT 32",&[&at.to_string()],32)?;
+    if !due.is_empty() {
+        store.write(|| {
+            for value in due {
+                close(db, origin, value.as_str().ok_or("missing session id")?, at)?;
+            }
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
+pub fn payment(db: &Database, origin: &str, id: &str, r: &Request) -> Fallible<Response> {
+    let Some(mut s) = load(db, origin, id)? else {
+        return Ok(Response::error(404, "Not found"));
+    };
+    let status = get(&s.body, "status")?;
+    let at = now()?;
+    if status != "open" || s.expires <= at {
+        if status == "open" && r.post {
+            close(db, origin, id, at)?;
+        }
+        let msg = if status == "complete" {
+            "This checkout is already paid."
+        } else {
+            "This checkout expired. Return to the store and check out again."
+        };
+        return Ok(Response::html(
+            410,
+            checkout::checkout_page(&s.body, &[], Some(msg), false),
+        ));
+    }
+    if !r.post {
+        return Ok(Response::html(
+            200,
+            checkout::checkout_page(&s.body, &[], None, true),
+        ));
+    }
+    let intent = format!("pi_mock_{}", &token()?[..24]);
+    let paid = match checkout::payment(&s.body, &r.fields, &intent) {
+        Ok(value) => value,
+        Err(msg) => {
+            return Ok(Response::html(
+                422,
+                checkout::checkout_page(&s.body, &r.fields, Some(msg), true),
+            ));
+        }
+    };
+    if checkout::transition(&mut s.body, Change::Pay(&paid), at)
+        != Some(("checkout.session.completed", true))
+        || payments::decide(
+            "payment/session",
+            s.total,
+            &payments::session_facts(&s.body)?,
+        )? != ("paid", s.total)
+    {
+        return Err("mock payment mismatch".into());
+    }
+    let (email, ship) = checkout::customer(&s.body);
+    db.change(
+        "UPDATE mock_sessions SET body=?,intent=? WHERE id=? AND intent IS NULL",
+        &[&s.body.to_json()?, &intent, id],
+    )?;
+    db.change("UPDATE orders SET status='paid',email=?,ship_to=?,payment_intent=?,paid_at=?,retry_count=0,retry_after=0
+        WHERE id=? AND session=? AND status='pending' AND total=?",&[&email,&ship,&intent,&at.to_string(),&s.order,id,&s.total.to_string()])?;
+    if let Some(owner) = db.run("SELECT store FROM carts WHERE token=?", &[&s.cart])? {
+        if owner != s.store.to_string() {
+            return Err("order cart belongs to another store".into());
+        }
+        let before = market::cart_rows(db, &s.cart)?;
+        let next = cart::change(cart::PAID, &before, &receipt_rows(db, &s.order)?)?;
+        market::save_cart(db, &s.cart, &before, &next)?;
+    }
+    db.run("DELETE FROM cart_deductions WHERE order_id=?", &[&s.order])?;
+    Response::location(&format!("/s/{}/order/{}?session_id={id}", s.slug, s.token))
+}
+
+pub fn receipt(shop: &mut Shop<'_>, key: &str, cancel: bool, r: &Request) -> Fallible<Response> {
+    if key.len() != 64 || !key.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Ok(Response::error(404, "Not found"));
+    }
+    let slug = shop.slug;
+    let Some(raw)=shop.db.run("SELECT json_object('id',id,'number',number,'token',token,'status',status,'fulfillment',fulfillment,
+        'tracking',tracking,'subtotal',subtotal,'shipping',shipping,'total',total,'email',email,'ship_to',ship_to,'session',session,
+        'payment_intent',payment_intent,'created',created,'expires',expires,'store',store,'savings',savings,
+        'refund_state',refund_state,'refunded_amount',refunded_amount,'refund_revision',refund_revision,
+        'items',(SELECT json_group_array(json_object('title',title,'price',price,'quantity',quantity,'line',price*quantity) ORDER BY rowid)
+            FROM order_items WHERE order_id=o.id)) FROM orders o WHERE token=? AND store=?",&[key,&shop.id.to_string()])?
+        else{return Ok(Response::error(404,"Not found"))};
+    let order = Value::from_json(&raw)?;
+    if cancel {
+        let status = get(&order, "status")?;
+        if !r.post || pages::field(&r.fields, "confirm") != "1" {
+            let body = if status == "pending" {
+                format!(
+                    "<h1>Cancel checkout?</h1><p>Your cart will be saved.</p><form method=post action='/s/{slug}/cancelled/{key}'><button name=confirm value=1>Cancel checkout</button></form><a href='/s/{slug}/cart'>Back to cart</a>"
+                )
+            } else {
+                format!("<a href='/s/{slug}/order/{key}'>View order</a>")
+            };
+            return Ok(Response::html(200, pages::public("Checkout", &body)));
+        }
+        if status == "pending" {
+            close(shop.db, shop.origin, get(&order, "session")?, now()?)?;
+        }
+        if matches!(status, "expired" | "pending") {
+            return Response::location(&format!("/s/{slug}/cart?m=cancelled"));
+        }
+        return Response::location(&format!("/s/{slug}/order/{key}"));
+    }
+    shop.page(200, "order", object([("order", order)]))
+}

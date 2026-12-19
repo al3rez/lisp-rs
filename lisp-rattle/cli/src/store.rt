@@ -2,7 +2,9 @@
 //! Native Classic storefront. One SQLite connection and one Lisp owner.
 //! Only FastCGI framing and socket writes run on the responder threads.
 mod digest;
+mod market;
 mod owner;
+mod sale;
 mod sqlite;
 mod storefront;
 mod wire;
@@ -46,7 +48,7 @@ struct Store {
 }
 
 impl Store {
-    fn open(dir: &str, init: bool) -> Fallible<Self> {
+    fn open(dir: &str, init: bool, bazaar: bool) -> Fallible<Self> {
         if init {
             fs::DirBuilder::new().mode(0o700).create(dir)?;
         }
@@ -112,6 +114,10 @@ impl Store {
         store.check()?;
         let db = &store.db;
         db.run("PRAGMA trusted_schema=OFF", &[])?;
+        db.run("PRAGMA foreign_keys=ON", &[])?;
+        if bazaar && name != "bazaar.sqlite3" {
+            return Err("expected a mock Bazaar database".into());
+        }
         db.run("PRAGMA synchronous=FULL", &[])?;
         if init {
             db.run("BEGIN IMMEDIATE", &[])?;
@@ -161,6 +167,7 @@ impl Store {
             db.run("COMMIT", &[])?;
         }
         if !standalone
+            && !bazaar
             && db
                 .run(
                     "SELECT 1 FROM orders WHERE status='pending' OR refund_sync=1 LIMIT 1",
@@ -191,14 +198,29 @@ impl Store {
         Ok(())
     }
 
-    fn request(&self, shop: &mut Shop, r: &Request) -> Fallible<Response> {
+    fn request(
+        &self,
+        shop: &mut Shop,
+        market: &mut Option<market::Market>,
+        r: &Request,
+    ) -> Fallible<Response> {
         self.check()?;
-        if !r.post {
-            return self.visit(shop, r);
-        }
+        let mut handle = || {
+            if let Some(site) = market.as_mut() {
+                if r.path != "/classic" && !r.path.starts_with("/classic/") {
+                    return site.request(&self.db, r);
+                }
+            }
+            self.visit(shop, r)
+        };
+        if r.post { self.write(handle) } else { handle() }
+    }
+
+    fn write<T>(&self, action: impl FnOnce() -> Fallible<T>) -> Fallible<T> {
+        self.check()?;
         self.db.run("BEGIN IMMEDIATE", &[])?;
         let mut committing = false;
-        let result = self.visit(shop, r).and_then(|reply| {
+        let result = action().and_then(|reply| {
             self.check()?;
             committing = true;
             self.db.run("COMMIT", &[])?;
@@ -243,15 +265,7 @@ impl Store {
         }
         let key = match (&r.cookie, &saved) {
             (Some(key), Some(_)) => key.clone(),
-            _ => {
-                let mut random = [0u8; 32];
-                File::open("/dev/urandom")?.read_exact(&mut random)?;
-                let mut key = String::new();
-                for byte in random {
-                    key.push_str(&format!("{byte:02x}"));
-                }
-                key
-            }
+            _ => token()?,
         };
         let data = next.to_json()?;
         if data.len() > SOURCE_LIMIT {
@@ -270,11 +284,22 @@ impl Store {
         if !db.changed_one() {
             return Err("session write failed".into());
         }
-        Ok(Response::redirect(dest, key, r.secure))
+        Response::location(&dest)?.cookie(r.secure, "bz_classic", &key, LIFETIME)
     }
 }
 
+fn token() -> Fallible<String> {
+    let mut random = [0u8; 32];
+    File::open("/dev/urandom")?.read_exact(&mut random)?;
+    let mut key = String::with_capacity(64);
+    for byte in random {
+        key.push_str(&format!("{byte:02x}"));
+    }
+    Ok(key)
+}
+
 enum Job {
+    Sweep,
     Request(Request, Instant, SyncSender<Response>),
     Control(String, SyncSender<Result<String, String>>),
 }
@@ -316,9 +341,26 @@ fn control(store: &Store, shop: &mut Shop, command: &str) -> Fallible<String> {
     Ok(next.to_string())
 }
 
-fn serve(mut shop: Shop, store: Store, origin: &str) -> Fallible<()> {
+fn serve(
+    mut shop: Shop,
+    store: Store,
+    origin: &str,
+    mut market: Option<market::Market>,
+) -> Fallible<()> {
     let socket = owner::bind("classic.sock")?;
     let (send, jobs) = sync_channel::<Job>(5);
+    let bazaar = market.is_some();
+    if bazaar {
+        let queue = send.clone();
+        thread::Builder::new().spawn(move || {
+            loop {
+                thread::sleep(Duration::from_secs(5));
+                if queue.send(Job::Sweep).is_err() {
+                    break;
+                }
+            }
+        })?;
+    }
     if store.name == "classic.sqlite3" {
         let socket = owner::bind("classic-control.sock")?;
         let queue = send.clone();
@@ -343,7 +385,7 @@ fn serve(mut shop: Shop, store: Store, origin: &str) -> Fallible<()> {
                     continue;
                 };
                 let head = wire::params(&fields).is_some_and(|p| p.method == Some("HEAD"));
-                let response = match storefront::admit(&fields, &body, &origin) {
+                let response = match storefront::admit(&fields, &body, &origin, bazaar) {
                     Ok(r) => {
                         let (reply, rx) = sync_channel(1);
                         if queue
@@ -372,6 +414,14 @@ fn serve(mut shop: Shop, store: Store, origin: &str) -> Fallible<()> {
     io::stdout().flush()?;
     while let Ok(job) = jobs.recv() {
         let (request, start, reply) = match job {
+            Job::Sweep => {
+                if let Some(site) = market.as_ref() {
+                    if let Err(e) = site.expire(&store) {
+                        eprintln!("expiry failed: {e}")
+                    }
+                }
+                continue;
+            }
             Job::Request(r, t, tx) => (r, t, tx),
             Job::Control(cmd, tx) => {
                 let _ = tx.send(control(&store, &mut shop, &cmd).map_err(|e| e.to_string()));
@@ -383,10 +433,12 @@ fn serve(mut shop: Shop, store: Store, origin: &str) -> Fallible<()> {
         } else if let Some(asset) = shop.asset(&request) {
             asset
         } else {
-            store.request(&mut shop, &request).unwrap_or_else(|e| {
-                eprintln!("store error: {e}");
-                Response::busy()
-            })
+            store
+                .request(&mut shop, &mut market, &request)
+                .unwrap_or_else(|e| {
+                    eprintln!("store error: {e}");
+                    Response::busy()
+                })
         };
         let _ = reply.send(response);
     }
@@ -397,13 +449,16 @@ fn run() -> Fallible<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     match args.as_slice() {
         [op, dir] if op == "init" => {
-            Store::open(dir, true)?;
+            Store::open(dir, true,false)?;
             Ok(())
         }
-        [op, assets, dir, origin] if op == "serve" && storefront::valid_origin(origin) => {
+        [op, assets, dir, origin] if (op=="serve" || op=="bazaar") && storefront::valid_origin(origin) => {
             let assets = fs::canonicalize(assets)?;
             let assets = assets.to_str().ok_or("expected UTF-8 asset path")?;
-            let store = Store::open(dir, false)?;
+            let bazaar=op=="bazaar";
+            let store = Store::open(dir, false,bazaar)?;
+            let market=if bazaar {Some(market::Market::open(&store,assets,origin)?)}else{None};
+            let classic=if bazaar {format!("{assets}/classic")}else{assets.to_owned()};
             let active = if store.name == "classic.sqlite3" {
                 let db = &store.db;
                 match db.run(
@@ -424,16 +479,16 @@ fn run() -> Fallible<()> {
                 None
             };
             let seed = active.is_none() && store.name == "classic.sqlite3";
-            let (shop, source) = Shop::load(assets, active)?;
+            let (shop, source) = Shop::load(&classic, active)?;
             if seed {
                 store
                     .db
                     .run("INSERT INTO classic_releases VALUES(1,?1)", &[&source])?;
             }
-            serve(shop, store, origin)
+            serve(shop, store, origin,market)
         }
         _ => {
-            Err("usage: classic_store init NEW_DIR | serve CLASSIC_ASSETS STORE_DIR ORIGIN".into())
+            Err("usage: classic_store init NEW_DIR | serve CLASSIC_ASSETS STORE_DIR ORIGIN | bazaar BAZAAR_ASSETS STORE_DIR ORIGIN".into())
         }
     }
 }
